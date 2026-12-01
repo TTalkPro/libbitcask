@@ -10,6 +10,81 @@
 
 ---
 
+## 🟢 S81 · 统计重定基准时查询缓存整体失效（2026-11-30 立项、同日完成，未提交）
+
+> 来源：S80 落地时发现（S80 落地记录第 2 条）。仓主 2026-11-30 定：立 S81 并修；S80 记录的另两条（删除后 N 不立即变、
+> 持续写入时同一调用里 N 与 df 不保证同一瞬间）**不改**，维持现有口径。只编码不提交。
+> 病因：查询缓存只按「改动的词」失效（`invalidate_terms`）。但下面几处会改变**全局** N / Σdl / df，影响所有缓存条目的分，
+> 却不让缓存失效 ⇒ 命中缓存时回的是旧统计算出的分，与此刻的 BM25 / `bitcask_term_stats` 对不上：
+> ① building 段封口（`flush_building_slot`，阈值封口与 checkpoint 都走它：只写活文档 ⇒ N / Σdl / df 归正）；
+> ② 分片 building 段合并封口（`merge_building_slots`）；③ 段合并（`maybe_merge_segments`，死占比过半的段被重写）；
+> ④ 删除使某段全死 ⇒ 该段立即退出统计视图（`on_delete` 只按被删文档的词选择性失效）。
+> 已有的：段压实（`compact`）早就整体失效。
+> 修法：这四处在新视图可见**之后**调 `cache_.invalidate()`。缓存的失效代号（S45-6）保证进行中的查询拿旧统计算出的结果不会写回。
+> ⛔ 不改头文件、ABI、盘上格式；只动 `src/search/text_plugin.cpp` 与测试。
+> 已知仍在（不修，记下）：新增 / 删除文档会让全局 N、avgdl 微变，缓存仍只按改动的词失效，未涉及的条目分值有微小漂移，到下一次封口 / 合并清掉。
+> 每次写入都整体失效会让缓存失去意义，故不做。
+
+| 项 | 状态 |
+|---|---|
+| S81-1 先写测试并在未修的代码上确认会红：封口、全死段退出、段合并三种事件后，同一个查询（同一个 k ⇒ 命中缓存）的分 == 换 k 现算的分，且事件前后分确实变了 | ✅ `tests/s81_cache_rebase_test.cpp` 3 例；修之前三例全红（封口那例在封口前就红：有个分片 building 段被删光，正是第 ④ 种） |
+| S81-2 `text_plugin.cpp` 四处补 `cache_.invalidate()` | ✅ `flush_building_slot` 末尾、`merge_building_slots` 两个成功出口、`maybe_merge_segments` 末尾、`on_delete`（`mark_dead` 后 `live_doc_count() == 0` ⇒ 整体失效，否则照旧选择性失效）；全在新视图可见之后 |
+| S81-3 S80 测试里 `fresh_k` 的注释改成新口径（绕缓存仍保留：选择性失效的微漂移还在） | ✅ |
+| S81-4 验证：新测试红 → 绿；GCC Release 全量；ASan / TSan 跑新测试与 search 相关测试；-Werror 零告警；`/tmp` 零残留 | ✅ Release（LTO + -Werror）零告警、ctest **1020 / 1020**；ASan / TSan：s81 3、s80 15、text_plugin 24、search_layer 39、searcher 1、search_fields_scoring 5、search_segment_fallback 2、search_highlight_cold 3 全过、零报告；`/tmp` 零残留 |
+
+---
+
+## 🟡 S80 · 分词与词统计的 C API：`bitcask_analyze` / `bitcask_term_stats`（2026-11-30 立项）
+
+> 来源：Keelson SAG 检索族设计稿（keelson `designs/sag-retrieval.md` §1.3 缺口 G-a、§4.2、SAG-8）。仓主 2026-11-30 定：现在立项。
+> 背景：SAG2 式多跳检索（锦书 / 观澜共用）要从种子块里挑「桥接词」，打分要 IDF。现在 C API 只有检索与高亮，
+> ① 拿不到**库自己的分析器**切出来的词（JVM 侧只好另写一份最小 jieba，与 cppjieba 的切法不逐字一致；ngram 库更对不上）；
+> ② 拿不到词的**文档频率**（观澜只好用词典词频近似 IDF；Keelson 设计里的过渡方案是 JVM 侧自己维护一张 df 旁表）。
+> 两个都是**只读**接口：库内已有现成的数（`Analyzer::analyze_with_offsets`；各段视图的 `live_doc_count()` / `sum_doc_len()` / `doc_freq(t)`，
+> 即 `text_plugin.cpp` 里 G-on-the-fly 打分用的那一套），只是没对外。⛔ 不改盘上格式、⛔ 不改现有函数的签名与行为；C API 只追加 ⇒ **MINOR**（13.2.0）。
+
+| 项 | 状态 |
+|---|---|
+| S80-1 `bitcask_analyze(cask, text, flags, out)`：用**这棵库建库时定的分析器**（ngram / whitespace / jieba，含停用词配置）切 `text`，回 `[{term, position, start_byte, end_byte}]`（`analyze_with_offsets` 原样，按 position 排）。`flags`：`BITCASK_ANALYZE_QUERY` = 走查询侧管线（加同义词展开，同 `search_text` 对查询串做的那一步）；缺省 = 索引侧管线（写文档时的切法）。非检索库 ⇒ `BITCASK_ERR_NO_INDEX`。配 `bitcask_analyze_result_free` | ✅ |
+| S80-2 `bitcask_term_stats(cask, field, terms, n_terms, out)`：回 `{N, sum_dl, df[n_terms]}`。`terms` 是**已经切好的词**（调用方先 S80-1），逐个精确查；`field` = NULL ⇒ 缺省字段（与 `search_text` 同口径），否则该字段（与 `search_fields` 的 per-field 统计同口径，`kFieldStats`）。数字必须与同一时刻 BM25 打分所用的**逐位一致**：N 只算活文档、df 与打分一样可能在 merge 前高估（§3.4 口径，文档里写明）；N / sum_dl / df 取自**同一个段视图快照**（不能 N 来自一个视图、df 来自另一个）。含 building 段 | ✅ |
+| S80-3 头文件与 ABI：两个函数 + 结果结构体追加进 `c_api/bitcask_text.h`；结构体带 `struct_size` 首字段（同现有 `_ex` 结构的扩展口径）；`doc/` 的 C API 文档、CHANGELOG、`bitcask_version.h` | ✅ |
+| S80-4 测试：① 每个分析器（ngram 2–3 / whitespace / jieba，停用词开 / 关），`analyze` 回的每个词单独 `search_text` 都能命中原文档、偏移切回原文等于原词；② 单词 df == 该词 `search_text` 不限 k 的命中数（无删除时）；③ 单词查询的 BM25 分 == 按 `term_stats` 回的 N / avgdl / df 手算（k1 / b 用库参数）；④ 删除后 N 立即变、df 在 merge 后收敛；⑤ 多段 + building 段 + 重开前后一致；⑥ 并发写入下 N 与 df 来自同一快照（TSan 无报告）；⑦ 字段口径与 `search_fields` 打分一致 | ✅（④ 按引擎实况改，见下） |
+| S80-5 下游（不在本仓）：Keelson `clj-bitcask` 包两个函数（`search/analyze`、`search/term-stats`）⇒ `clj-sag-bitcask` 切到真实 df、删 df 旁表，查询 / 桥接词切词改用库的分析器（keelson SAG-8）；Erlang `bitcask` 封装可按需跟进 | ⬜ |
+
+> **落地记录（2026-12-01，未提交；建议发 13.2.0，版本号 / SOVERSION 未动，由仓主定）**
+>
+> - **接口**（`c_api/bitcask_text.h`，实现 `c_api/bitcask_text.cpp`）：
+>   `bitcask_analyze(cask, text, flags, out, fault)` / `bitcask_analyze_result_free`；
+>   `bitcask_term_stats(cask, field, terms, n_terms, out, fault)` / `bitcask_term_stats_free`。按本仓惯例末尾多一个 `fault`。
+>   结构 `bitcask_token_t {term, term_len, position, start_byte, end_byte, flags}`、`bitcask_analyze_result_t {struct_size, tokens, count, normalized, normalized_len}`、
+>   `bitcask_term_stats_t {struct_size, doc_count, sum_doc_len, df, n_terms}`；宏 `BITCASK_ANALYZE_QUERY`、`BITCASK_TOKEN_SYNONYM`。保留 flag 位 ⇒ INVALID_OPTION。
+> - **内核**：`TextPlugin::analyze_tokens` / `TextPlugin::term_stats`（新增非虚成员 + 新类型 `AnalyzedToken` / `AnalyzedText` / `TermStats`，
+>   无数据成员、无虚函数变化）；门面 `Cask::analyze_text`（不过读屏障）/ `Cask::term_stats`（过读屏障，同 search_text）。
+>   term_stats 默认字段走 `collect_default_segment_views`、命名字段走 `collect_multi_field_segment_views`，逐行同 `multi_segment_search` 阶段 1 /
+>   `search_fields_attributed` 的 field_ext；一次收集内取齐 N / Σdl / df。`field` 为 NULL 或 `""` 都是默认字段。
+> - **比原文多的两处**：① 结果里带 `normalized`——`analyze_with_offsets` 的偏移本来就在 NFKC + 小写后的串上（S9.19），原文有大写 / 全角时
+>   「偏移切回原文」不成立，故把坐标系一并给出（规范输入时与原文逐字节相同）；② token 带 `flags`，查询侧同义词展开词标 `BITCASK_TOKEN_SYNONYM`、
+>   位置与偏移沿用源词（去重后的词集 = search_text 实际查的词集）。
+> - **与原文不符、按实况落地的口径（要仓主知悉）**：
+>   1. **「N 只算活文档、删除后 N 立即变」不成立**。删除只翻段内 live 位；`InvertedIndex` 的 N / Σdl 不随 `mark_dead` 扣减，v2 封口段的 N / Σdl / df
+>      是封口时的持久快照。实测：全死段立即退出视图（三者立即扣掉）；其余 building 段到 checkpoint 封口（只写活文档）才归正，封口段到段合并
+>      （checkpoint 时死占比 ≥ 1/2）才归正——重开也不变。打分用的正是这套数，term_stats 与之逐位一致；改成「N 立即变」等于改打分行为（⛔），
+>      故 ④ 改测实况：删除后检索分 == 按 term_stats 手算，building 段 checkpoint 后收敛、封口段死占比过半后 checkpoint 收敛、整段删光 N 立即归 0。
+>      头文件 / 文档已照实写。
+>   2. **查询缓存会回旧分**（既有行为，未改）：`SearchCache` 按「改动的词」选择性失效，封口 / 段合并不失效，而且新增文档改了全局 N / avgdl
+>      也只失效含该文档词的条目——命中缓存的检索分来自算它时的统计，可能与此刻的 term_stats 对不上。测试里每次检索换一个 k 绕开缓存；
+>      文档已写明。要不要让缓存在封口 / 段合并时整体失效（甚至按全局统计代号失效），待仓主定。
+>   3. **⑥ 并发**：段内计数是无锁 relaxed 原子，持续写入时同一次调用里 N 与 df 不保证互相对齐（打分一样），「同一快照」做到的是同一次视图收集；
+>      测试验上界 + 停写后精确 + TSan 无报告。
+> - **测试**：新增 `tests/s80_analyze_term_stats_test.cpp`（15 例，只走 C API；链 `bitcask_io` 仅为 `scratch_dir()`）：六种分析器配置参数化（①②）、
+>   非规范输入偏移、查询侧同义词、③ 手算 BM25（building / 封口）、④ 两例（building / 封口段）、⑤ 两次 checkpoint + building + 重开、
+>   ⑥ 2 写 2 读并发、⑦ title / body 字段手算 + 默认字段 / 不存在字段、错误码；`c_api_test.c` 加纯 C 冒烟 `test_analyze_term_stats`（不用 assert）。
+> - **验证**：GCC Release（LTO + -Werror）全量构建零告警，全量 ctest 1017 / 1017 通过（含新增；已知 flaky `HighlightColdTest.ReopenedLibrary…` 本轮未犯）；ASan：s80 15/15、c_api_test、search_fields_scoring 5/5、
+>   search_highlight_cold 3/3、text_plugin 24/24 无报告；TSan：s80 15/15 连跑 3 次无报告；跑完 /tmp 零残留。
+> - 文档：`doc/api-c.md` §13.14 + 所有权表两行、`doc/api-cpp.md` §5.4、CHANGELOG `[Unreleased]`。`bitcask_version.h` 不列 API 特性，未动。
+
+---
+
 ## 🟢 S79 · 过期记录对账；测试跑完不留临时文件（2026-11-25）
 
 > 来源：13.1.1 之后的全面排查。只动记录与测试，库代码不变。

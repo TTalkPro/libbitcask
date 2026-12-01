@@ -1922,6 +1922,76 @@ BITCASK_API void bitcask_search_fields_hl_result_free(bitcask_search_fields_hl_r
 > 重启后、或文档数超过 LRU 容量（缺省 1024）时也会冷。小库重开时会从数据重放（重放顺带填 LRU），
 > 所以小库上往往看不出冷——别据此判断大库的行为。
 
+### 13.14 分词与词统计：`bitcask_analyze` / `bitcask_term_stats`（S80）
+
+给要自己挑词、自己算 IDF 的调用方（如 SAG 多跳检索挑「桥接词」）：拿到**这棵库自己的分析器**切出来的词，
+和这些词在库里的 BM25 统计。两个都只读、纯新增（既有函数与结构零改动，SOVERSION 不变）。
+
+```c
+#define BITCASK_ANALYZE_QUERY 0x1u   /* flags：查询侧管线（加同义词展开） */
+#define BITCASK_TOKEN_SYNONYM 0x1u   /* bitcask_token_t.flags：同义词展开出来的词 */
+
+typedef struct {
+    char* term; size_t term_len;                 /* NUL 结尾，malloc */
+    uint32_t position, start_byte, end_byte;     /* 偏移在 normalized 上，[start, end) */
+    uint32_t flags;                              /* BITCASK_TOKEN_* */
+} bitcask_token_t;
+
+typedef struct {
+    size_t struct_size;                          /* = sizeof(bitcask_analyze_result_t)，库填 */
+    bitcask_token_t* tokens; size_t count;
+    char* normalized; size_t normalized_len;     /* 偏移的坐标系：NFKC + 小写后的 text */
+} bitcask_analyze_result_t;
+
+BITCASK_API bitcask_error_t bitcask_analyze(bitcask_t* cask, const char* text, uint32_t flags,
+                                            bitcask_analyze_result_t** out, bitcask_fault_t* fault);
+BITCASK_API void bitcask_analyze_result_free(bitcask_analyze_result_t* result);
+
+typedef struct {
+    size_t struct_size;                          /* = sizeof(bitcask_term_stats_t)，库填 */
+    uint64_t doc_count;                          /* N */
+    uint64_t sum_doc_len;                        /* Σdl */
+    uint64_t* df; size_t n_terms;                /* 与输入 terms 同序 */
+} bitcask_term_stats_t;
+
+BITCASK_API bitcask_error_t bitcask_term_stats(bitcask_t* cask, const char* field,
+                                               const char* const* terms, size_t n_terms,
+                                               bitcask_term_stats_t** out, bitcask_fault_t* fault);
+BITCASK_API void bitcask_term_stats_free(bitcask_term_stats_t* stats);
+```
+
+**`bitcask_analyze`**——用建库时定的分析器（ngram / whitespace / jieba，连同停用词、最短词长、词干配置；
+与写文档时同一个实例）切 `text`，每个出现位一条，按 `(position, start_byte, end_byte, 原词先于同义词, term)` 排。
+
+- `flags = 0`：索引侧，写文档时的切法。`BITCASK_ANALYZE_QUERY`：查询侧——在索引侧结果上做
+  `bitcask_search_text` 对查询串做的同义词展开（每个词换成它所在的同义词组），组内其它词带
+  `BITCASK_TOKEN_SYNONYM`、`position` 与偏移沿用源词。去重后的 term 集就是 `bitcask_search_text` 去查的词集。
+  其余位保留，给了 ⇒ `BITCASK_ERR_INVALID_OPTION`。
+- 偏移落在 `normalized` 上（分析器内部就在 NFKC + 小写后的串上切）。输入本已规范（小写 ASCII、常见 CJK）时
+  `normalized` 与 `text` 逐字节相同；大写 / 全角会让两者不同。词干开着时 term 是词干、切片是原词形；
+  同义词条目的 term 也不等于切片。
+- 空串 ⇒ `count == 0`。不碰索引数据，不等索引追平。
+
+**`bitcask_term_stats`**——一组**已切好的词**（通常是 `bitcask_analyze` 给的 term）在某字段上的 N / Σdl / df，
+逐字节精确查、不再过分析器。`field` 为 `NULL` 或 `""` ⇒ 默认字段（与 `bitcask_search_text` 同口径）；否则该命名
+字段（与 `bitcask_search_fields` 的 `field:term` 同口径）；没有的字段 ⇒ 全 0。`n_terms == 0` 时 `terms` 可为 `NULL`。
+
+数字与此刻 BM25 打分所用的**逐位一致**（idf = ln(1 + (N − df + 0.5) / (df + 0.5))，avgdl = Σdl / N，k1 = 1.2、b = 0.75）：
+
+- 先过读屏障（同 `bitcask_search_text`：之前完成的写入都已计入），再**一次**收集段视图（各封口段 + 正在写的
+  building 段，全死段除外），逐段累加——不会 N 来自一个视图、df 来自另一个。
+- 删除 / 覆盖只翻段内存活位，**三个数都是段级统计、按段收敛**：某段文档全死 ⇒ 该段立即退出，三者立即扣掉它；
+  否则该段的数不动——building 段到 checkpoint 封口（只写活文档）时归正，封口段到段合并（checkpoint 时死占比
+  ≥ 1/2 的段被重写）时归正。所以 merge 前三者都可能高估，df 含已删文档、可能大于活文档数。打分用的是同一套数。
+- 持续写入下：段内计数是无锁原子，同一次调用里 N 与 df 不保证互相对齐（打分也一样）；停写后精确。
+- 查询缓存：检索结果按 (查询, k) 缓存。**S81 起，统计被重定基准时（building 段封口 / 分片 building 段合并封口 /
+  段合并 / 删除使某段全死）整缓存失效**，命中缓存的检索分与此刻的 `term_stats` 不会再对不上。
+  仍只按「改动的词」选择性失效的是**新增 / 删除文档**这一类：它们让全局 N / avgdl 微变，未涉及条目的分有微小漂移，
+  到下一次封口 / 合并清掉（记为不修）。
+
+两个函数：非检索库 ⇒ `BITCASK_ERR_NO_INDEX`；已关 ⇒ `BITCASK_ERR_CLOSED`；空指针参数 ⇒ `BITCASK_ERR_INVALID_OPTION`。
+线程安全：是。结果结构首字段 `struct_size` 由库填：以后只在尾部追加字段，读新字段前先比 `struct_size`。
+
 ---
 
 ## 14. 向量检索（HNSW / IVF-RaBitQ / DiskANN）与 RRF 混合检索
@@ -2033,6 +2103,8 @@ BITCASK_API bitcask_error_t bitcask_search_hybrid_filtered(
 | `bitcask_get_doc` → `bitcask_get_doc_result_t*` | `bitcask_get_doc_result_free` | 依次 `free(value.data)` / `free(meta.data)` / `free(vector)` / 逐字段 `free(name)`、`free(value.data)`，再 `free(fields)`，最后 `free(result)` | 仅在 `BITCASK_OK` 时有效；找不到 key 时 `*out = NULL` 不需 free |
 | `bitcask_search_*`（单查询）→ `bitcask_search_result_t*` | `bitcask_search_result_free` | 对每个 `hits[i].key` 调 `free`，再 `free(hits)`，最后 `free(result)` | 包含 `search_text / _phrase / _bool / _fields / _near / _fuzzy / _wildcard / _vector / _hybrid`、对应 `_filtered`，以及 S39 新增的 `_text_ex / _phrase_ex / bool_search_ex`、反馈 2026-10-06 新增的 `_phrase / bool_search / _fields / _near / _fuzzy / _wildcard` 六个 `_filtered`，共 21 个单查询入口（高亮版另有自己的 free，见上一行） |
 | `bitcask_search_text_highlight` → `bitcask_search_result_ex_t*` | `bitcask_search_result_ex_free` | 逐 hit `free(key)` + 逐片段 `free(text)` + `free(highlights)`，再 `free(hits)`、`free(result)` | **不可**用 `bitcask_search_result_free` 释放（结构不同）|
+| `bitcask_analyze` → `bitcask_analyze_result_t*` | `bitcask_analyze_result_free` | 逐 token `free(term)`，再 `free(tokens)`、`free(normalized)`、`free(result)` | S80；接受 `NULL` |
+| `bitcask_term_stats` → `bitcask_term_stats_t*` | `bitcask_term_stats_free` | `free(df)`，再 `free(stats)` | S80；接受 `NULL` |
 | `bitcask_meta_encode` → `bitcask_slice_t.data` | `bitcask_meta_blob_free` | `free(blob->data)` 并清零（幂等，接受 `NULL`）| `n == 0` 时返回空 blob，无需 free |
 | `bitcask_search_*_batch` → `bitcask_search_result_t**` | `bitcask_search_result_batch_free` | 逐元素调 `bitcask_search_result_free`（`NULL` no-op），最后 `free(results)` | 适用于 `search_text_batch / _vector_batch / _hybrid_batch` |
 | `bitcask_needs_merge` → `bitcask_needs_merge_t.files` | `bitcask_needs_merge_free` | 依次 `free(files[i])`，再 `free(files)`，最后置 `files = NULL`、`files_count = 0` | 即使 `needs == 0` 也调用以保证幂等（`files` 可能为 NULL → no-op）|

@@ -860,6 +860,23 @@ search_fields_highlight(std::string_view query, std::size_t k = 10,
 `search_fields_attributed` + 每个命中字段一组片段（原文从存储读回、每个字段只用该字段的查询词）。口径同 C API
 [`bitcask_search_fields_highlight`](api-c.md)。
 
+#### `Cask::analyze_text` / `Cask::term_stats`（分词与词统计，S80）
+
+```cpp
+struct AnalyzedToken { std::string term; TokenInfo info; bool synonym; };      // text_plugin.hpp
+struct AnalyzedText  { std::string normalized; std::vector<AnalyzedToken> tokens; };
+struct TermStats     { std::uint64_t doc_count, sum_doc_len; std::vector<std::uint64_t> df; };
+
+[[nodiscard]] std::expected<text::AnalyzedText, CaskFault>
+analyze_text(std::string_view text, bool query_side = false);
+[[nodiscard]] std::expected<text::TermStats, CaskFault>
+term_stats(std::optional<std::string_view> field, std::span<const std::string_view> terms);
+```
+
+`analyze_text`：本库分析器切词（`TextPlugin::analyze_tokens`），`query_side` 加同义词展开；不过读屏障。
+`term_stats`：过读屏障后一次段视图收集取 N / Σdl / df（`TextPlugin::term_stats`），与此刻打分逐位一致、按段收敛。
+口径同 C API [`bitcask_analyze` / `bitcask_term_stats`](api-c.md)（§13.14）。
+
 #### 同义词词典（open-time 配置）
 
 同义词词典在 **`Cask::open` 时**经 `CaskOptions::synonym_map` 配置：`search_text` / `search_fields` 查询时自动展开同义词。构造后**不可变** → 并发查询天然安全，无需锁。运行期 setter 已移除（曾是配置项里唯一的 reader-vs-writer 竞态源）。运行期更换词典请重开库；按请求用不同词典需自行在查询串里展开。
