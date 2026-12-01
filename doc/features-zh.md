@@ -14,6 +14,7 @@
 | 多字段 | `search_fields` | `field:term^boost` 语法 | [`api-cpp.md`](api-cpp.md) |
 | 模糊 / 通配符 | `search_fuzzy` / `search_wildcard` | Levenshtein / `*?` 模式 | [`api-cpp.md`](api-cpp.md) |
 | 高亮 | `search_text_highlight` | 命中片段截取 | [`api-cpp.md`](api-cpp.md) |
+| **分词与词统计** | `analyze_text` / `term_stats` | 用建库时定的分析器切词（可选查询侧同义词展开）；取已切好词的 N / Σdl / df，与此刻 BM25 打分**逐位一致**（删除后按段收敛，之前可能高估）。C API：`bitcask_analyze` / `bitcask_term_stats` | [`api-cpp.md`](api-cpp.md) §5.4 / [`api-c.md`](api-c.md) §13.14 |
 | 批量检索 | `search_text_batch` / `search_vector_batch` / `search_hybrid_batch` | 多条独立查询并发跑共享 Search 池（inter-query 并行），保序返回 | [`api-cpp.md`](api-cpp.md) |
 | 向量 ANN | `search_vector` | 三引擎可选：`hnsw`（默认，内存档）/ `ivfrq`（IVF 磁盘段，10M-100M 推荐）/ `diskann`（Vamana 图，实验性）；HNSW 支持 int8 量化与 int8-only 内存 | [`hnsw-overview-zh.md`](hnsw-overview-zh.md) / [`vector-dual-engine-selection-zh.md`](vector-dual-engine-selection-zh.md) |
 | 向量引擎迁移 | `vec_engine_migrate`（CLI） | 离线切换向量引擎（只改 meta，首次 open 全量 fold 重建，可回滚） | [`vector-dual-engine-selection-zh.md`](vector-dual-engine-selection-zh.md) |

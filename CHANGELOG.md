@@ -5,7 +5,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`13.1.2`**；库 `SOVERSION` = **`13`**（= major）；
+`bitcask_version_*` = **`13.2.0`**；库 `SOVERSION` = **`13`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
@@ -15,9 +15,50 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ---
 
-## [Unreleased]
+## [13.2.0] - 2026-12-01（S80：分词与词统计的 C API；S81：统计重定基准时查询缓存整体失效）
 
-> 暂无。**range 免分配批视图（S75-3）做完但没发**：实测收益 4%～12%，没到 S75 定的 10% 门槛，且让 `CaskRangeIter`
+> **版本语义**：MINOR **13.2.0**。S80 是**纯新增**（C ABI 只追加新符号与新结构，既有函数签名与行为不变），
+> S81 只改库内部行为（缓存失效时机）。**C / C++ ABI 的既有部分、盘上格式（`bitcask.meta` v5 / v6、
+> BCOK v1-v3 / BCOM v1-v4 / FSCH v1）与 13.1.2 完全相同**，`SOVERSION` 仍为 **`13`**（major 未动）。
+
+### Added
+
+- **分词与词统计的 C API**（S80）：两个只读接口，纯新增——既有函数签名与行为、盘上格式均不变，C ABI 只追加
+  （新符号 + 新结构），`SOVERSION` 不变。
+  - `bitcask_analyze(cask, text, flags, out, fault)` + `bitcask_analyze_result_free`：用这棵库建库时定的分析器
+    （ngram / whitespace / jieba，含停用词等配置）切词，回 `{term, position, start_byte, end_byte, flags}`（按 position 排）
+    与偏移所在的 `normalized`（NFKC + 小写后的原文）。`BITCASK_ANALYZE_QUERY` = 查询侧管线（加 `search_text` 那一步
+    同义词展开，展开词带 `BITCASK_TOKEN_SYNONYM`）。非检索库 ⇒ `BITCASK_ERR_NO_INDEX`。
+  - `bitcask_term_stats(cask, field, terms, n_terms, out, fault)` + `bitcask_term_stats_free`：已切好的词的 `{N, Σdl, df[]}`；
+    `field` 空 = 默认字段（同 `search_text`），否则该命名字段（同 `search_fields`）。与此刻 BM25 打分**逐位一致**：
+    过读屏障后一次段视图收集（含 building 段）取齐三者；删除后按段收敛（全死段立即退出，其余到封口 / 段合并归正），
+    之前可能高估。
+  - 结果结构首字段 `struct_size`（库填，尾部追加扩展）。C++ 侧对应 `Cask::analyze_text` / `Cask::term_stats`
+    （`TextPlugin::analyze_tokens` / `term_stats`，新增非虚成员 + 新类型，无对象布局变化）。
+  - 文档：[`doc/api-c.md`](doc/api-c.md) §13.14、[`doc/api-cpp.md`](doc/api-cpp.md) §5.4。测试：
+    `tests/s80_analyze_term_stats_test.cpp`（15 例）+ `c_api_test` 冒烟一例。
+
+### Fixed
+
+- **查询缓存在统计重定基准时整体失效**（S81，S80 落地时发现）：缓存原只按「改动的词」选择性失效，下面四件事改变的是
+  **全局** N / Σdl / df（影响所有条目的分）却不让缓存失效 ⇒ 同一个查询命中缓存时回旧统计算出的分，与此刻的 BM25 /
+  `bitcask_term_stats` 对不上。现在 ① building 段封口（阈值封口与 checkpoint）② 分片 building 段合并封口 ③ 段合并
+  ④ 删除使某段全死（该段立即退出统计）四处在新视图可见后整缓存失效；失效代号（S45-6）保证进行中的查询不会把旧结果写回。
+  段压实本来就整体失效。只改 `src/search/text_plugin.cpp`；头文件、ABI、盘上格式不变。
+  - 仍在（记为不修）：新增 / 删除文档让全局 N、avgdl 微变，缓存照旧只按改动的词失效，未涉及条目的分有微小漂移，到下一次
+    封口 / 合并清掉。另两条 S80 记录的口径（删除后 N 到封口 / 合并才归正；持续写入时同一调用里 N 与 df 不保证同一瞬间）
+    维持不改（仓主 2026-11-30 定）。
+  - 测试：`tests/s81_cache_rebase_test.cpp`（3 例：封口 / 段全死 / 段合并；修之前在本仓上三例全红）。
+
+### 验证
+
+- GCC Release（LTO + `-Werror`）全量构建零告警；`ctest` **1020 / 1020** 通过（含新增的 s80 15 例、
+  s81 3 例与 `c_api_test` 冒烟一例）。
+- ASan / TSan：s80、s81、`text_plugin`、`search_layer`、`searcher`、`search_fields_scoring`、
+  `search_segment_fallback`、`search_highlight_cold` 全过、零报告。
+- ABI：既有符号与结构零增删改（C ABI 只追加）⇒ `SOVERSION` 保持 `13`；盘上格式不变。
+
+> **range 免分配批视图（S75-3）做完但没发**：实测收益 4%～12%，没到 S75 定的 10% 门槛，且让 `CaskRangeIter`
 > 对象布局变（按 13.0.0 先例发出去要 MAJOR）。2026-11-24 拍板暂不发，代码在分支 `s75-3-range-batch-view`（`a286679`），
 > main 上已回退，留到下次 MAJOR 同车。设计稿与实测数字见 [`doc/scan-batch-view-design-zh.md`](doc/scan-batch-view-design-zh.md)（分支上的版本）。
 
@@ -2811,7 +2852,10 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
-[Unreleased]: https://github.com/davidalphafox/libbitcask/compare/12.0.1...HEAD
+[Unreleased]: https://github.com/davidalphafox/libbitcask/compare/13.2.0...HEAD
+[13.2.0]: https://github.com/davidalphafox/libbitcask/compare/13.1.2...13.2.0
+[13.1.2]: https://github.com/davidalphafox/libbitcask/compare/13.1.1...13.1.2
+[13.1.1]: https://github.com/davidalphafox/libbitcask/compare/13.1.0...13.1.1
 [13.0.0]: https://github.com/davidalphafox/libbitcask/compare/12.1.0...13.0.0
 [12.0.1]: https://github.com/davidalphafox/libbitcask/compare/12.0.0...12.0.1
 [12.0.0]: https://github.com/davidalphafox/libbitcask/compare/11.2.0...12.0.0
