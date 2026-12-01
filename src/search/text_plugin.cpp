@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <system_error>
+#include <tuple>
 #include "bitcask/detail/path_utf8.hpp"
 
 namespace bitcask::text {
@@ -1335,6 +1336,83 @@ TextPlugin::field_query_terms(std::string_view query) const {
         }
     }
     return out;
+}
+
+// S80：本库分析器切词（契约见头文件）。索引侧 = apply_text_in / map_analyze 的同一次
+// analyze（原文直接进分析器，分析器内部 NFKC 归一化——jieba 切的也是原文）；偏移落在
+// nfkc_fold(text) 上，与分析器内部坐标系同一份（NFKC 幂等，同 snippets_for）。
+AnalyzedText TextPlugin::analyze_tokens(std::string_view text,
+                                        bool query_side) const {
+    AnalyzedText out;
+    if (!analyzer_ || text.empty()) return out;
+    out.normalized = text::detail::nfkc_fold(text);
+    auto ttm = analyzer_->analyze_with_offsets(text);
+    std::size_t n = 0;
+    for (const auto& [term, infos] : ttm) n += infos.size();
+    out.tokens.reserve(n);
+    for (auto& [term, infos] : ttm) {
+        for (const auto& ti : infos) out.tokens.push_back(AnalyzedToken{term, ti, false});
+    }
+    // 查询侧：search_text 对查询词做 synonym_map_->expand_terms——每个词换成所在组
+    // （组恒含该词自身）。这里逐个出现位展开，组内其它词标 synonym、偏移沿用源词。
+    if (query_side && synonym_map_) {
+        const std::size_t base = out.tokens.size();
+        for (std::size_t i = 0; i < base; ++i) {
+            for (const auto& syn : synonym_map_->expand(out.tokens[i].term)) {
+                if (syn == out.tokens[i].term) continue;
+                out.tokens.push_back(AnalyzedToken{syn, out.tokens[i].info, true});
+            }
+        }
+    }
+    auto key = [](const AnalyzedToken& t) {
+        return std::tie(t.info.position, t.info.start_byte, t.info.end_byte,
+                        t.synonym, t.term);
+    };
+    std::sort(out.tokens.begin(), out.tokens.end(),
+              [&key](const AnalyzedToken& a, const AnalyzedToken& b) {
+                  return key(a) < key(b);
+              });
+    // 同位同区间同词只留一条（同义词恰与同位原词相同时；原词排在前，留原词）。
+    out.tokens.erase(
+        std::unique(out.tokens.begin(), out.tokens.end(),
+                    [](const AnalyzedToken& a, const AnalyzedToken& b) {
+                        return a.term == b.term &&
+                               a.info.position == b.info.position &&
+                               a.info.start_byte == b.info.start_byte &&
+                               a.info.end_byte == b.info.end_byte;
+                    }),
+        out.tokens.end());
+    return out;
+}
+
+// S80：BM25 统计（契约见头文件）。累加口径逐行同 multi_segment_search 阶段 1（默认
+// 字段）与 search_fields_attributed 的 field_ext（命名字段）——一次视图收集内取齐
+// N / Σdl / df，不跨视图拼数。
+TermStats TextPlugin::term_stats(std::optional<std::string_view> field,
+                                 std::span<const std::string_view> terms) const {
+    TermStats st;
+    st.df.assign(terms.size(), 0);
+    if (!field || field->empty() || *field == kDefaultField) {
+        for (const auto& s : collect_default_segment_views()) {
+            st.doc_count += s.inv->live_doc_count();
+            st.sum_doc_len += s.inv->sum_doc_len();
+            for (std::size_t i = 0; i < terms.size(); ++i) {
+                st.df[i] += s.inv->doc_freq(terms[i]);
+            }
+        }
+        return st;
+    }
+    for (const auto& sv : collect_multi_field_segment_views()) {
+        for (const auto& fv : sv.fields) {
+            if (fv.field_name != *field) continue;
+            st.doc_count += fv.inv->live_doc_count();
+            st.sum_doc_len += fv.inv->sum_doc_len();
+            for (std::size_t i = 0; i < terms.size(); ++i) {
+                st.df[i] += fv.inv->doc_freq(terms[i]);
+            }
+        }
+    }
+    return st;
 }
 
 std::vector<Snippet> TextPlugin::highlight_snippets(std::string_view query,

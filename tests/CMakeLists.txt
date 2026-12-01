@@ -813,6 +813,20 @@ target_link_libraries(bitcask_c_api_shutdown_test PRIVATE
 )
 gtest_discover_tests(bitcask_c_api_shutdown_test ${_bitcask_test_props})
 
+# S80：bitcask_analyze / bitcask_term_stats。只走 C API（链 bitcask_shared）；
+# bitcask_io 只为 support/test_paths.hpp 的 scratch_dir()（.so 不导出 io 符号）。
+add_executable(bitcask_s80_analyze_term_stats_test s80_analyze_term_stats_test.cpp)
+target_link_libraries(bitcask_s80_analyze_term_stats_test PRIVATE
+    GTest::gtest_main
+    bitcask_shared
+    bitcask_io
+    bitcask_warnings
+    bitcask_sanitizers
+)
+target_compile_definitions(bitcask_s80_analyze_term_stats_test PRIVATE
+    BITCASK_JIEBA_DICT_DIR="${BITCASK_JIEBA_DICT_DIR}")
+gtest_discover_tests(bitcask_s80_analyze_term_stats_test ${_bitcask_test_props})
+
 # S17-1：index.manifest 格式测试——header-only（只需 gtest + zlib via codec）。
 add_executable(bitcask_index_manifest_test index_manifest_test.cpp)
 target_link_libraries(bitcask_index_manifest_test PRIVATE

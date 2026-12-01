@@ -391,4 +391,127 @@ BITCASK_API bitcask_error_t bitcask_search_text_highlight_ex(
     });
 }
 
+/* ===========================================================================
+ *  S80：分词与词统计（契约见 bitcask_text.h）
+ * ========================================================================= */
+
+BITCASK_API void bitcask_analyze_result_free(bitcask_analyze_result_t* result) {
+    if (!result) return;
+    if (result->tokens) {
+        for (std::size_t i = 0; i < result->count; ++i) std::free(result->tokens[i].term);
+        std::free(result->tokens);
+    }
+    std::free(result->normalized);
+    std::free(result);
+}
+
+BITCASK_API bitcask_error_t bitcask_analyze(bitcask_t* cask, const char* text,
+                                            uint32_t flags,
+                                            bitcask_analyze_result_t** out,
+                                            bitcask_fault_t* fault) {
+    return guarded(fault, [&]() -> bitcask_error_t {
+    if (!cask || !text || !out) return BITCASK_ERR_INVALID_OPTION;
+    *out = nullptr;
+    if ((flags & ~static_cast<uint32_t>(BITCASK_ANALYZE_QUERY)) != 0) {
+        return BITCASK_ERR_INVALID_OPTION;  // 保留位：⛔ 静默忽略将来才有含义的位
+    }
+    auto res = as_cpp_cask(cask)->analyze_text(
+        text, (flags & BITCASK_ANALYZE_QUERY) != 0);
+    if (!res) {
+        to_c_error(res.error(), fault);
+        return to_c_error_kind(res.error().kind);
+    }
+
+    // 物化：calloc 保证半成品可由 bitcask_analyze_result_free 整体回滚。
+    auto* r = static_cast<bitcask_analyze_result_t*>(
+        std::calloc(1, sizeof(bitcask_analyze_result_t)));
+    if (!r) { set_oom_fault(fault); return BITCASK_ERR_IO; }
+    r->struct_size = sizeof(bitcask_analyze_result_t);
+    auto oom = [&]() -> bitcask_error_t {
+        bitcask_analyze_result_free(r);
+        set_oom_fault(fault);
+        return BITCASK_ERR_IO;
+    };
+    const auto& norm = res->normalized;
+    r->normalized = static_cast<char*>(std::malloc(norm.size() + 1));
+    if (!r->normalized) return oom();
+    std::memcpy(r->normalized, norm.data(), norm.size());
+    r->normalized[norm.size()] = '\0';
+    r->normalized_len = norm.size();
+
+    const auto& toks = res->tokens;
+    if (!toks.empty()) {
+        r->tokens = static_cast<bitcask_token_t*>(
+            std::calloc(toks.size(), sizeof(bitcask_token_t)));
+        if (!r->tokens) return oom();
+        for (std::size_t i = 0; i < toks.size(); ++i) {
+            const auto& t = toks[i];
+            auto& d = r->tokens[i];
+            d.term = static_cast<char*>(std::malloc(t.term.size() + 1));
+            if (!d.term) return oom();
+            r->count = i + 1;  // 已分配的才计数（free 按 count 回收）
+            std::memcpy(d.term, t.term.data(), t.term.size());
+            d.term[t.term.size()] = '\0';
+            d.term_len = t.term.size();
+            d.position = t.info.position;
+            d.start_byte = t.info.start_byte;
+            d.end_byte = t.info.end_byte;
+            d.flags = t.synonym ? BITCASK_TOKEN_SYNONYM : 0u;
+        }
+    }
+    *out = r;
+    return BITCASK_OK;
+    });
+}
+
+BITCASK_API void bitcask_term_stats_free(bitcask_term_stats_t* stats) {
+    if (!stats) return;
+    std::free(stats->df);
+    std::free(stats);
+}
+
+BITCASK_API bitcask_error_t bitcask_term_stats(bitcask_t* cask, const char* field,
+                                               const char* const* terms,
+                                               size_t n_terms,
+                                               bitcask_term_stats_t** out,
+                                               bitcask_fault_t* fault) {
+    return guarded(fault, [&]() -> bitcask_error_t {
+    if (!cask || !out) return BITCASK_ERR_INVALID_OPTION;
+    *out = nullptr;
+    if (n_terms > 0 && !terms) return BITCASK_ERR_INVALID_OPTION;
+    std::vector<std::string_view> tv;
+    tv.reserve(n_terms);
+    for (std::size_t i = 0; i < n_terms; ++i) {
+        if (!terms[i]) return BITCASK_ERR_INVALID_OPTION;
+        tv.emplace_back(terms[i]);
+    }
+    std::optional<std::string_view> fld;
+    if (field) fld = std::string_view(field);
+    auto res = as_cpp_cask(cask)->term_stats(fld, tv);
+    if (!res) {
+        to_c_error(res.error(), fault);
+        return to_c_error_kind(res.error().kind);
+    }
+
+    auto* r = static_cast<bitcask_term_stats_t*>(
+        std::calloc(1, sizeof(bitcask_term_stats_t)));
+    if (!r) { set_oom_fault(fault); return BITCASK_ERR_IO; }
+    r->struct_size = sizeof(bitcask_term_stats_t);
+    r->doc_count = res->doc_count;
+    r->sum_doc_len = res->sum_doc_len;
+    r->n_terms = n_terms;
+    if (n_terms > 0) {
+        r->df = static_cast<uint64_t*>(std::malloc(n_terms * sizeof(uint64_t)));
+        if (!r->df) {
+            std::free(r);
+            set_oom_fault(fault);
+            return BITCASK_ERR_IO;
+        }
+        for (std::size_t i = 0; i < n_terms; ++i) r->df[i] = res->df[i];
+    }
+    *out = r;
+    return BITCASK_OK;
+    });
+}
+
 }  // extern "C"

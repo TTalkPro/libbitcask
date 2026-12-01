@@ -264,6 +264,24 @@ Cask::search_text_highlight(std::string_view query, std::size_t k,
     return HighlightSearchResult{std::move(*hits)};
 }
 
+// S80：分析器切词。不碰索引数据（只读 analyzer_ / synonym_map_，open 后不可变）⇒
+// 不过 prepare_search 的 flush 读屏障。
+std::expected<text::AnalyzedText, CaskFault>
+Cask::analyze_text(std::string_view text, bool query_side) {
+    if (is_closed()) return std::unexpected(err(CaskError::kClosed, "cask is closed"));
+    if (!text_) return std::unexpected(err(CaskError::kNoIndex));
+    return text_->analyze_tokens(text, query_side);
+}
+
+// S80：BM25 统计。读屏障同 search_text（调用前的写入可见），之后一次视图收集取齐。
+std::expected<text::TermStats, CaskFault>
+Cask::term_stats(std::optional<std::string_view> field,
+                 std::span<const std::string_view> terms) {
+    if (is_closed()) return std::unexpected(err(CaskError::kClosed, "cask is closed"));
+    if (auto g = prepare_search(); !g) return std::unexpected(g.error());
+    return text_->term_stats(field, terms);
+}
+
 // S7-4: 批量搜索公共骨架。空批早退 → 一次 prepare_search（flush 覆盖全批）→
 // 可选向量配置校验 → N 条查询并发跑共享 Search 池，保序写各自结果槽。
 std::vector<std::expected<TextSearchResult, CaskFault>>

@@ -58,6 +58,7 @@ static const char* const kAllTestDirs[] = {
     TDIR("txn"),
     TDIR("condbatch"),
     TDIR("veng"),
+    TDIR("s80"),
     TDIR("vhbatch"),
 };
 
@@ -2887,6 +2888,63 @@ static int test_iter_batch_view(void) {
     return fails;
 }
 
+/* S80：分词与词统计（纯 C 侧冒烟；七点细测在 s80_analyze_term_stats_test.cpp）。
+ * ⚠ 调用 ⛔ 写进 assert（Release 带 NDEBUG 会整个编掉），全走 S80_CHECK。 */
+#define S80_CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "FAIL test_analyze_term_stats: line %d: %s\n", __LINE__, #cond); \
+    if (cask) bitcask_close(cask); return 1; } } while (0)
+
+static int test_analyze_term_stats(void) {
+    const char* dir = TDIR("s80");
+    rmrf(dir);
+    bitcask_options_t opts;
+    bitcask_options_init(&opts);
+    opts.read_write = 1;
+    opts.enable_search = 1;
+    opts.analyzer_type = BITCASK_ANALYZER_WHITESPACE;
+    bitcask_t* cask = NULL;
+    bitcask_fault_t fault;
+    S80_CHECK(bitcask_open(dir, &opts, &cask, &fault) == BITCASK_OK);
+    S80_CHECK(bitcask_put(cask, (bitcask_slice_t){"k1", 2},
+                          (bitcask_slice_t){"red fox red", 11}, 0, &fault) == BITCASK_OK);
+    S80_CHECK(bitcask_put(cask, (bitcask_slice_t){"k2", 2},
+                          (bitcask_slice_t){"blue fox", 8}, 0, &fault) == BITCASK_OK);
+
+    bitcask_analyze_result_t* ar = NULL;
+    S80_CHECK(bitcask_analyze(cask, "Red FOX red", 0, &ar, &fault) == BITCASK_OK);
+    S80_CHECK(ar != NULL && ar->struct_size == sizeof(bitcask_analyze_result_t));
+    S80_CHECK(ar->count == 3 && strcmp(ar->normalized, "red fox red") == 0);
+    S80_CHECK(strcmp(ar->tokens[0].term, "red") == 0 && ar->tokens[0].position == 0);
+    S80_CHECK(strcmp(ar->tokens[1].term, "fox") == 0 && ar->tokens[1].position == 1);
+    S80_CHECK(ar->tokens[1].start_byte == 4 && ar->tokens[1].end_byte == 7);
+    S80_CHECK(ar->tokens[2].position == 2 && ar->tokens[2].flags == 0);
+    bitcask_analyze_result_free(ar);
+    ar = NULL;
+    S80_CHECK(bitcask_analyze(cask, "x", 0x80u, &ar, &fault) == BITCASK_ERR_INVALID_OPTION);
+    S80_CHECK(ar == NULL);
+
+    const char* terms[3] = {"red", "fox", "nope"};
+    bitcask_term_stats_t* ts = NULL;
+    S80_CHECK(bitcask_term_stats(cask, NULL, terms, 3, &ts, &fault) == BITCASK_OK);
+    S80_CHECK(ts != NULL && ts->struct_size == sizeof(bitcask_term_stats_t));
+    S80_CHECK(ts->doc_count == 2 && ts->sum_doc_len == 5 && ts->n_terms == 3);
+    S80_CHECK(ts->df[0] == 1 && ts->df[1] == 2 && ts->df[2] == 0);
+    bitcask_term_stats_free(ts);
+    bitcask_close(cask);
+    cask = NULL;
+
+    /* 非检索库 ⇒ NO_INDEX */
+    bitcask_options_init(&opts);
+    opts.read_write = 1;
+    rmrf(dir);
+    S80_CHECK(bitcask_open(dir, &opts, &cask, &fault) == BITCASK_OK);
+    S80_CHECK(bitcask_analyze(cask, "x", 0, &ar, &fault) == BITCASK_ERR_NO_INDEX);
+    S80_CHECK(bitcask_term_stats(cask, NULL, terms, 1, &ts, &fault) == BITCASK_ERR_NO_INDEX);
+    bitcask_close(cask);
+    printf("PASS test_analyze_term_stats\n");
+    return 0;
+}
+
 int main(void) {
     // 各用例使用固定 /tmp 路径且原先不清理——跨运行/跨二进制版本累积的
     // checkpoint 残留会污染 reopen（尤以向量批量用例敏感，陈旧 vec.ckpt →
@@ -2920,6 +2978,7 @@ int main(void) {
     failures += test_meta_string_array();
     failures += test_meta_filter_query();
     failures += test_merge_policy_files_checkpoint();
+    failures += test_analyze_term_stats();
 
     if (failures == 0) {
         printf("\n=== All C API tests passed ===\n");

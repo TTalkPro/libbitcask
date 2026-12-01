@@ -66,6 +66,29 @@ struct TextPrepared final : plugin::Prepared {
     search::ReduceJob job;
 };
 
+// S80：TextPlugin::analyze_tokens 的一个词（C API bitcask_analyze 的内核产物）。
+struct AnalyzedToken {
+    std::string term;
+    TokenInfo   info;              // position / start_byte / end_byte（AnalyzedText::normalized 坐标）
+    bool        synonym = false;   // 查询侧同义词展开出来的词（info 沿用源词的）
+};
+
+// S80：analyze_tokens 的结果。偏移相对 normalized（NFKC + 小写，即分析器内部坐标系，
+// 同 TextPlugin::snippets_for）；输入本已规范时 normalized == 原文。
+struct AnalyzedText {
+    std::string                normalized;
+    std::vector<AnalyzedToken> tokens;   // 按 (position, start, end, 原词先于同义词, term) 排
+};
+
+// S80：一组已切好的词在某字段上的 BM25 统计（C API bitcask_term_stats 的内核产物）。
+struct TermStats {
+    // 三者都是段级统计（打分用的同一套）：删除只翻 live 位，全死段立即退出视图；
+    // 其余段到封口（building）/ 段合并（封口段）才归正 ⇒ 之前可能高估。
+    std::uint64_t              doc_count   = 0;   // N
+    std::uint64_t              sum_doc_len = 0;   // Σdl
+    std::vector<std::uint64_t> df;                // 与输入 terms 同序（倒排列长，含未合并掉的已删）
+};
+
 class TextPlugin final : public plugin::CaskPlugin {
 public:
     // 构造 analyzer（可能因无效配置失败，caller 须查 has_analyzer()）。
@@ -277,6 +300,20 @@ public:
         if (query_terms.empty() || text.empty()) return {};
         return snippets_for(query_terms, text, opts);
     }
+
+    // S80：用本库分析器切 text（analyze_with_offsets 原样）。query_side = false ⇒ 索引侧
+    // （写文档时的切法）；true ⇒ 再加查询侧的同义词展开（search_text 对查询串做的那一步：
+    // 每个词换成它所在的同义词组，组内其它词 synonym = true、偏移沿用源词）。
+    // 去重后的 term 集与 search_text 实际查的词集一致。线程安全：是（const）。
+    [[nodiscard]] AnalyzedText analyze_tokens(std::string_view text,
+                                              bool query_side) const;
+    // S80：terms 在某字段上的 N / Σdl / df——与此刻 BM25 打分（G-on-the-fly：
+    // multi_segment_search / search_fields_attributed）用的**同一套数**：一次视图收集
+    // （封口段 + 各 building 段，全死段除外）内逐段累加 live_doc_count / sum_doc_len /
+    // doc_freq。field 空（nullopt 或 ""）⇒ 默认字段（同 search_text），否则该命名字段
+    // （同 search_fields）。删除后的收敛时机见 TermStats。线程安全：是。
+    [[nodiscard]] TermStats term_stats(std::optional<std::string_view> field,
+                                       std::span<const std::string_view> terms) const;
 
     // ---- 维护 ----
     // 死点压实（S10.11）。caller 负责 legacy rebase 标志。

@@ -285,6 +285,98 @@ BITCASK_API bitcask_error_t bitcask_search_text_highlight_ex(
     const bitcask_highlight_options_t* opts, uint32_t flags,
     bitcask_search_result_ex_t** out, bitcask_fault_t* fault);
 
+/* ===========================================================================
+ *  分词与词统计（S80）——只读，给要自己挑词 / 自己算 IDF 的调用方
+ *  （如 SAG 多跳检索挑桥接词）。纯新增：既有函数与结构零改动，SOVERSION 不变。
+ *
+ *  两个结果结构都以 struct_size 开头：库填 sizeof(本结构)（库编译时的布局）。
+ *  以后只在**尾部**追加字段；调用方读新字段前先比 struct_size，旧库给的结果里
+ *  没有就当缺省。token 数组元素 bitcask_token_t 的布局固定不变。
+ * ========================================================================= */
+
+/* bitcask_analyze 的 flags。其余位保留，给了 ⇒ BITCASK_ERR_INVALID_OPTION。 */
+#define BITCASK_ANALYZE_QUERY 0x1u   /* 查询侧管线：再做 search_text 对查询串做的同义词展开 */
+
+/* bitcask_token_t.flags */
+#define BITCASK_TOKEN_SYNONYM 0x1u   /* 同义词展开出来的词（原文里没有；偏移沿用源词） */
+
+typedef struct {
+    char*    term;        /* NUL 结尾，malloc（随 bitcask_analyze_result_free 释放） */
+    size_t   term_len;    /* term 的字节数（不含 NUL） */
+    uint32_t position;    /* 词位序号（分析器给的，从 0 起；ngram 同起点的 2/3-gram 可同位） */
+    uint32_t start_byte;  /* 在 normalized 里的字节区间 [start_byte, end_byte) */
+    uint32_t end_byte;
+    uint32_t flags;       /* BITCASK_TOKEN_* */
+} bitcask_token_t;
+
+typedef struct {
+    size_t           struct_size;     /* = sizeof(bitcask_analyze_result_t)，库填 */
+    bitcask_token_t* tokens;          /* 按 (position, start_byte, end_byte, 原词先于同义词, term) 排 */
+    size_t           count;
+    /* 偏移的坐标系：text 经 NFKC 归一化 + 小写后的串（分析器内部就在它上面切），NUL 结尾。
+       text 本已规范（小写 ASCII、常见 CJK 等）时与 text 逐字节相同；全角 / 大写 / 兼容字符
+       会让两者长度不同——要切原文请先比对 normalized。 */
+    char*            normalized;
+    size_t           normalized_len;
+} bitcask_analyze_result_t;
+
+/* 用**这棵库建库时定的分析器**（ngram / whitespace / jieba，含停用词、最短词长、词干等配置，
+ * 与写文档时同一个实例）切 text，回每个词的出现位。
+ *   text  : NUL 结尾 UTF-8（非法字节同写入路径一样被替换成 U+FFFD）。空串 ⇒ count == 0。
+ *   flags : 0 = 索引侧（写文档时的切法）；BITCASK_ANALYZE_QUERY = 查询侧：在索引侧结果上
+ *           再做同义词展开——每个词换成它所在的同义词组（同 bitcask_search_text 对查询串做的
+ *           那一步），组内其它词以 BITCASK_TOKEN_SYNONYM 标出、position / 偏移沿用源词。
+ *           去重后的 term 集 = bitcask_search_text 实际去查的词集。没配同义词时两者相同。
+ *   out   : 成功时 *out 指向新建结果，用完调 bitcask_analyze_result_free。
+ * 词干开着时 term 是词干，按偏移切回来的是原词形；同义词条目的 term 也不等于切片。
+ * 返回：非检索库（enable_search == 0 / 无分析器）⇒ BITCASK_ERR_NO_INDEX；已关 ⇒
+ * BITCASK_ERR_CLOSED；cask / text / out 为空或 flags 带保留位 ⇒ BITCASK_ERR_INVALID_OPTION。
+ * 不碰索引数据、不等索引追平。线程安全：是。 */
+BITCASK_API bitcask_error_t bitcask_analyze(bitcask_t* cask, const char* text,
+                                            uint32_t flags,
+                                            bitcask_analyze_result_t** out,
+                                            bitcask_fault_t* fault);
+
+/* 释放 bitcask_analyze 的结果。NULL 安全。 */
+BITCASK_API void bitcask_analyze_result_free(bitcask_analyze_result_t* result);
+
+typedef struct {
+    size_t    struct_size;   /* = sizeof(bitcask_term_stats_t)，库填 */
+    uint64_t  doc_count;     /* N：该字段的文档数（删除后的收敛时机见下方口径） */
+    uint64_t  sum_doc_len;   /* Σdl：同上文档的词数和；avgdl = sum_doc_len / doc_count（N == 0 时打分取 1） */
+    uint64_t* df;            /* n_terms 元，与输入 terms 同序（重复的词各给一份） */
+    size_t    n_terms;
+} bitcask_term_stats_t;
+
+/* 一组**已经切好的词**（通常先 bitcask_analyze）在某字段上的 BM25 统计。每个词逐字节精确查，
+ * 不再过分析器（大小写、全角等须调用方先规范——bitcask_analyze 给的 term 就是）。
+ *   field : NULL 或 "" ⇒ 默认字段（与 bitcask_search_text 同口径）；否则该命名字段（与
+ *           bitcask_search_fields 的 `field:term` 同口径，逐字段各自统计）。不存在的字段 ⇒ 全 0。
+ *   terms : n_terms 个 NUL 结尾 UTF-8；n_terms == 0 时 terms 可为 NULL（只回 N / Σdl）。
+ *   out   : 成功时 *out 指向新建结果，用完调 bitcask_term_stats_free。
+ * 口径（与此刻 BM25 打分**逐位一致**，idf = ln(1 + (N - df + 0.5) / (df + 0.5))）：
+ *   - 先过读屏障（同 bitcask_search_text：本调用之前完成的写入都已计入）；
+ *   - N / Σdl / df 取自**同一次段视图收集**（各封口段 + 正在写的 building 段，全死段除外），
+ *     逐段累加，不会 N 来自一个视图、df 来自另一个；
+ *   - 删除 / 覆盖只翻段内存活位，**N、Σdl、df 都是段级统计、按段收敛**（Lucene 式近似，
+ *     打分同样用它们）：某段文档全死 ⇒ 该段立即退出，三者立即扣掉它；否则该段的数不动——
+ *     正在写的 building 段到 checkpoint 封口（只写活文档）时归正，已封口的段到段合并（checkpoint
+ *     时死文档占比 ≥ 1/2 的段被重写）时归正。所以 merge 前三者都可能高估（df 含已删文档）。
+ *   - 持续写入期间两次调用之间数字会变；段内计数是无锁原子，并发写入下同一次调用的 N 与 df
+ *     不保证互相对齐（打分也一样）。
+ *   - 检索的查询缓存命中时，回的分来自算它时的那套统计（缓存按改动的词失效，封口 / 段合并
+ *     不失效），可能与此刻的 term_stats 对不上；现算的检索与 term_stats 逐位一致。
+ * 返回：非检索库 ⇒ BITCASK_ERR_NO_INDEX；已关 ⇒ BITCASK_ERR_CLOSED；cask / out 为空、
+ * n_terms > 0 而 terms 为空、某 terms[i] 为空 ⇒ BITCASK_ERR_INVALID_OPTION。线程安全：是。 */
+BITCASK_API bitcask_error_t bitcask_term_stats(bitcask_t* cask, const char* field,
+                                               const char* const* terms,
+                                               size_t n_terms,
+                                               bitcask_term_stats_t** out,
+                                               bitcask_fault_t* fault);
+
+/* 释放 bitcask_term_stats 的结果。NULL 安全。 */
+BITCASK_API void bitcask_term_stats_free(bitcask_term_stats_t* stats);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

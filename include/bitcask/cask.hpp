@@ -1105,6 +1105,19 @@ public:
                           const search::HighlightOptions& opts,
                           search::ColdText cold);
 
+    // S80：用本库建库时定的分析器切 text（TextPlugin::analyze_tokens）。query_side =
+    // true ⇒ 再加查询侧同义词展开（search_text 对查询串做的那一步）。只读、不过读屏障。
+    // 未启用搜索 ⇒ kNoIndex；已关 ⇒ kClosed。线程安全：是。
+    [[nodiscard]] std::expected<text::AnalyzedText, CaskFault>
+    analyze_text(std::string_view text, bool query_side = false);
+    // S80：已切好的 terms 的 N / Σdl / df（TextPlugin::term_stats）——先过读屏障（同
+    // search_text：调用前的写入可见），数字与此刻 BM25 打分所用的逐位一致；删除后
+    // 按段收敛、之前可能高估（见 text::TermStats）。field 空 ⇒ 默认字段（同 search_text），
+    // 否则该命名字段（同 search_fields）。未启用搜索 ⇒ kNoIndex。线程安全：是。
+    [[nodiscard]] std::expected<text::TermStats, CaskFault>
+    term_stats(std::optional<std::string_view> field,
+               std::span<const std::string_view> terms);
+
     // 同义词词典在 **open 时**经 `CaskOptions::synonym_map` 配置（不可变、并发安全）；
     // 运行期 setter 已移除（曾是配置项里唯一的竞态源，见 docs/design/thread-safety.md）。
 
