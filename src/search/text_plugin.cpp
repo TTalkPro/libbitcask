@@ -492,10 +492,18 @@ void TextPlugin::on_delete(std::string_view key, std::uint64_t tomb_ord,
             k2l_assign_locked(it, owned, tomb);
         }
     }
+    bool seg_emptied = false;
     if (have_prior && !prior.tomb && prior.seg) {
         (void)prior.seg->mark_dead(prior.docid);
+        // S81:这一删让整段全死 ⇒ 该段立即退出统计视图(N / Σdl / df 全局变了),
+        // 选择性失效只碰被删文档的词,不够 ⇒ 整缓存失效。
+        seg_emptied = prior.seg->live_doc_count() == 0;
     }
-    invalidate_cache();
+    if (seg_emptied) {
+        cache_.invalidate();
+    } else {
+        invalidate_cache();
+    }
 
     maybe_auto_compact();  // S12-2(S45-4:有宿主时投递独占维护)
 }
@@ -1670,6 +1678,9 @@ void TextPlugin::maybe_merge_segments() {
     }
     for (auto id : input_ids) (void)segment_set_->drop_pending(id);
     seg_dirty_.store(true, std::memory_order_relaxed);
+    // S81:统计重定基准(N / Σdl / df 变了,影响所有缓存条目的分;选择性失效碰不到)⇒ 整缓存失效。
+    // 放在新视图可见之后:进行中的查询拿旧统计算出的结果因失效代号前进(S45-6)不会写回。
+    cache_.invalidate();
 }
 
 // ---- S18-6：CaskPlugin flush/open 实装 ----
@@ -1884,6 +1895,9 @@ void TextPlugin::flush_building_slot(BuildingSlot& slot) {
         }
     }
     seg_dirty_.store(true, std::memory_order_relaxed);
+    // S81:统计重定基准(N / Σdl / df 变了,影响所有缓存条目的分;选择性失效碰不到)⇒ 整缓存失效。
+    // 放在新视图可见之后:进行中的查询拿旧统计算出的结果因失效代号前进(S45-6)不会写回。
+    cache_.invalidate();
 }
 
 // 全量封口(checkpoint / close 路径):inline building_ + 各分片段。契约:独占
@@ -1963,6 +1977,7 @@ bool TextPlugin::merge_building_slots(const std::vector<BuildingSlot*>& group) {
             s->store(std::make_shared<search::SealedSegment>(),
                      std::memory_order_release);
         }
+        cache_.invalidate();  // S81:这些槽的文档(全死)退出统计
         return true;
     }
     // 换入:同 flush_building_slot 的并发序——先切空各槽、再登记合并段
@@ -1991,6 +2006,9 @@ bool TextPlugin::merge_building_slots(const std::vector<BuildingSlot*>& group) {
         }
     }
     seg_dirty_.store(true, std::memory_order_relaxed);
+    // S81:统计重定基准(N / Σdl / df 变了,影响所有缓存条目的分;选择性失效碰不到)⇒ 整缓存失效。
+    // 放在新视图可见之后:进行中的查询拿旧统计算出的结果因失效代号前进(S45-6)不会写回。
+    cache_.invalidate();
     return true;
 }
 

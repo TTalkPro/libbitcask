@@ -827,6 +827,17 @@ target_compile_definitions(bitcask_s80_analyze_term_stats_test PRIVATE
     BITCASK_JIEBA_DICT_DIR="${BITCASK_JIEBA_DICT_DIR}")
 gtest_discover_tests(bitcask_s80_analyze_term_stats_test ${_bitcask_test_props})
 
+# S81：统计重定基准（封口 / 段合并 / 段全死）时查询缓存整体失效。只走 C API；bitcask_io 同 S80（scratch_dir）。
+add_executable(bitcask_s81_cache_rebase_test s81_cache_rebase_test.cpp)
+target_link_libraries(bitcask_s81_cache_rebase_test PRIVATE
+    GTest::gtest_main
+    bitcask_shared
+    bitcask_io
+    bitcask_warnings
+    bitcask_sanitizers
+)
+gtest_discover_tests(bitcask_s81_cache_rebase_test ${_bitcask_test_props})
+
 # S17-1：index.manifest 格式测试——header-only（只需 gtest + zlib via codec）。
 add_executable(bitcask_index_manifest_test index_manifest_test.cpp)
 target_link_libraries(bitcask_index_manifest_test PRIVATE
