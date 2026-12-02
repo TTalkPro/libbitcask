@@ -12,6 +12,7 @@
 | 短语 / 近邻 | `search_phrase` / `search_near` | 词位置感知 | [`api-cpp.md`](api-cpp.md) |
 | 布尔检索 | `bool_search` | `+` 必须 / `-` 排除 / 裸词可选、括号分组与引号短语（没有 AND / OR / NOT 关键字） | [`api-cpp.md`](api-cpp.md) |
 | 多字段 | `search_fields` | `field:term^boost` 语法 | [`api-cpp.md`](api-cpp.md) |
+| 多字段（BM25F） | `search_fields_bm25f` | S83：按字段权重合成词频再统一归一 / 饱和（治短字段被放大）；C API：`bitcask_search_fields_bm25f` | [`api-cpp.md`](api-cpp.md) / [`api-c.md`](api-c.md) §13.6b |
 | 模糊 / 通配符 | `search_fuzzy` / `search_wildcard` | Levenshtein / `*?` 模式 | [`api-cpp.md`](api-cpp.md) |
 | 高亮 | `search_text_highlight` | 命中片段截取 | [`api-cpp.md`](api-cpp.md) |
 | **分词与词统计** | `analyze_text` / `term_stats` | 用建库时定的分析器切词（可选查询侧同义词展开）；取已切好词的 N / Σdl / df，与此刻 BM25 打分**逐位一致**（删除后按段收敛，之前可能高估）。C API：`bitcask_analyze` / `bitcask_term_stats` | [`api-cpp.md`](api-cpp.md) §5.4 / [`api-c.md`](api-c.md) §13.14 |

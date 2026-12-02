@@ -5,13 +5,49 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`14.0.0`**；库 `SOVERSION` = **`14`**（= major）；
+`bitcask_version_*` = **`15.0.0`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
 `field.schema` = **FSCH v1**。
 **盘上格式破坏不驱动 major**（3.1.0 / 5.1.0 两次先例）——major 只在 ABI 破坏时 bump
 （4.0.0 / 5.0.0 / 6.0.0 / 7.0.0 / 8.0.0 / 9.0.0 皆是）。
+
+---
+
+## [15.0.0] - 2026-12-02（S83：BM25F 多字段检索）
+
+> **版本语义**：MAJOR **15.0.0**（仓主 2026-12-02 定）。**C++ ABI 破坏**，`SOVERSION` **14 → 15**：S83 给 `bm25::TermIndex`
+> 加纯虚函数 `term_postings`（vtable 变，与 4.0.0～9.0.0 / 14.0.0 改 `TermIndex` 同一情形）。**C API 只追加**
+> （`bitcask_search_fields_bm25f` + `bitcask_field_weight_t`），既有 C 函数签名与行为不变；**盘上格式**
+> （`bitcask.meta` v5 / v6、BCOK v1-v3 / BCOM v1-v4 / FSCH v1）与 14.0.0 完全相同，已有目录直接打开。
+> 只链 C API 的下游换 `.so` 后重新链接即可（SONAME 变了）；用 C++ 头文件的要重编。
+
+### Added
+
+- **BM25F 多字段检索**（S83；反馈 [`2026-12-02-search-fields-per-field-bm25-overweights-short-fields-want-bm25f`](feedbacks/2026-12-02-search-fields-per-field-bm25-overweights-short-fields-want-bm25f.md)，bitcask）：
+  C++ `Cask::search_fields_bm25f(query, fields, k, filter)` / `TextPlugin::search_fields_bm25f`、`search::FieldWeight{field, weight, b}`、
+  C `bitcask_search_fields_bm25f` + `bitcask_field_weight_t`。按文档合成 `tf̃ = Σ_f w_f·tf_f / (1 − b_f + b_f·dl_f/avgdl_f)`，每个词饱和一次；
+  df = 任一参与字段含该词的文档数（逐文档并集，精确），N = 默认字段文档数，全局统计（封口前后同分）。单字段、权重 1 时等于该字段的 BM25。
+  穷举打分，没有 `search_fields` 那样逐字段先截 top-k 的近似。query 为词袋（可带 `^boost`），`+` / `-` / `field:` 与非法字段参数 ⇒ `kInvalidOption`。
+- `bm25::TermIndex::term_postings(term, FlatPostings&)`：一个词的 posting 快照（不判活、不带长度），`InvertedIndex` / `MmapSegment`（`MmapFieldIndex`）
+  复用各自 bool 检索的取数路径。
+
+### Changed
+
+- 文档：`search_fields` 写明是「逐字段 BM25 加权相加 + 逐字段 top-k 近似」，按字段加权时改用 `search_fields_bm25f`。
+- ⚠️ **C++ ABI**：`bm25::TermIndex` 加纯虚函数 `term_postings(term, FlatPostings&)`（`InvertedIndex` / `search::MmapSegment`
+  / `MmapFieldIndex` 同步实现）⇒ `SOVERSION` 14 → 15，**下游 C++ 使用方需重新编译**。
+
+### 验证
+
+- GCC Release（LTO + `-Werror`）全量构建零告警；`ctest` **1035 / 1035** 通过（含新增的 `s83_search_fields_bm25f_test`
+  6 例；另有 2 例 RSS 探针用例按设计 disabled）。
+- ABI：C++ 侧 `bm25::TermIndex` 加纯虚函数（vtable 变）⇒ `SOVERSION` 14 → 15；
+  C ABI 只追加 `bitcask_search_fields_bm25f` 与 `bitcask_field_weight_t`，既有符号与结构零增删改。
+- 盘上格式不变（`bitcask.meta` v5 / v6、BCOK v1-v3 / BCOM v1-v4、FSCH v1）⇒ 14.x 建的目录直接打开。
+- 下游实测（bitcask_sag，MuSiQue 11,656 段，title 2 / body 1）：R@10 由逐字段相加的 53.22 → BM25F **54.82**
+  （同设置的 FTS5 `bm25()` 55.12、论文 54.50）；下游自己的库与查询词 51.07 → **52.83**。
 
 ---
 
@@ -2905,7 +2941,8 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
-[Unreleased]: https://github.com/davidalphafox/libbitcask/compare/14.0.0...HEAD
+[Unreleased]: https://github.com/davidalphafox/libbitcask/compare/15.0.0...HEAD
+[15.0.0]: https://github.com/davidalphafox/libbitcask/compare/14.0.0...15.0.0
 [14.0.0]: https://github.com/davidalphafox/libbitcask/compare/13.2.0...14.0.0
 [13.2.0]: https://github.com/davidalphafox/libbitcask/compare/13.1.2...13.2.0
 [13.1.2]: https://github.com/davidalphafox/libbitcask/compare/13.1.1...13.1.2

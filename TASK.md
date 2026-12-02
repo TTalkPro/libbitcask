@@ -10,6 +10,28 @@
 
 ---
 
+## 🟢 S83 · BM25F 多字段检索（2026-12-02 立项、同日完成，随 15.0.0 发版）
+
+> 来源：下游 bitcask 反馈 [`feedbacks/2026-12-02-search-fields-per-field-bm25-overweights-short-fields-want-bm25f.md`](feedbacks/2026-12-02-search-fields-per-field-bm25-overweights-short-fields-want-bm25f.md)。
+> 病因：`TextPlugin::search_fields_attributed` 逐字段各算 BM25（各字段自己的 df / avgdl / 饱和）再乘 boost 相加：标题这类短字段
+> df 小、idf 大、tf 近饱和，加权后被放大。MuSiQue（11,656 段，title 2 / body 1）上 R@10 49.69，同设置的 FTS5 `bm25()`（BM25F）55.12。
+> 另：每个字段先各取前 k_req 再相加，是近似。
+> 复核结果（2026-12-02，同一库同一套查询词直接比两个 C 函数）：FTS5 同款分词下 `search_fields` R@10 53.22 → `search_fields_bm25f` **54.82**
+> （FTS5 55.12、论文 54.50）；bitcask_sag 的库与查询词下 51.07 → 52.83。BM25F 稳定高 1.6～1.8 点；反馈原说「5 点全来自合分公式」偏高，
+> 其余差距在下游（已回填进反馈）。
+> 做法：不改 `search_fields`（缺省行为不变），新增 BM25F 入口；`TermIndex` 加 `term_postings` 取原始 posting，`TextPlugin` 逐词跨段跨字段
+> 按文档合成 tf̃ 后穷举打分。版本：**MAJOR 15.0.0**（仓主 2026-12-02 定，C++ ABI 破坏 ⇒ `SOVERSION` 14 → 15；C API 只追加）。
+
+| 项 | 状态 |
+|---|---|
+| S83-1 `bm25::TermIndex::term_postings(term, FlatPostings&)`（纯虚）；`InvertedIndex`（`snapshot_flat`）、`MmapSegment::term_postings(field, …)`（`find_term` + `decode_rec`）、`MmapFieldIndex` 适配 | ✅ |
+| S83-2 `search::FieldWeight{field, weight, b}`；`TextPlugin::search_fields_bm25f` + `bm25f_check`：词袋叶子 → 分析器 → 同义词；参与字段的 N_f / Σdl_f 一次视图收集，N 取默认字段（同 `term_stats`）；逐词跨段跨字段按 LSN 合成 tf̃（dl 取该字段自身词数，S56 口径），df = 合成后非零的文档数，一次饱和累加；全序排序后判活 / filter / 外部 key | ✅ |
+| S83-3 `Cask::search_fields_bm25f`（参数不合法 ⇒ `kInvalidOption`）；C `bitcask_search_fields_bm25f` + `bitcask_field_weight_t`（filter 可空） | ✅ |
+| S83-4 测试 `tests/s83_search_fields_bm25f_test.cpp`（6 个）：两字段手算（含与 `search_fields` 反序的对照）、逐字段 b、单字段 = `search_text` 同分同序（封口前后）、封口前后同分、top-k 前缀与 `^boost` 倍数、参数校验 | ✅ |
+| S83-5 文档：`doc/api-c.md` §13.6b、`doc/api-cpp.md`（`search_fields` 补注近似与放大问题）、`doc/features-zh.md`；CHANGELOG `[15.0.0]`；反馈回填 | ✅ |
+
+---
+
 ## 🟢 S82 · 逐段检索（布尔 / 短语 / 近邻 / 模糊 / 通配）用全局统计打分（2026-12-02 立项、同日完成，随 14.0.0 发版）
 
 > 来源：下游 bitcask 反馈 [`feedbacks/2026-12-02-bool-and-per-segment-searches-score-with-local-stats-before-seal.md`](feedbacks/2026-12-02-bool-and-per-segment-searches-score-with-local-stats-before-seal.md)。
