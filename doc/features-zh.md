@@ -10,7 +10,7 @@
 | 结构化文档 | `put_doc`（`DocInput`） | text + 可选 meta + 可选 vector + 多字段 | [`api-cpp.md`](api-cpp.md) |
 | 词袋检索 | `search_text` | BM25 + meta 过滤，支持 `offset` 分页 | [`api-cpp.md`](api-cpp.md) |
 | 短语 / 近邻 | `search_phrase` / `search_near` | 词位置感知 | [`api-cpp.md`](api-cpp.md) |
-| 布尔检索 | `bool_search` | AND / OR / NOT 查询语法 | [`api-cpp.md`](api-cpp.md) |
+| 布尔检索 | `bool_search` | `+` 必须 / `-` 排除 / 裸词可选、括号分组与引号短语（没有 AND / OR / NOT 关键字） | [`api-cpp.md`](api-cpp.md) |
 | 多字段 | `search_fields` | `field:term^boost` 语法 | [`api-cpp.md`](api-cpp.md) |
 | 模糊 / 通配符 | `search_fuzzy` / `search_wildcard` | Levenshtein / `*?` 模式 | [`api-cpp.md`](api-cpp.md) |
 | 高亮 | `search_text_highlight` | 命中片段截取 | [`api-cpp.md`](api-cpp.md) |

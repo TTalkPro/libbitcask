@@ -9,12 +9,16 @@
 
 变更历史见 [`CHANGELOG.md`](CHANGELOG.md)。
 
+当前版本 **14.0.0**（`SOVERSION` 14）。C++ ABI 有破坏性变更（`bm25::TermIndex` 查询方法加尾参、`CaskRangeIter` 布局变），
+用 C++ 头文件的下游需重新编译；只链 C API 的下游换 `.so` 后重新链接即可。盘上格式未变，已有数据目录直接打开。
+
 ---
 
 ## 能做什么
 
 - **KV**：`put` / `get` / `remove`、原子批（崩溃后整批 all-or-nothing，提交对并发读者一次可见）、多键事务 `TxnCask`、零拷贝读、全表迭代、`[lo, hi)` 有序 range 扫描、并行扫描。
-- **检索**：BM25 全文（词袋 / 短语 / 近邻 / 布尔 / 多字段 / 模糊 / 通配符 / 高亮 / 同义词）、向量 ANN（HNSW / IVF-RaBitQ / DiskANN）、RRF 混合检索。
+- **免分配批视图**：全表迭代与 range 扫描都有 `next_batch_view`（C++）/ `*_next_batch_view`（C API）——一批 key / value / meta 借库内存储，稳态零堆分配，适合「扫完即用、不保留」的路径。
+- **检索**：BM25 全文（词袋 / 短语 / 近邻 / 布尔 / 多字段 / 模糊 / 通配符 / 高亮 / 同义词）、向量 ANN（HNSW / IVF-RaBitQ / DiskANN）、RRF 混合检索。各检索形态统一用全局 N / avgdl / df 打分（逐段统计在段封口前不可比）。
 - **分词与词统计**（S80）：用库自己的分析器切词（`analyze_text` / `bitcask_analyze`），取一组词的 N / Σdl / df（`term_stats` / `bitcask_term_stats`，与此刻 BM25 打分逐位一致）——供调用方自己算 IDF、挑多跳检索的「桥接词」。
 - **运维**：后台分级归并、merge、备份、离线迁移工具、状态内省。
 

@@ -10,6 +10,29 @@
 
 ---
 
+## 🟢 S82 · 逐段检索（布尔 / 短语 / 近邻 / 模糊 / 通配）用全局统计打分（2026-12-02 立项、同日完成，随 14.0.0 发版）
+
+> 来源：下游 bitcask 反馈 [`feedbacks/2026-12-02-bool-and-per-segment-searches-score-with-local-stats-before-seal.md`](feedbacks/2026-12-02-bool-and-per-segment-searches-score-with-local-stats-before-seal.md)。
+> 病因：`TextPlugin::bool_search` / `search_phrase` / `search_near` / `search_fuzzy` / `search_wildcard` 逐段 `s.inv->…` 求分后直接
+> 合并，各段用段内 N / Σdl / df（`InvertedIndex` 的 `live_doc_count_` / `sum_doc_len_`、`MmapSegment` 的字段统计）。封口前新写入
+> 分散在各分片 building 段里 ⇒ 段间分数不可比：三篇相同正文 `bool_search("beta")` 得 0.288 / 0.182 / 0.182（`search_text` 都是
+> 0.357），`(+beta alpha)` 把没有 alpha 的文档排前面；checkpoint / 重开后才对。`search_text` / `search_fields` 早就是 G-on-the-fly。
+> 仓主 2026-12-02 定：**改接口、发 MAJOR**（`TermIndex` 虚函数签名变 ⇒ C++ ABI 破坏，SOVERSION 14）；同日再定：S75-3 range 批视图
+> 合进来，**一起发 14.0.0**（见 S75-10）。C API 不变（S82 部分）。已于 14.0.0 发版。
+
+| 项 | 状态 |
+|---|---|
+| S82-1 `ExtStats` 加 `df_fn`（按需查全局 df；模糊 / 通配各段自己展开词，查询前不知道词集）；内核新增 `detail::resolve_df`（df 列表 → `df_fn` → 本段），`score_bow_topk` / `phrase_search_impl`（首词 df）/ `bool_search_impl`（BMW 与一般路径）/ `bool_tree_impl` 接全局 df | ✅ |
+| S82-2 `TermIndex` 的 `search_phrase` / `search_near` / `bool_search` / `bool_search_tree` / `search_fuzzy` / `search_wildcard` 加尾参 `const ExtStats* ext = nullptr`；`InvertedIndex`、`MmapSegment`、`MmapFieldIndex` 同步：给了 ext ⇒ N / Σdl / df 用全局值 | ✅ |
+| S82-3 `search::global_ext_stats(views)`（`segment_query.hpp`，口径同 `multi_segment_search` 阶段 1；df 按需跨段 `doc_freq` 求和并记忆）；`TextPlugin` 五个入口（布尔扁平 / 树形、短语、近邻、模糊、通配）每次查询建一份传给各段 | ✅ |
+| S82-4 测试 `tests/s82_segment_global_stats_test.cpp`：相同正文封口前同分（五种 + 树形布尔）；确定语料上封口前的分 == checkpoint 后的分（含重开后封口段与新 building 段并存、模糊 / 通配只在部分分片出现的词）；`(+beta alpha)` 与 `search_text` 同序同分 | ✅ |
+| S82-5 文档：`doc/api-c.md` §13.5 / `doc/api-cpp.md` / `doc/features-zh.md` 改正「AND/OR/NOT」（解析器只认 `+` / `-` / 括号 / 引号，反馈顺带报的），写明打分口径；CHANGELOG `[Unreleased]`；反馈回填 | ✅ |
+
+**口径变化（记下）**：idf 的 df 统一用跨段 `doc_freq` 之和（posting 长度、含未合并掉的已删）——与 `search_text` / `bitcask_term_stats`
+同口径。此前这五种检索的一般路径用段内 live df，所以单段库在**有删除**时分数也会微变（无删除时不变）。`explain` 仍是段内统计，没改。
+
+---
+
 ## 🟢 S81 · 统计重定基准时查询缓存整体失效（2026-11-30 立项、同日完成，未提交）
 
 > 来源：S80 落地时发现（S80 落地记录第 2 条）。仓主 2026-11-30 定：立 S81 并修；S80 记录的另两条（删除后 N 不立即变、
@@ -135,8 +158,8 @@
 
 > 来源：S71-4 ⏸（下游反馈 [`feedbacks/2026-11-23-keydir-scan-preads-each-value-and-range-prefetch-slower.md`](feedbacks/2026-11-23-keydir-scan-preads-each-value-and-range-prefetch-slower.md) 第 3 条）。
 > 2026-11-23 下游拍板：视图归库所有（借用，需保留外部复制）、新入口不动老 ABI、扫描与 range 都做。
-> 设计稿：[`doc/scan-batch-view-design-zh.md`](doc/scan-batch-view-design-zh.md)（已定稿；扫描半边随 13.0.0 发版；range 半边 2026-11-24 做完，**实测没到门槛**，同日拍板**暂不发**、留到下次 MAJOR 同车——见 S75-3 / S75-8 / S75-9。
-> **代码不在 main 上**：发 13.1.1 前已回退，完整实现在分支 `s75-3-range-batch-view`；main 上的设计稿是 range 半边做完之前的版本，含实测表的版本在分支上）。
+> 设计稿：[`doc/scan-batch-view-design-zh.md`](doc/scan-batch-view-design-zh.md)（已定稿；扫描半边随 13.0.0 发版；range 半边 2026-11-24 做完，**实测没到门槛**，同日拍板**暂不发**、留到下次 MAJOR 同车——见 S75-3 / S75-8 / S75-9；
+> 2026-12-02 合回 main，**随 14.0.0 发**——见 S75-10）。
 
 | 项 | 状态 |
 |---|---|
@@ -144,9 +167,9 @@
 | S75-1b 评审：前提逐条核实通过（映射不撤换 / LRU 逐出不悬垂 / move 不搬堆缓冲）；收益重估——理论上限约 15%，JVM 绑定端到端估计个位数；改为分两步：扫描先行，Linux 实测 ≥ 10% 再做 range | ✅ |
 | S75-2 `CaskIter::next_batch_view`（key 扁平缓冲 + holder 担保 + EntryView 数组，稳态零分配）；`next()` 改为其拷贝包装，同一份 `next_row` | ✅ 扫描 |
 | S75-2a 顺带修复：全表迭代器 `see_tombstones=true` 从不交出墓碑——`next_merged_key` 没把开关透传给归并层（`include_tombs` 恒 false），墓碑在归并层就被抵消。改为透传；`drain_live_keys` 补「只收活 key」防御 | ✅ |
-| S75-3 `CaskRangeIter::next_batch_view`（holder 实为 `Fetched`：映射 `shared_ptr` / `pread` 记录 / 退回 `get` 的 `GetResultView` 三选一；`next()` 与视图版共用 `fetch_row` 一份判定；预取并发 / 自适应串行保留） | ✅ 2026-11-24，未发版。⚠️ 实测没到门槛：比 owned `next()` 每行省 11～38 ns，不预取 4%～10%、`prefetch=256` 时 5%～12%（门槛 10%）。仓库里没有扫描半边的实测记录，range 这半边是做完后补量的 |
+| S75-3 `CaskRangeIter::next_batch_view`（holder 实为 `Fetched`：映射 `shared_ptr` / `pread` 记录 / 退回 `get` 的 `GetResultView` 三选一；`next()` 与视图版共用 `fetch_row` 一份判定；预取并发 / 自适应串行保留） | ✅ 2026-11-24 做完，随 14.0.0 发（S75-10）。⚠️ 实测没到门槛：比 owned `next()` 每行省 11～38 ns，不预取 4%～10%、`prefetch=256` 时 5%～12%（门槛 10%）。仓库里没有扫描半边的实测记录，range 这半边是做完后补量的 |
 | S75-4 C API `bitcask_iter_next_batch_view`（`*_view` 命名先例，批接口，无 free 函数） | ✅ |
-| S75-4r C API `bitcask_range_iter_next_batch_view` + `bitcask_range_entry_view_t` | ✅ 2026-11-24，未发版 |
+| S75-4r C API `bitcask_range_iter_next_batch_view` + `bitcask_range_entry_view_t` | ✅ 2026-11-24 做完，随 14.0.0 发 |
 | S75-5 测试：`iter_batch_view_test.cpp`（7 例：批内 key 缓冲增长 / 跨批大小对拍 / meta·filter·prefix 对拍 / 跨 close 可读 / owned·view 混用 / 重开 / 空库·未 start·max_n=0）+ `c_api_test.c::test_iter_batch_view`（`_ex` vs `_view` 对拍、非法参数、close 后可读） | ✅ 扫描 |
 | S75-5r 测试：`range_batch_view_test.cpp`（6 例：惰性 / 自适应预取 / 显式 4 线程 × 批大小 1～1000 与 owned 对拍、owned·view 混用、跨 close 可读且 close 后推进 `kClosed`、快照版本被两次 merge 合并后 key 落扁平缓冲且批内多次增长、重开、空批 / `max_n = 0`）+ `c_api_test.c::test_range_batch_view` | ✅ 2026-11-24 |
 | S75-6 文档（api-c §11.3a 与所有权表 / api-cpp §6 / 头注释）与反馈「回没回」收口 | ✅ 扫描 |
@@ -154,10 +177,10 @@
 | S75-7 顺带修复构建环境：`build-msvc-release` / `-debug` 的 Ninja 头文件依赖跟踪失效（CMake 记的 `msvc_deps_prefix` 是中文「注意: 包含文件:」，cl.exe 实际输出英文 → `ninja -t deps` 显示 `#deps 0`，改头文件不触发重编，旧布局的 .obj 被链进新代码）。`Enter-MsvcEnv.ps1` 固定 `VSLANG=1033`，两个目录重新做编译器探测并全量重编 | ✅ |
 | S75-8 顺带：预取的 `keys` / `slots` 不再每批新分配（`prefetch=256` 的 owned `next()` 快 6%～12%）；首版每行构造 `Fetched` 让不预取的 `next()` 慢了 9%～10%，改为成员 `cur_` 逐行复用后回到持平（±4%） | ✅ |
 | S75-9 发版口径：`CaskRangeIter` 私有成员重排 + 新增，对象布局变——与 13.0.0 给 `CaskIter` 加缓冲同一情形，按先例发版取 MAJOR；C API 纯新增、盘上格式不变。**不发的代价**：只回退 S75-3 / 4r / 5r / 6r，扫描半边与 S75-8 不受影响 | ✅ 2026-11-24 拍板**暂不发**，留到下次 MAJOR 同车；发 13.1.1 前已从 main 回退（S78-5） |
+| S75-10 合回 main（2026-12-02，仓主定随 S82 的 MAJOR 一起发 14.0.0）：`git show 0ce2cbe` 的代码 / 测试 / 两份 API 文档 / 设计稿以补丁打进工作区（没 cherry-pick、没提交）；`tests/c_api_test.c` 里 S80 之后插进来的用例挡住了一个块，手工放到 `main` 前；记录类文件（TASK / CHANGELOG / feedbacks）手改为「随 14.0.0 发」 | ✅ |
 
-> **S75-3 / 4r / 5r / 6r / 8 目前不在 main 上**：2026-11-24 发 13.1.1 之前回退，代码、测试与两份 API 文档的对应章节都在分支
-> `s75-3-range-batch-view`（`a286679`）。表里的 ✅ 指「做完了并验证过」，不是「在 main 上」。
-> 下次 MAJOR 要带上：从该分支 cherry-pick `0ce2cbe`，或 revert main 上的回退提交。
+> **S75-3 / 4r / 5r / 6r / 8 已合回 main**（2026-12-02，S75-10，随 14.0.0 发）：2026-11-24 发 13.1.1 之前曾回退到分支
+> `s75-3-range-batch-view`（`a286679`）；这次以 `0ce2cbe` 的补丁打回工作区，分支可留可删。
 
 > S75 验证（Windows，2026-11-23，均在修好依赖跟踪、干净重编之后）：Release ctest 994/994；Debug ctest 994/994；
 > ASan 迭代器相关 30 例（IterBatchView / CApi / FlushAfterIter / CrashRecovery 迭代器 / V61BatchFold / Scanner / PrefixScan）

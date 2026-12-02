@@ -5,7 +5,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`13.2.0`**；库 `SOVERSION` = **`13`**（= major）；
+`bitcask_version_*` = **`14.0.0`**；库 `SOVERSION` = **`14`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
@@ -14,6 +14,59 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 （4.0.0 / 5.0.0 / 6.0.0 / 7.0.0 / 8.0.0 / 9.0.0 皆是）。
 
 ---
+
+## [14.0.0] - 2026-12-02（S82：逐段检索用全局统计打分；S75-3：range 免分配批视图）
+
+> **版本语义**：MAJOR **14.0.0**（仓主 2026-12-02 定）。**C++ ABI 破坏**，`SOVERSION` **13 → 14**：S82 给 `bm25::TermIndex`
+> 六个虚函数加尾参、`bm25::ExtStats` 加成员；S75-3 让 `CaskRangeIter` 的私有成员重排并新增（对象布局变，与 13.0.0 给
+> `CaskIter` 加批视图缓冲同一情形）。**C API 只追加**（`bitcask_range_iter_next_batch_view` + `bitcask_range_entry_view_t`），
+> 既有 C 函数签名与行为不变；**盘上格式**（`bitcask.meta` v5 / v6、BCOK v1-v3 / BCOM v1-v4 / FSCH v1）与 13.2.0 完全相同，已有目录直接打开。
+> 只链 C API 的下游换 `.so` 后重新链接即可（SONAME 变了）；用 C++ 头文件的要重编。
+
+### Added
+
+- **range 免分配批视图**（S75-3，S75 的 range 半边；2026-11-24 做完、当时没到收益门槛而暂不发，留到这次 MAJOR 同车；反馈
+  [`2026-11-23-keydir-scan-preads-each-value-and-range-prefetch-slower`](feedbacks/2026-11-23-keydir-scan-preads-each-value-and-range-prefetch-slower.md) 第 3 条，keelson；
+  设计 [`doc/scan-batch-view-design-zh.md`](doc/scan-batch-view-design-zh.md)）：C++ `CaskRangeIter::EntryView` / `CaskRangeIter::next_batch_view(max_n)`，
+  C API `bitcask_range_entry_view_t` / `bitcask_range_iter_next_batch_view`。遍历语义、快照一致性、
+  `lo` / `hi` / `prefetch` / `want_meta` / `filter` 都与 owned 版相同（输出序与内容一致），区别只在所有权：
+  key / value / meta **借迭代器内部的存储**，整批稳态零堆分配，没有也不需要 free 函数。
+  有效期到本迭代器的下一次推进调用为止；`bitcask_close` 不算推进，当前批读完再 release 即可，
+  但 close 后不可再推进（`BITCASK_ERR_CLOSED`）。可与 `next()` / `*_next_batch_ex` 混用。
+  - ⚠️ **收益没到 S75 定的门槛**：Linux 实测（20 万 key、200 B 值、页缓存热）比 owned `next()`
+    每行省 11～38 ns——不预取 4%～10%，`prefetch=256` 时 5%～12%；门槛是 10%。只在「扫完即用、不保留」的路径上用它。
+  - 回归 `RangeBatchViewTest.*`（6 例）、C `test_range_batch_view`。
+
+### Fixed
+
+- **布尔 / 短语 / 近邻 / 模糊 / 通配检索封口前排序错**（S82，下游 bitcask 反馈
+  [`2026-12-02-bool-and-per-segment-searches-score-with-local-stats-before-seal`](feedbacks/2026-12-02-bool-and-per-segment-searches-score-with-local-stats-before-seal.md)）：
+  这五种检索逐段求分后直接合并，各段用的是段内 N / avgdl / df；封口前新写入分散在各分片 building 段里，段间分数不可比——三篇正文相同的
+  文档 `bitcask_bool_search("beta")` 得 0.288 / 0.182 / 0.182（`search_text` 都是 0.357），`(+beta alpha)` 把没有 alpha 的文档排在前面；
+  checkpoint / 重开后才对。现在与 `search_text` 一样做 G-on-the-fly：每次查询先跨段汇总 N / Σdl，df 按需跨段求和（模糊 / 通配各段自己
+  展开的词也查得到），各段用同一份统计打分。结果集合本来就对，只改分数与排序。
+  - 口径：idf 的 df 统一用跨段 `doc_freq` 之和（含未合并掉的已删，同 `search_text` / `bitcask_term_stats`）；此前这五种检索的一般路径用段内
+    live df ⇒ 单段库在有删除时分数也会微变。`explain` 仍是段内统计。
+
+### Changed
+
+- ⚠️ **C++ ABI**：`bm25::TermIndex` 的 `search_phrase` / `search_near` / `bool_search` / `bool_search_tree` / `search_fuzzy` / `search_wildcard`
+  加尾参 `const ExtStats* ext = nullptr`（`InvertedIndex`、`search::MmapSegment` / `MmapFieldIndex` 同步）；`bm25::ExtStats` 加成员
+  `df_fn`（按需查全局 df）；新增 `search::global_ext_stats(views)`（S82）。`CaskRangeIter` 私有成员重排并新增（S75-3）。
+  源码兼容（新参数有缺省值），二进制不兼容 ⇒ 重编。
+- `CaskRangeIter::next()` 开预取时快 6%～12%（S75-8，`prefetch=256`，同上负载 341～355 → 313～321 ns/行）：
+  预取的 `keys` / `slots` 两个 vector 不再每批新分配，Entry 只搬一次。不预取时与 13.x 持平（±4%，噪声内）。
+  预取路径 close 之后推进也立刻报 `kClosed`（此前会先把缓冲里剩的出完）。
+- 文档：`bitcask_bool_search` 的语法写清——`+` 必须 / `-` 排除 / 裸词可选、括号与引号短语；**没有 AND / OR / NOT 关键字**（此前 `api-c.md`
+  §13.5 标题写了「AND/OR/NOT」，与解析器不符，反馈顺带报的）。
+
+### 验证
+
+- GCC Release（LTO + `-Werror`）全量构建零告警；`ctest` **1029 / 1029** 通过（含新增的 s82 与 range 批视图用例、
+  `c_api_test` 的 `test_range_batch_view` 冒烟）。
+- ABI：C++ 侧 `bm25::TermIndex` 六个虚函数加尾参、`bm25::ExtStats` 加成员、`CaskRangeIter` 布局变 ⇒ `SOVERSION` 13 → 14；
+  C ABI 只追加 `bitcask_range_iter_next_batch_view` 与 `bitcask_range_entry_view_t`，既有符号与结构零增删改。
+- 盘上格式不变（`bitcask.meta` v5 / v6、BCOK v1-v3 / BCOM v1-v4、FSCH v1）⇒ 13.x 建的目录直接打开。
 
 ## [13.2.0] - 2026-12-01（S80：分词与词统计的 C API；S81：统计重定基准时查询缓存整体失效）
 
@@ -2852,7 +2905,8 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
-[Unreleased]: https://github.com/davidalphafox/libbitcask/compare/13.2.0...HEAD
+[Unreleased]: https://github.com/davidalphafox/libbitcask/compare/14.0.0...HEAD
+[14.0.0]: https://github.com/davidalphafox/libbitcask/compare/13.2.0...14.0.0
 [13.2.0]: https://github.com/davidalphafox/libbitcask/compare/13.1.2...13.2.0
 [13.1.2]: https://github.com/davidalphafox/libbitcask/compare/13.1.1...13.1.2
 [13.1.1]: https://github.com/davidalphafox/libbitcask/compare/13.1.0...13.1.1

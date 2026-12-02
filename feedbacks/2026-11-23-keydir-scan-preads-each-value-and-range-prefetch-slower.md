@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
 
 ## 回没回
 
-已修前两条（S71，12.2.0 已发版；第 2 条是「不再更慢得离谱」，热缓存下仍比不开慢 5%～15%，见下）；第 3 条扫描半边已做（S75，13.0.0 已发版），range 半边 2026-11-24 做完、实测没到门槛，已拍板暂不发（留到下次 MAJOR 同车；代码在分支 `s75-3-range-batch-view`，main 上已回退）。
+已修前两条（S71，12.2.0 已发版；第 2 条是「不再更慢得离谱」，热缓存下仍比不开慢 5%～15%，见下）；第 3 条扫描半边已做（S75，13.0.0 已发版），range 半边 2026-11-24 做完、实测没到门槛，当时拍板暂不发；**2026-12-02 合回 main，随 14.0.0 发**（与 S82 的 C++ ABI 破坏同车）。
 
 1. 扫描取值改走与点查同一条读路径（`read_mmap`，界外退回 `pread`）；另外迭代器钉住的封口文件此前是不带映射打开的（`mmap_enabled = false`），
    重开后的扫描照样全走 `pread`——一并改成带映射打开，并恢复缺省预读（扫描大体按文件顺序取值）。附带的程序，热缓存每行 ns：
@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
    扫描现在比 range 快（扫描直接用归并视图里的位置；range 每个 key 再做一次点查定位）。
 2. 预取：`prefetch_threads = 0`（缺省）时每批先串行取 32 条计时，估算并行省下的时间盖不过起线程的成本就整批串行；显式给线程数照旧并行。
    热缓存下从比不开慢 1.5～1.9 倍降到慢 5～15%（剩下的是攒批本身的开销）。文档（`api-c.md` / `api-cpp.md` / 头文件）已写明。冷缓存没测。
-3. 每条两次分配：扫描侧已做（S75，13.0.0 已发版）；range 侧 2026-11-24 也做了、未发版，实测没到 10% 的门槛（见下）。
+3. 每条两次分配：扫描侧已做（S75，13.0.0 已发版）；range 侧 2026-11-24 也做了、随 14.0.0 发版，实测没到 10% 的门槛（见下）。
    （2026-11-23 补记：下游拍板接口形状——缓冲归库所有、借用视图、需保留则外部复制；新入口不动老 ABI；
    设计见 [`../doc/scan-batch-view-design-zh.md`](../doc/scan-batch-view-design-zh.md)，立项 S75。
    评审后改两步：扫描先行，Linux 实测 ≥ 10% 再做 range——理论上限只有约 15%，JVM 绑定端到端估计个位数，
@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
      文件映射，`pread` 兜底时记录留在迭代器里，整批稳态零堆分配，没有也不需要 free 函数。
      有效期到本迭代器的下一次推进调用为止（`next` / `_ex` / `_batch` / `_batch_view` / `release`）；
      `bitcask_close` 不算推进，当前批读完再 release 即可，但 close 后不可再推进。要保留请当下复制。
-   - **range（已做，2026-11-24，未发版）**：`CaskRangeIter::next_batch_view(max_n)` / `bitcask_range_iter_next_batch_view(iter, entries, max_n, fault)`，
+   - **range（已做，2026-11-24，随 14.0.0 发版）**：`CaskRangeIter::next_batch_view(max_n)` / `bitcask_range_iter_next_batch_view(iter, entries, max_n, fault)`，
      契约与扫描半边相同（借库内存储、下一次推进即失效、`bitcask_close` 不算推进但 close 后不可再推进、可与 owned 接口混用）。
      **没到门槛**：做完后在本机量（Linux、g++ 14 `-O3`、20 万 key、200 B 值、页缓存热、同一负载交替 6 轮取最小值）——
 
@@ -183,8 +183,8 @@ int main(int argc, char** argv) {
      与评审时的估计一致（上限约 15%，range 更低）。扫描半边在本机没有实测记录，所以「扫描 ≥ 10% 再做 range」这道门
      实际上没起作用；range 这半边的依据只有下游 11-23 的「两个都做」。
      顺带：预取路径不再每批新分配两个 vector，owned `next()` 开 `prefetch=256` 时从 341～355 降到 313～321 ns/行。
-     C++ 侧 `CaskRangeIter` 对象布局变（按 13.0.0 先例发版要 MAJOR）。**2026-11-24 拍板：暂不发**，留到下次 MAJOR 同车。
-     发 13.1.1 前已从 main 回退，代码与本节的实测表在分支 `s75-3-range-batch-view`（`a286679`）。
+     C++ 侧 `CaskRangeIter` 对象布局变（按 13.0.0 先例发版要 MAJOR）。**2026-11-24 拍板：暂不发**，留到下次 MAJOR 同车；**2026-12-02 随 14.0.0 发**。
+     发 13.1.1 前曾从 main 回退（分支 `s75-3-range-batch-view`，`a286679`），2026-12-02 已合回 main、随 14.0.0 发版。
    - 顺带修了一个老问题：全表迭代器 `see_tombstones = true` 此前从不交出墓碑（开关没透传到 OKI 归并层，
      墓碑在归并层就被抵消），所以此前该开关下扫描结果与 `false` 完全一样；现在照常交出墓碑行。
    - Windows 上的覆盖：刚写完的库扫描全部走 `pread` + 记录 holder（活跃文件没有 growing map），映射零拷贝
