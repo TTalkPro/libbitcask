@@ -43,6 +43,25 @@
 
 namespace bitcask::bm25::detail {
 
+// S82：idf 用的 df。ext 给了全局统计 ⇒ 先查 df 列表、再问 df_fn；都没有（或为 0）⇒ 回退本段 local。
+// 与 score_bow_topk / search_maxscore_impl 既有的「列表优先、v > 0 才用」同一口径。
+inline double resolve_df(const ExtStats* ext, std::string_view term, double local) {
+    if (ext == nullptr) return local;
+    if (ext->df != nullptr) {
+        for (const auto& [t, v] : *ext->df) {
+            if (t == term) {
+                if (v > 0) return static_cast<double>(v);
+                break;
+            }
+        }
+    }
+    if (ext->df_fn) {
+        const auto v = ext->df_fn(term);
+        if (v > 0) return static_cast<double>(v);
+    }
+    return local;
+}
+
 // BOW/WAND 路由阈值:总 posting 数 ≥ 此值走 Block-Max WAND,否则标量 BOW。
 // InvertedIndex::search 与 MmapSegment::search 必须共用(路由分叉 = 同一
 // 查询在内存段与 mmap 段可能走不同算法——结果仍等价,但违反位级一致契约)。
@@ -153,9 +172,11 @@ inline std::vector<SearchResult> score_bow_topk(
     std::span<const ScoredTermView> tps, std::size_t k,
     std::uint64_t N, std::uint64_t sum_dl,
     const Bm25Params& params, const LiveChecker& live_checker,
-    const std::vector<std::pair<std::string, std::uint64_t>>* global_df = nullptr) {  // S29-5：扁平化
+    const std::vector<std::pair<std::string, std::uint64_t>>* global_df = nullptr,  // S29-5：扁平化
+    const ExtStats* ext = nullptr) {
     // S27-2：global_df 非空 → idf 用全局 df（G-on-the-fly）；N/sum_dl 亦已由
     // caller 传全局值。本地 live_df 仍用于跳空/reserve。
+    // S82：ext 非空（模糊 / 通配）⇒ 列表里没有的词再问 ext->df_fn（见 resolve_df）。
     const double avgdl =
         N > 0 ? static_cast<double>(sum_dl) / static_cast<double>(N) : 1.0;
 
@@ -202,6 +223,7 @@ inline std::vector<SearchResult> score_bow_topk(
                     }
                 }
             }
+            if (ext != nullptr) df_idf = resolve_df(ext, *tps[ti].term, df_idf);
             auto idf = std::log(1.0 + (static_cast<double>(N) - df_idf + 0.5) / (df_idf + 0.5));
 
             dls.resize(n);
@@ -591,7 +613,8 @@ inline std::vector<SearchResult> phrase_search_impl(
     const LiveChecker& live_checker,
     const Bm25Params& params,
     std::uint64_t N,
-    std::uint64_t sum_dl) {
+    std::uint64_t sum_dl,
+    std::uint64_t first_df_global = 0) {  // S82：首词的全局 df（0 = 用本段 live_df）
     if (pls.empty()) return {};
     auto avgdl = N > 0 ? static_cast<double>(sum_dl) / static_cast<double>(N) : 1.0;
 
@@ -627,7 +650,10 @@ inline std::vector<SearchResult> phrase_search_impl(
         live_checker.fill_is_live(first_ords, first_live);
         for (char c : first_live) live_df += static_cast<std::size_t>(c);
     }
-    auto idf = std::log(1.0 + (static_cast<double>(N) - static_cast<double>(live_df) + 0.5) / (static_cast<double>(live_df) + 0.5));
+    // S82：分段查询时 idf 用全局 df（N / sum_dl 已由 caller 换成全局值），与 search_text 同口径。
+    const double df_idf = first_df_global > 0 ? static_cast<double>(first_df_global)
+                                              : static_cast<double>(live_df);
+    auto idf = std::log(1.0 + (static_cast<double>(N) - df_idf + 0.5) / (df_idf + 0.5));
 
     // S7-5：单候选评分——纯函数，仅读 pls/first_*/params（const）并写自己的返回值，
     // 无共享可变态 → 串行与并行两路共用。返回 0 表示「该 doc 不构成短语」
@@ -791,7 +817,8 @@ inline std::vector<SearchResult> bool_search_impl(
     const Bm25Params& params,
     std::uint64_t N,
     std::uint64_t sum_dl,
-    const std::function<bool(std::string_view, FlatPostings&)>& fetch) {
+    const std::function<bool(std::string_view, FlatPostings&)>& fetch,
+    const ExtStats* ext = nullptr) {  // S82：分段查询的全局 df（N / sum_dl 已由 caller 换成全局值）
     std::vector<std::string> must_terms;
     std::vector<std::string> should_terms;
     std::vector<std::string> must_not_terms;
@@ -866,7 +893,7 @@ inline std::vector<SearchResult> bool_search_impl(
                 c.tp = &must_tps[order[s]];
                 const auto& fp = c.tp->fp;
                 if (fp.empty()) return {};
-                const auto df = static_cast<double>(fp.size());
+                const auto df = resolve_df(ext, c.tp->term, static_cast<double>(fp.size()));
                 c.idf = static_cast<float>(std::log(
                     1.0 + (static_cast<double>(N) - df + 0.5) / (df + 0.5)));
                 const std::size_t nblk = (fp.size() + B - 1) / B;
@@ -1221,8 +1248,8 @@ inline std::vector<SearchResult> bool_search_impl(
             live_df += static_cast<std::size_t>(tp.live[i]);
         }
         if (live_df == 0) continue;
-        auto idf = std::log(1.0 + (static_cast<double>(N) - static_cast<double>(live_df) + 0.5) /
-                          (static_cast<double>(live_df) + 0.5));
+        const double df_idf = resolve_df(ext, tp.term, static_cast<double>(live_df));
+        auto idf = std::log(1.0 + (static_cast<double>(N) - df_idf + 0.5) / (df_idf + 0.5));
         term_idf[tp.term] = static_cast<float>(idf);
     }
 
@@ -1293,7 +1320,8 @@ inline std::vector<SearchResult> bool_tree_impl(
     std::uint64_t sum_dl,
     const std::function<bool(std::string_view, FlatPostings&)>& fetch,
     const std::function<std::vector<SearchResult>(
-        const std::vector<std::string>&)>& phrase_fn) {
+        const std::vector<std::string>&)>& phrase_fn,
+    const ExtStats* ext = nullptr) {  // S82：分段查询的全局 df（N / sum_dl 已由 caller 换成全局值）
     // term 叶 → live ord 升序集（posting ords 本就 ord 升序）。
     auto term_ords = [&](const std::string& term) {
         std::vector<std::uint64_t> out;
@@ -1422,9 +1450,9 @@ inline std::vector<SearchResult> bool_tree_impl(
         std::size_t live_df = 0;
         for (char c : live_buf) live_df += static_cast<std::size_t>(c);
         if (live_df == 0) continue;
+        const double df_idf = resolve_df(ext, st.term, static_cast<double>(live_df));
         const float idf = static_cast<float>(std::log(
-            1.0 + (static_cast<double>(N) - static_cast<double>(live_df) + 0.5) /
-                      (static_cast<double>(live_df) + 0.5)));
+            1.0 + (static_cast<double>(N) - df_idf + 0.5) / (df_idf + 0.5)));
 
         std::size_t ci = 0;
         for (std::size_t i = 0;

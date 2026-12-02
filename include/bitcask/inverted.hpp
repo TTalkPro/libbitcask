@@ -304,10 +304,16 @@ struct SearchResult {
 // S29-5：df 从 unordered_map 改扁平 pair 列表——查询词个位数，消费侧线性
 // 扫描优于 hash find，生产侧免每查询 map 节点分配（可 thread_local 槽位
 // 复用）。契约：term 无重复（重复时取首个匹配）。
+//
+// S82：同一份统计也给逐段的短语 / 近邻 / 布尔 / 模糊 / 通配检索（此前它们只用段内统计，封口前各分片
+// building 段各算各的，分数段间不可比）。模糊 / 通配的词是各段自己展开的，查询前不知道 ⇒ df_fn：
+// df 列表里没有的词按需查全局 df（宿主跨段 doc_freq 求和）。查找序：df 列表 → df_fn → 本段本地。
+// 两者都回 0 视同没有（回退本地）。
 struct ExtStats {
     std::uint64_t N      = 0;   // 全局文档数
     std::uint64_t sum_dl = 0;   // 全局 Σdoc_len（→ 全局 avgdl）
     const std::vector<std::pair<std::string, std::uint64_t>>* df = nullptr;  // term→全局 df
+    std::function<std::uint64_t(std::string_view)> df_fn;  // S82：按需查全局 df（空 = 不查）
 };
 
 // BM25 评分解释的单 term 分项（S8.8）。
@@ -383,7 +389,8 @@ public:
         const std::vector<std::string>& query_terms,
         std::size_t k,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> override;
 
     // 近邻搜索（S8.7）：term 按查询顺序出现，相邻 term 间隙 ≤ slop。
@@ -393,14 +400,16 @@ public:
         std::size_t k,
         std::uint32_t slop,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> override;
 
     [[nodiscard]] auto bool_search(
         const QueryNode& query,
         std::size_t k,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> override;
 
     // S13-D9：树形布尔求值（括号嵌套 + 引号短语）。语义：
@@ -414,7 +423,8 @@ public:
         const QueryNode& root,
         std::size_t k,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> override;
 
     [[nodiscard]] auto search_fuzzy(
@@ -422,14 +432,16 @@ public:
         std::size_t k,
         std::uint32_t max_edit_distance,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> override;
 
     [[nodiscard]] auto search_wildcard(
         const std::string& pattern,
         std::size_t k,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> override;
 
     // 解释 query_terms 对文档 ord 的 BM25 评分（S8.8，调试/调优用）。
@@ -641,7 +653,8 @@ private:
         std::size_t k,
         std::uint32_t slop,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override) const -> std::vector<SearchResult>;
+        const Bm25Params* params_override,
+        const ExtStats* ext = nullptr) const -> std::vector<SearchResult>;
 
     // V6.3.1：确保指定 shard 的排序词典可用。脏则重建（写锁），否则直接返回快照（读锁）。
     // S24-M9：两层视图——base（大基线，重建时**不再拷贝**）+ extra（排序

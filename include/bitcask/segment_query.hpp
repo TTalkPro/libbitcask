@@ -17,8 +17,10 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -94,6 +96,36 @@ struct SegmentView {
                      });
     if (merged.size() > k) merged.resize(k);
     return merged;
+}
+
+// S82：逐段检索（短语 / 近邻 / 布尔 / 模糊 / 通配）用的 G-on-the-fly 全局统计，口径同 multi_segment_search
+// 阶段 1：N / Σdl 跨段累加；df 按需（ext.df_fn）——某词第一次被问到时跨段 doc_freq 求和并记住，模糊 / 通配
+// 各段自己展开出的词也查得到。返回的 ExtStats 引用 segs（调用方的视图数组须活过整个查询）；记忆表随
+// df_fn 共享、加锁（段内实现可能并行扫词表，打分侧串行，锁基本无竞争）。
+[[nodiscard]] inline bm25::ExtStats global_ext_stats(std::span<const SegmentView> segs) {
+    bm25::ExtStats ext;
+    for (const auto& s : segs) {
+        ext.N += s.inv->live_doc_count();
+        ext.sum_dl += s.inv->sum_doc_len();
+    }
+    struct Memo {
+        std::mutex mu;
+        std::unordered_map<std::string, std::uint64_t> df;
+    };
+    auto memo = std::make_shared<Memo>();
+    ext.df_fn = [segs, memo](std::string_view term) -> std::uint64_t {
+        std::string key(term);
+        {
+            std::lock_guard lk(memo->mu);
+            if (auto it = memo->df.find(key); it != memo->df.end()) return it->second;
+        }
+        std::uint64_t df = 0;
+        for (const auto& s : segs) df += s.inv->doc_freq(term);
+        std::lock_guard lk(memo->mu);
+        memo->df.emplace(std::move(key), df);
+        return df;
+    };
+    return ext;
 }
 
 }  // namespace bitcask::search

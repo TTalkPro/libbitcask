@@ -853,9 +853,11 @@ TextPlugin::search_phrase(std::string_view query, std::size_t k,
             // S27-3 Slice B2a：走 [SegmentSet + Building] 逐段并集。
             auto views = collect_default_segment_views();
             if (!views.empty()) {
+                // S82：各段用同一份全局 N / avgdl / df 打分（同 search_text），封口前分片 building 段的分才可比。
+                const auto ext = search::global_ext_stats(views);
                 for (const auto& s : views) {
                     auto seg_hits = s.inv->search_phrase(*terms, k_req, *s.live,
-                                                         params_override);
+                                                         params_override, &ext);
                     for (auto& h : seg_hits) {
                         results.push_back({s.lsn_of(h.ord), h.score});
                     }
@@ -882,9 +884,10 @@ TextPlugin::search_near(std::string_view query, std::uint32_t slop, std::size_t 
         // S27-3 Slice B2a：走 [SegmentSet + Building] 逐段并集。
         auto views = collect_default_segment_views();
         if (!views.empty()) {
+            const auto ext = search::global_ext_stats(views);  // S82：同 search_phrase
             for (const auto& s : views) {
                 auto seg_hits = s.inv->search_near(terms, k_req, slop, *s.live,
-                                                   params_override);
+                                                   params_override, &ext);
                 for (auto& h : seg_hits) {
                     results.push_back({s.lsn_of(h.ord), h.score});
                 }
@@ -914,9 +917,11 @@ TextPlugin::search_fuzzy(std::string_view query, std::size_t k, std::uint32_t ma
         // S27-3 Slice B2a：走 [SegmentSet + Building] 逐段并集。
         auto views = collect_default_segment_views();
         if (!views.empty()) {
+            // S82：展开出的词的 df 经 ext.df_fn 跨段求和（各段展开的词集可能不同）。
+            const auto ext = search::global_ext_stats(views);
             for (const auto& s : views) {
                 auto seg_hits = s.inv->search_fuzzy(terms, k_req, max_edit_distance,
-                                                    *s.live, params_override);
+                                                    *s.live, params_override, &ext);
                 for (auto& h : seg_hits) {
                     results.push_back({s.lsn_of(h.ord), h.score});
                 }
@@ -978,13 +983,16 @@ TextPlugin::bool_search(std::string_view query, std::size_t k,
             // S27-3 Slice B2a：走 [SegmentSet + Building] 逐段并集。
             auto views = collect_default_segment_views();
             if (!views.empty()) {
+                // S82：各段用同一份全局 N / avgdl / df 打分（同 search_text）。此前逐段用段内统计，
+                // 封口前分片 building 段之间分数不可比：同样的正文分不同、可选叶子的加分被淹没。
+                const auto ext = search::global_ext_stats(views);
                 for (const auto& s : views) {
                     auto seg_hits =
                         tree_syntax
                             ? s.inv->bool_search_tree(*query_node, k_req, *s.live,
-                                                      params_override)
+                                                      params_override, &ext)
                             : s.inv->bool_search(*query_node, k_req, *s.live,
-                                                 params_override);
+                                                 params_override, &ext);
                     for (auto& h : seg_hits) {
                         results.push_back({s.lsn_of(h.ord), h.score});
                     }
@@ -1053,9 +1061,10 @@ TextPlugin::search_wildcard(std::string_view pattern, std::size_t k,
         // S27-3 Slice B2a：走 [SegmentSet + Building] 逐段并集。
         auto views = collect_default_segment_views();
         if (!views.empty()) {
+            const auto ext = search::global_ext_stats(views);  // S82：同 search_fuzzy
             for (const auto& s : views) {
                 auto seg_hits = s.inv->search_wildcard(pat, k_req, *s.live,
-                                                       params_override);
+                                                       params_override, &ext);
                 for (auto& h : seg_hits) {
                     results.push_back({s.lsn_of(h.ord), h.score});
                 }

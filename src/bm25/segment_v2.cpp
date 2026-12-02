@@ -1092,7 +1092,8 @@ std::vector<bm25::SearchResult> MmapSegment::phrase_common(
     std::size_t k,
     std::uint32_t slop,
     const bm25::LiveChecker& live_checker,
-    const bm25::Bm25Params* params_override) const {
+    const bm25::Bm25Params* params_override,
+    const bm25::ExtStats* ext) const {
     if (query_terms.empty()) return {};
     const Field* f = field_of(field);
     if (f == nullptr) return {};
@@ -1113,25 +1114,30 @@ std::vector<bm25::SearchResult> MmapSegment::phrase_common(
     std::vector<const PostingList*> pls;
     pls.reserve(n);
     for (std::size_t i = 0; i < n; ++i) pls.push_back(&pl_pool[i]);
-    return bm25::detail::phrase_search_impl(pls, k, slop, live_checker,
-                                            params, f->stats.live_doc_count,
-                                            f->stats.sum_doc_len);
+    // S82：分段查询时 N / sum_dl / 首词 df 用全局值（ext），否则本段字段统计。
+    return bm25::detail::phrase_search_impl(
+        pls, k, slop, live_checker, params,
+        ext ? ext->N : f->stats.live_doc_count,
+        ext ? ext->sum_dl : f->stats.sum_doc_len,
+        static_cast<std::uint64_t>(bm25::detail::resolve_df(ext, query_terms.front(), 0.0)));
 }
 
 std::vector<bm25::SearchResult> MmapSegment::search_phrase(
     std::string_view field, const std::vector<std::string>& query_terms,
     std::size_t k, const bm25::LiveChecker& live_checker,
-    const bm25::Bm25Params* params_override) const {
+    const bm25::Bm25Params* params_override,
+    const bm25::ExtStats* ext) const {
     return phrase_common(field, query_terms, k, /*slop=*/0, live_checker,
-                         params_override);
+                         params_override, ext);
 }
 
 std::vector<bm25::SearchResult> MmapSegment::search_near(
     std::string_view field, const std::vector<std::string>& query_terms,
     std::size_t k, std::uint32_t slop, const bm25::LiveChecker& live_checker,
-    const bm25::Bm25Params* params_override) const {
+    const bm25::Bm25Params* params_override,
+    const bm25::ExtStats* ext) const {
     return phrase_common(field, query_terms, k, slop, live_checker,
-                         params_override);
+                         params_override, ext);
 }
 
 // ---- explain ----
@@ -1214,7 +1220,8 @@ std::size_t MmapSegment::dict_upper_bound(const Field& f,
 std::vector<bm25::SearchResult> MmapSegment::search_wildcard(
     std::string_view field, const std::string& pattern, std::size_t k,
     const bm25::LiveChecker& live_checker,
-    const bm25::Bm25Params* params_override) const {
+    const bm25::Bm25Params* params_override,
+    const bm25::ExtStats* ext) const {
     const Field* f = field_of(field);
     if (f == nullptr) return {};
     const bm25::Bm25Params& params =
@@ -1265,16 +1272,19 @@ std::vector<bm25::SearchResult> MmapSegment::search_wildcard(
     for (std::size_t i = 0; i < n; ++i) {
         views.push_back({&tps_pool[i].term, &tps_pool[i].fp});
     }
-    return bm25::detail::score_bow_topk(views, k, f->stats.live_doc_count,
-                                        f->stats.sum_doc_len, params,
-                                        live_checker);
+    // S82：分段查询时用全局 N / sum_dl / df（展开出的词经 ext->df_fn 查）。
+    return bm25::detail::score_bow_topk(views, k,
+                                        ext ? ext->N : f->stats.live_doc_count,
+                                        ext ? ext->sum_dl : f->stats.sum_doc_len,
+                                        params, live_checker, nullptr, ext);
 }
 
 std::vector<bm25::SearchResult> MmapSegment::search_fuzzy(
     std::string_view field, const std::vector<std::string>& query_terms,
     std::size_t k, std::uint32_t max_edit_distance,
     const bm25::LiveChecker& live_checker,
-    const bm25::Bm25Params* params_override) const {
+    const bm25::Bm25Params* params_override,
+    const bm25::ExtStats* ext) const {
     if (query_terms.empty()) return {};
     const Field* f = field_of(field);
     if (f == nullptr) return {};
@@ -1320,9 +1330,11 @@ std::vector<bm25::SearchResult> MmapSegment::search_fuzzy(
     for (std::size_t i = 0; i < n; ++i) {
         views.push_back({&tps_pool[i].term, &tps_pool[i].fp});
     }
-    return bm25::detail::score_bow_topk(views, k, f->stats.live_doc_count,
-                                        f->stats.sum_doc_len, params,
-                                        live_checker);
+    // S82：分段查询时用全局 N / sum_dl / df（展开出的词经 ext->df_fn 查）。
+    return bm25::detail::score_bow_topk(views, k,
+                                        ext ? ext->N : f->stats.live_doc_count,
+                                        ext ? ext->sum_dl : f->stats.sum_doc_len,
+                                        params, live_checker, nullptr, ext);
 }
 
 // ---- bool(扁平 + 树形;共享 detail::bool_search_impl / bool_tree_impl) ----
@@ -1330,7 +1342,8 @@ std::vector<bm25::SearchResult> MmapSegment::search_fuzzy(
 std::vector<bm25::SearchResult> MmapSegment::bool_search(
     std::string_view field, const bm25::QueryNode& query, std::size_t k,
     const bm25::LiveChecker& live_checker,
-    const bm25::Bm25Params* params_override) const {
+    const bm25::Bm25Params* params_override,
+    const bm25::ExtStats* ext) const {
     const Field* f = field_of(field);
     if (f == nullptr) return {};
     const bm25::Bm25Params& params =
@@ -1340,15 +1353,18 @@ std::vector<bm25::SearchResult> MmapSegment::bool_search(
         if (!find_term(*f, term, rec)) return false;
         return decode_rec(*f, rec, out);
     };
+    // S82：分段查询时用全局 N / sum_dl / df（ext），否则本段字段统计。
     return bm25::detail::bool_search_impl(query, k, live_checker, params,
-                                          f->stats.live_doc_count,
-                                          f->stats.sum_doc_len, fetch);
+                                          ext ? ext->N : f->stats.live_doc_count,
+                                          ext ? ext->sum_dl : f->stats.sum_doc_len,
+                                          fetch, ext);
 }
 
 std::vector<bm25::SearchResult> MmapSegment::bool_search_tree(
     std::string_view field, const bm25::QueryNode& root, std::size_t k,
     const bm25::LiveChecker& live_checker,
-    const bm25::Bm25Params* params_override) const {
+    const bm25::Bm25Params* params_override,
+    const bm25::ExtStats* ext) const {
     const Field* f = field_of(field);
     if (f == nullptr) return {};
     const bm25::Bm25Params& params =
@@ -1363,10 +1379,11 @@ std::vector<bm25::SearchResult> MmapSegment::bool_search_tree(
                              std::numeric_limits<std::size_t>::max(),
                              /*slop=*/0, live_checker, params_override);
     };
+    // S82：分段查询时用全局 N / sum_dl / df（ext）；phrase_fn 只取匹配集合，不打分。
     return bm25::detail::bool_tree_impl(root, k, live_checker, params,
-                                        f->stats.live_doc_count,
-                                        f->stats.sum_doc_len, fetch,
-                                        phrase_fn);
+                                        ext ? ext->N : f->stats.live_doc_count,
+                                        ext ? ext->sum_dl : f->stats.sum_doc_len,
+                                        fetch, phrase_fn, ext);
 }
 
 }  // namespace bitcask::search

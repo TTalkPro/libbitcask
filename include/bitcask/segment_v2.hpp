@@ -212,16 +212,19 @@ public:
 
     // ---- 其余查询面(语义与 InvertedIndex 同名方法逐位一致,共享
     //      bm25_search_impl 核;wildcard/fuzzy 因采集顺序不同,浮点累加序
-    //      可有末位差,见实现注) ----
+    //      可有末位差,见实现注)。ext(S82):分段查询的全局统计,nullptr =
+    //      本段字段统计 ----
     [[nodiscard]] std::vector<bm25::SearchResult> search_phrase(
         std::string_view field, const std::vector<std::string>& query_terms,
         std::size_t k, const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const;
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const;
     [[nodiscard]] std::vector<bm25::SearchResult> search_near(
         std::string_view field, const std::vector<std::string>& query_terms,
         std::size_t k, std::uint32_t slop,
         const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const;
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const;
     [[nodiscard]] bm25::ScoreExplanation explain(
         std::string_view field, const std::vector<std::string>& query_terms,
         std::uint64_t docid, const bm25::LiveChecker& live_checker,
@@ -229,20 +232,24 @@ public:
     [[nodiscard]] std::vector<bm25::SearchResult> search_wildcard(
         std::string_view field, const std::string& pattern, std::size_t k,
         const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const;
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const;
     [[nodiscard]] std::vector<bm25::SearchResult> search_fuzzy(
         std::string_view field, const std::vector<std::string>& query_terms,
         std::size_t k, std::uint32_t max_edit_distance,
         const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const;
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const;
     [[nodiscard]] std::vector<bm25::SearchResult> bool_search(
         std::string_view field, const bm25::QueryNode& query, std::size_t k,
         const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const;
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const;
     [[nodiscard]] std::vector<bm25::SearchResult> bool_search_tree(
         std::string_view field, const bm25::QueryNode& root, std::size_t k,
         const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const;
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const;
 
     // ---- 字段统计(写出时快照) ----
     [[nodiscard]] std::uint64_t live_doc_count(std::string_view field) const;
@@ -300,7 +307,8 @@ private:
         std::string_view field, const std::vector<std::string>& query_terms,
         std::size_t k, std::uint32_t slop,
         const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override) const;
+        const bm25::Bm25Params* params_override,
+        const bm25::ExtStats* ext = nullptr) const;
 
     // mmap 区（B3：RAII 归并进 io::MappedFile——析构 munmap/移动置空）
     io::MappedFile map_;
@@ -350,51 +358,57 @@ public:
     [[nodiscard]] auto search_phrase(
         const std::vector<std::string>& query_terms, std::size_t k,
         const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const
         -> std::vector<bm25::SearchResult> override {
         return seg_->search_phrase(field_, query_terms, k, live_checker,
-                                   params_override);
+                                   params_override, ext);
     }
     [[nodiscard]] auto search_near(
         const std::vector<std::string>& query_terms, std::size_t k,
         std::uint32_t slop, const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const
         -> std::vector<bm25::SearchResult> override {
         return seg_->search_near(field_, query_terms, k, slop, live_checker,
-                                 params_override);
+                                 params_override, ext);
     }
     [[nodiscard]] auto bool_search(
         const bm25::QueryNode& query, std::size_t k,
         const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const
         -> std::vector<bm25::SearchResult> override {
         return seg_->bool_search(field_, query, k, live_checker,
-                                 params_override);
+                                 params_override, ext);
     }
     [[nodiscard]] auto bool_search_tree(
         const bm25::QueryNode& root, std::size_t k,
         const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const
         -> std::vector<bm25::SearchResult> override {
         return seg_->bool_search_tree(field_, root, k, live_checker,
-                                      params_override);
+                                      params_override, ext);
     }
     [[nodiscard]] auto search_fuzzy(
         const std::vector<std::string>& query_terms, std::size_t k,
         std::uint32_t max_edit_distance,
         const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const
         -> std::vector<bm25::SearchResult> override {
         return seg_->search_fuzzy(field_, query_terms, k, max_edit_distance,
-                                  live_checker, params_override);
+                                  live_checker, params_override, ext);
     }
     [[nodiscard]] auto search_wildcard(
         const std::string& pattern, std::size_t k,
         const bm25::LiveChecker& live_checker,
-        const bm25::Bm25Params* params_override = nullptr) const
+        const bm25::Bm25Params* params_override = nullptr,
+        const bm25::ExtStats* ext = nullptr) const
         -> std::vector<bm25::SearchResult> override {
         return seg_->search_wildcard(field_, pattern, k, live_checker,
-                                     params_override);
+                                     params_override, ext);
     }
     [[nodiscard]] auto explain(const std::vector<std::string>& query_terms,
                                std::uint64_t ord,

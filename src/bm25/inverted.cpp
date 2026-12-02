@@ -600,7 +600,8 @@ auto InvertedIndex::search_phrase_impl(
     std::size_t k,
     std::uint32_t slop,
     const LiveChecker& live_checker,
-    const Bm25Params* params_override) const -> std::vector<SearchResult> {
+    const Bm25Params* params_override,
+    const ExtStats* ext) const -> std::vector<SearchResult> {
     if (query_terms.empty()) return {};
     const Bm25Params& params = params_override ? *params_override : params_;
 
@@ -634,18 +635,21 @@ auto InvertedIndex::search_phrase_impl(
     pls.reserve(tps.size());
     for (const auto& t : tps) pls.push_back(t.pl.get());
 
-    const auto N = live_doc_count_.load(std::memory_order_relaxed);
-    const auto sum_dl = sum_doc_len_.load(std::memory_order_relaxed);
+    // S82：分段查询时 N / sum_dl / 首词 df 用全局值（ext），否则本段。
+    const auto N = ext ? ext->N : live_doc_count_.load(std::memory_order_relaxed);
+    const auto sum_dl = ext ? ext->sum_dl : sum_doc_len_.load(std::memory_order_relaxed);
+    const auto first_df = static_cast<std::uint64_t>(detail::resolve_df(ext, query_terms.front(), 0.0));
     return detail::phrase_search_impl(pls, k, slop, live_checker, params, N,
-                                      sum_dl);
+                                      sum_dl, first_df);
 }
 
 auto InvertedIndex::search_phrase(
     const std::vector<std::string>& query_terms,
     std::size_t k,
     const LiveChecker& live_checker,
-    const Bm25Params* params_override) const -> std::vector<SearchResult> {
-    return search_phrase_impl(query_terms, k, /*slop=*/0, live_checker, params_override);
+    const Bm25Params* params_override,
+    const ExtStats* ext) const -> std::vector<SearchResult> {
+    return search_phrase_impl(query_terms, k, /*slop=*/0, live_checker, params_override, ext);
 }
 
 auto InvertedIndex::search_near(
@@ -653,15 +657,17 @@ auto InvertedIndex::search_near(
     std::size_t k,
     std::uint32_t slop,
     const LiveChecker& live_checker,
-    const Bm25Params* params_override) const -> std::vector<SearchResult> {
-    return search_phrase_impl(query_terms, k, slop, live_checker, params_override);
+    const Bm25Params* params_override,
+    const ExtStats* ext) const -> std::vector<SearchResult> {
+    return search_phrase_impl(query_terms, k, slop, live_checker, params_override, ext);
 }
 
 auto InvertedIndex::search_wildcard(
     const std::string& pattern,
     std::size_t k,
     const LiveChecker& live_checker,
-    const Bm25Params* params_override) const -> std::vector<SearchResult> {
+    const Bm25Params* params_override,
+    const ExtStats* ext) const -> std::vector<SearchResult> {
     const Bm25Params& params = params_override ? *params_override : params_;
 
     using TermPostings = ScoredTerm;  // 共用条目（term + 扁平快照）
@@ -748,17 +754,19 @@ auto InvertedIndex::search_wildcard(
     std::vector<ScoredTermView> tv;
     tv.reserve(tps.size());
     for (const auto& tp : tps) tv.push_back({&tp.term, &tp.fp});
+    // S82：分段查询时用全局 N / sum_dl / df（展开出的词经 ext->df_fn 查）。
     return score_bow_topk(tv, k,
-                          live_doc_count_.load(std::memory_order_relaxed),
-                          sum_doc_len_.load(std::memory_order_relaxed),
-                          params, live_checker);
+                          ext ? ext->N : live_doc_count_.load(std::memory_order_relaxed),
+                          ext ? ext->sum_dl : sum_doc_len_.load(std::memory_order_relaxed),
+                          params, live_checker, nullptr, ext);
 }
 
 auto InvertedIndex::bool_search(
     const QueryNode& query,
     std::size_t k,
     const LiveChecker& live_checker,
-    const Bm25Params* params_override) const -> std::vector<SearchResult> {
+    const Bm25Params* params_override,
+    const ExtStats* ext) const -> std::vector<SearchResult> {
     const Bm25Params& params = params_override ? *params_override : params_;
     // S30-P1:主体抽到 detail::bool_search_impl(与 MmapSegment 共用)。
     auto fetch = [this](std::string_view term, FlatPostings& out) {
@@ -768,10 +776,11 @@ auto InvertedIndex::bool_search(
         acc->second->snapshot_flat(out);
         return true;
     };
+    // S82：分段查询时用全局 N / sum_dl / df（ext），否则本段。
     return detail::bool_search_impl(
         query, k, live_checker, params,
-        live_doc_count_.load(std::memory_order_relaxed),
-        sum_doc_len_.load(std::memory_order_relaxed), fetch);
+        ext ? ext->N : live_doc_count_.load(std::memory_order_relaxed),
+        ext ? ext->sum_dl : sum_doc_len_.load(std::memory_order_relaxed), fetch, ext);
 }
 
 // S13-D9：树形布尔求值（契约见 inverted.hpp）。
@@ -779,7 +788,8 @@ auto InvertedIndex::bool_search_tree(
     const QueryNode& root,
     std::size_t k,
     const LiveChecker& live_checker,
-    const Bm25Params* params_override) const -> std::vector<SearchResult> {
+    const Bm25Params* params_override,
+    const ExtStats* ext) const -> std::vector<SearchResult> {
     const Bm25Params& params = params_override ? *params_override : params_;
     // S30-P1:主体抽到 detail::bool_tree_impl(与 MmapSegment 共用)。
     auto fetch = [this](std::string_view term, FlatPostings& out) {
@@ -793,10 +803,11 @@ auto InvertedIndex::bool_search_tree(
         return search_phrase(terms, std::numeric_limits<std::size_t>::max(),
                              live_checker, params_override);
     };
+    // S82：分段查询时用全局 N / sum_dl / df（ext）；phrase_fn 只取匹配集合，不打分。
     return detail::bool_tree_impl(
         root, k, live_checker, params,
-        live_doc_count_.load(std::memory_order_relaxed),
-        sum_doc_len_.load(std::memory_order_relaxed), fetch, phrase_fn);
+        ext ? ext->N : live_doc_count_.load(std::memory_order_relaxed),
+        ext ? ext->sum_dl : sum_doc_len_.load(std::memory_order_relaxed), fetch, phrase_fn, ext);
 }
 
 auto InvertedIndex::search_fuzzy(
@@ -804,7 +815,8 @@ auto InvertedIndex::search_fuzzy(
     std::size_t k,
     std::uint32_t max_edit_distance,
     const LiveChecker& live_checker,
-    const Bm25Params* params_override) const -> std::vector<SearchResult> {
+    const Bm25Params* params_override,
+    const ExtStats* ext) const -> std::vector<SearchResult> {
     if (query_terms.empty()) return {};
     const Bm25Params& params = params_override ? *params_override : params_;
 
@@ -877,10 +889,11 @@ auto InvertedIndex::search_fuzzy(
     std::vector<ScoredTermView> tv;
     tv.reserve(tps.size());
     for (const auto& tp : tps) tv.push_back({&tp.term, &tp.fp});
+    // S82：分段查询时用全局 N / sum_dl / df（展开出的词经 ext->df_fn 查）。
     return score_bow_topk(tv, k,
-                          live_doc_count_.load(std::memory_order_relaxed),
-                          sum_doc_len_.load(std::memory_order_relaxed),
-                          params, live_checker);
+                          ext ? ext->N : live_doc_count_.load(std::memory_order_relaxed),
+                          ext ? ext->sum_dl : sum_doc_len_.load(std::memory_order_relaxed),
+                          params, live_checker, nullptr, ext);
 }
 
 // ---- 统计 ----

@@ -662,6 +662,16 @@ target_link_libraries(bitcask_iter_batch_view_test PRIVATE
 )
 gtest_discover_tests(bitcask_iter_batch_view_test ${_bitcask_test_props})
 
+# S75-3：range 半边的免分配批视图（CaskRangeIter::next_batch_view）。
+add_executable(bitcask_range_batch_view_test range_batch_view_test.cpp)
+target_link_libraries(bitcask_range_batch_view_test PRIVATE
+    GTest::gtest_main
+    bitcask_cask
+    bitcask_warnings
+    bitcask_sanitizers
+)
+gtest_discover_tests(bitcask_range_batch_view_test ${_bitcask_test_props})
+
 # 下游反馈 2026-10-06：原子批 / TxnCask 收结构化文档（kPutDoc）。
 add_executable(bitcask_atomic_batch_doc_test atomic_batch_doc_test.cpp)
 target_link_libraries(bitcask_atomic_batch_doc_test PRIVATE
@@ -837,6 +847,17 @@ target_link_libraries(bitcask_s81_cache_rebase_test PRIVATE
     bitcask_sanitizers
 )
 gtest_discover_tests(bitcask_s81_cache_rebase_test ${_bitcask_test_props})
+
+# S82：逐段检索（布尔 / 短语 / 近邻 / 模糊 / 通配）用全局统计打分（封口前各分片 building 段分数可比）。只走 C API。
+add_executable(bitcask_s82_segment_global_stats_test s82_segment_global_stats_test.cpp)
+target_link_libraries(bitcask_s82_segment_global_stats_test PRIVATE
+    GTest::gtest_main
+    bitcask_shared
+    bitcask_io
+    bitcask_warnings
+    bitcask_sanitizers
+)
+gtest_discover_tests(bitcask_s82_segment_global_stats_test ${_bitcask_test_props})
 
 # S17-1：index.manifest 格式测试——header-only（只需 gtest + zlib via codec）。
 add_executable(bitcask_index_manifest_test index_manifest_test.cpp)

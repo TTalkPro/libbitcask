@@ -16,6 +16,9 @@
 // 契约:
 //   - 全部方法 const、线程安全(并发查询);
 //   - docid 语义 = 段内本地(与 LiveChecker 一致);
+//   - ext（S82，14.0.0）：分段查询的全局统计（G-on-the-fly，见 inverted.hpp ExtStats）。
+//     search 早就有；短语 / 近邻 / 布尔 / 模糊 / 通配此前没有，只能用段内统计 ⇒ 封口前
+//     各 building 段分数不可比。nullptr = 段内统计（单段 / 内省用）。
 //   - 默认实参必须与实现方声明**逐一相同**(经接口指针调用取接口默认值,
 //     经具体类型调用取其自身默认值——两处不一致会造成同名调用行为分叉)。
 //
@@ -61,7 +64,8 @@ public:
         const std::vector<std::string>& query_terms,
         std::size_t k,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> = 0;
 
     [[nodiscard]] virtual auto search_near(
@@ -69,21 +73,24 @@ public:
         std::size_t k,
         std::uint32_t slop,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> = 0;
 
     [[nodiscard]] virtual auto bool_search(
         const QueryNode& query,
         std::size_t k,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> = 0;
 
     [[nodiscard]] virtual auto bool_search_tree(
         const QueryNode& root,
         std::size_t k,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> = 0;
 
     [[nodiscard]] virtual auto search_fuzzy(
@@ -91,14 +98,16 @@ public:
         std::size_t k,
         std::uint32_t max_edit_distance,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> = 0;
 
     [[nodiscard]] virtual auto search_wildcard(
         const std::string& pattern,
         std::size_t k,
         const LiveChecker& live_checker,
-        const Bm25Params* params_override = nullptr) const
+        const Bm25Params* params_override = nullptr,
+        const ExtStats* ext = nullptr) const
         -> std::vector<SearchResult> = 0;
 
     [[nodiscard]] virtual auto explain(
