@@ -859,6 +859,17 @@ target_link_libraries(bitcask_s82_segment_global_stats_test PRIVATE
 )
 gtest_discover_tests(bitcask_s82_segment_global_stats_test ${_bitcask_test_props})
 
+# S83：BM25F 多字段检索（bitcask_search_fields_bm25f）：手算、单字段 = search_text、封口前后同分、top-k 前缀、参数校验。只走 C API。
+add_executable(bitcask_s83_search_fields_bm25f_test s83_search_fields_bm25f_test.cpp)
+target_link_libraries(bitcask_s83_search_fields_bm25f_test PRIVATE
+    GTest::gtest_main
+    bitcask_shared
+    bitcask_io
+    bitcask_warnings
+    bitcask_sanitizers
+)
+gtest_discover_tests(bitcask_s83_search_fields_bm25f_test ${_bitcask_test_props})
+
 # S17-1：index.manifest 格式测试——header-only（只需 gtest + zlib via codec）。
 add_executable(bitcask_index_manifest_test index_manifest_test.cpp)
 target_link_libraries(bitcask_index_manifest_test PRIVATE

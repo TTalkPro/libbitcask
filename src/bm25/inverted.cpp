@@ -761,6 +761,15 @@ auto InvertedIndex::search_wildcard(
                           params, live_checker, nullptr, ext);
 }
 
+// S83：posting 快照（与 bool_search 的 fetch 同一取数）。
+bool InvertedIndex::term_postings(std::string_view term, FlatPostings& out) const {
+    auto& shard = shard_for(term);
+    PostingMap::const_accessor acc;
+    if (!shard.inverted.find(acc, tls_term_key(term))) return false;
+    acc->second->snapshot_flat(out);
+    return true;
+}
+
 auto InvertedIndex::bool_search(
     const QueryNode& query,
     std::size_t k,

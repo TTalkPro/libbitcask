@@ -677,7 +677,7 @@ public:
 
 ### 5.4 检索（索引模式）
 
-无 search 层 → `kNoIndex`；无向量配置 → `kInvalidOption`。所有检索方法线程安全：是（并发读：cache_/doc_texts_ shared_mutex、倒排/HNSW shared_lock、analyzer const；与写并发遵循 near-real-time 可见性）。`filter` 非空时 meta 后过滤（无 meta 的文档不通过）：首轮多取 `max(k×4, 64)` 个候选，过滤后不足 `k` 则把候选数翻倍补取，直到凑满 `k` 或候选穷尽——**返回少于 `k` 条即满足条件的就这么多**（下游反馈 2026-10-06；此前只取一轮，严 filter 下静默少返回）。全部文本检索（text / phrase / bool / fields / near / fuzzy / wildcard）与 hybrid 文本路同此语义。结果是全序 **(分数降序, 段次序, 段内 docid 升序)** 下的前 `k` 名——**小 K 结果恒为大 K 结果的前缀**，`offset` 分页不重不漏（反馈 2026-10-06 第 5 条）。同分者大体按写入序先后；同分序在两次段封口 / 合并之间稳定。多字段 `search_fields` 为逐字段 top-k 求和的近似，前缀性不作保证。
+无 search 层 → `kNoIndex`；无向量配置 → `kInvalidOption`。所有检索方法线程安全：是（并发读：cache_/doc_texts_ shared_mutex、倒排/HNSW shared_lock、analyzer const；与写并发遵循 near-real-time 可见性）。`filter` 非空时 meta 后过滤（无 meta 的文档不通过）：首轮多取 `max(k×4, 64)` 个候选，过滤后不足 `k` 则把候选数翻倍补取，直到凑满 `k` 或候选穷尽——**返回少于 `k` 条即满足条件的就这么多**（下游反馈 2026-10-06；此前只取一轮，严 filter 下静默少返回）。全部文本检索（text / phrase / bool / fields / near / fuzzy / wildcard）与 hybrid 文本路同此语义。结果是全序 **(分数降序, 段次序, 段内 docid 升序)** 下的前 `k` 名——**小 K 结果恒为大 K 结果的前缀**，`offset` 分页不重不漏（反馈 2026-10-06 第 5 条）。同分者大体按写入序先后；同分序在两次段封口 / 合并之间稳定。多字段 `search_fields` 为逐字段 top-k 求和的近似，前缀性不作保证；`search_fields_bm25f`（S83）穷举打分，保证前缀性。
 
 #### `Cask::search_text`（词袋 BM25）
 
@@ -734,6 +734,40 @@ search_fields(std::string_view query, std::size_t k = 10,
 ```
 
 S8.6：解析 `field:term^boost` 语法：有字段限定的词查对应字段，无限定的查默认字段；各词得分 × boost，跨字段累加。不含字段语法时等价默认字段词袋。
+
+⚠ 这是「逐字段各算 BM25（各自的 df / avgdl / 饱和）再乘 boost 相加」：给标题这类短字段加权时，标题的 idf 本来就大、tf 又近饱和，
+加权后被放大；并且每个字段先各取前 k 再相加（近似）。要按字段加权，用下面的 `search_fields_bm25f`。
+
+#### `Cask::search_fields_bm25f`（BM25F 多字段，S83）
+
+```cpp
+[[nodiscard]] std::expected<TextSearchResult, CaskFault>
+search_fields_bm25f(std::string_view query,
+                    std::span<const search::FieldWeight> fields,
+                    std::size_t k = 10,
+                    const meta::MetaFilter* filter = nullptr);
+
+struct search::FieldWeight {      // search_types.hpp
+    std::string field;            // "" = 默认字段
+    double      weight = 1.0;     // w_f，有限且 > 0
+    double      b      = -1.0;    // b_f ∈ [0, 1]；< 0 = Bm25Params::b
+};
+```
+
+BM25F：先按文档把各字段的词频合成，再对每个词饱和一次——
+
+```
+tf̃(t, d) = Σ_f w_f · tf_f(t, d) / (1 − b_f + b_f · dl_f(d) / avgdl_f)
+score(d)  = Σ_t boost_t · idf(t) · (tf̃ · (k1 + 1) / (k1 + tf̃) + δ)
+```
+
+- `df(t)` = 在任一参与字段含 t 的存活文档数（逐文档并集，精确）；`N` = 默认字段的存活文档数（同 `term_stats(默认字段)`）；
+  `avgdl_f` = 字段 Σdl / 文档数；`idf` 同 `search_text`。都是全局统计（G-on-the-fly），封口前后同分。
+- 单字段、权重 1、b 缺省 ⇒ 与该字段的 BM25 相同（默认字段即 `search_text` 的分）。
+- `query` 是词袋，词可带 `^boost`；`+` / `-` / `field:` ⇒ `kInvalidOption`（字段由 `fields` 给）。词过分析器与同义词展开。
+  `fields` 为空、字段重名（`""` 即默认字段）、weight 非有限或 ≤ 0、b 非有限或 > 1 ⇒ `kInvalidOption`。
+- 穷举打分（不剪枝）：成本 ∝ 查询词在参与字段的 posting 总数；没有逐字段截断，小 k 结果是大 k 结果的前缀。平局规则同其它文本检索。
+- 线程安全：是。
 
 #### `Cask::search_near`（近邻）
 

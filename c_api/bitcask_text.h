@@ -162,6 +162,35 @@ BITCASK_API bitcask_error_t bitcask_search_fields_filtered(
     const bitcask_meta_filter_t* filter,
     bitcask_search_result_t** out, bitcask_fault_t* fault);
 
+/* ===========================================================================
+ *  BM25F 多字段检索（S83；反馈 2026-12-02 search-fields-per-field-bm25）
+ *
+ *  bitcask_search_fields 是「逐字段各算 BM25（各自的 df / avgdl / 饱和）再乘 boost 相加」：
+ *  短字段（标题）df 小、idf 大、tf 近饱和，加权后被放大。本函数按 BM25F 合分：
+ *    tf~(t, d) = Σ_f weight_f · tf_f(t, d) / (1 − b_f + b_f · dl_f(d) / avgdl_f)
+ *    score(d)  = Σ_t boost_t · idf(t) · tf~ · (k1 + 1) / (k1 + tf~)
+ *  df(t) = 在任一参与字段含 t 的存活文档数；N = 默认字段的存活文档数；idf 同 bitcask_search_text。
+ *  单字段、weight 1、b 缺省时分数等于该字段的 BM25（默认字段即 bitcask_search_text 的分）。
+ *  穷举打分（不剪枝），没有逐字段先截 top-k 的近似。
+ *
+ *  query  词袋，词可带 `^boost`；`+` / `-` / `field:` ⇒ BITCASK_ERR_INVALID_OPTION（字段由 fields 给）。
+ *  fields n_fields 个参与字段：field 为 "" 或 NULL = 默认字段（text）；weight 有限且 > 0；
+ *         b ∈ [0, 1]，< 0 = 库的缺省 b（0.75）。字段重名 / n_fields == 0 ⇒ BITCASK_ERR_INVALID_OPTION。
+ *  filter NULL = 不过滤；非空时没有 meta 段的文档一律不通过（同 *_filtered）。
+ *  additive 新符号，既有函数零改动。线程安全：是。
+ * ========================================================================= */
+typedef struct bitcask_field_weight_t {
+    const char* field;   /* 字段名；"" / NULL = 默认字段 */
+    double      weight;  /* w_f，有限且 > 0 */
+    double      b;       /* b_f ∈ [0, 1]；< 0 = 缺省 b */
+} bitcask_field_weight_t;
+
+BITCASK_API bitcask_error_t bitcask_search_fields_bm25f(
+    bitcask_t* cask, const char* query,
+    const bitcask_field_weight_t* fields, size_t n_fields,
+    size_t k, const bitcask_meta_filter_t* filter,
+    bitcask_search_result_t** out, bitcask_fault_t* fault);
+
 BITCASK_API bitcask_error_t bitcask_search_near_filtered(
     bitcask_t* cask, const char* query, uint32_t slop, size_t k,
     const bitcask_meta_filter_t* filter,

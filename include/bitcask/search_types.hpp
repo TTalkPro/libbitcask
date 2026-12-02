@@ -21,6 +21,16 @@ namespace bitcask::search {
 // 转义写法拆开，避免对后续字符是否为 hex 产生歧义。
 inline constexpr std::string_view kDefaultField = "\x01" "_bitcask:default";
 
+// S83：BM25F 多字段检索的一个参与字段（TextPlugin / Cask::search_fields_bm25f）。
+//   field  字段名；空串 = 默认字段（text / catch-all）。同一次查询里不能重复。
+//   weight 字段权重 w_f（有限且 > 0）：tf̃ = Σ_f w_f · tf_f / (1 − b_f + b_f · dl_f / avgdl_f)。
+//   b      本字段的长度归一 b_f ∈ [0, 1]；< 0（缺省）⇒ 用 Bm25Params::b。
+struct FieldWeight {
+    std::string field;
+    double      weight = 1.0;
+    double      b      = -1.0;
+};
+
 // 搜索结果条目。
 struct SearchHit {
     std::string   key;   // 外部 key（由 ord 经 DocTable::ord_to_ext 翻译）

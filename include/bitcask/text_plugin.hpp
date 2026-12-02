@@ -269,6 +269,30 @@ public:
     search_fields_attributed(std::string_view query, std::size_t k,
                              const bm25::Bm25Params* params_override = nullptr,
                              const meta::MetaFilter* filter = nullptr) const;
+    // S83：BM25F 多字段检索（反馈 2026-12-02 search-fields-per-field-bm25）。与 search_fields 的
+    // 「逐字段各算 BM25 再乘权重相加」不同：先按文档把各字段的词频合成
+    //   tf̃(t, d) = Σ_f w_f · tf_f(t, d) / (1 − b_f + b_f · dl_f(d) / avgdl_f)
+    // 再对每个词饱和一次：score(d) = Σ_t boost_t · idf(t) · (tf̃ · (k1 + 1) / (k1 + tf̃) + δ)。
+    //   - df(t) = 在**任一参与字段**含 t 的存活文档数（逐文档并集，精确）；N = 默认字段的存活文档数
+    //     （与 term_stats(默认字段) 同口径；小于某个参与字段的文档数时取后者）；avgdl_f = 该字段 Σdl / 文档数。
+    //     都是 G-on-the-fly 的全局统计，封口前后分数一致。idf = ln(1 + (N − df + 0.5) / (df + 0.5))（同 search_text）。
+    //   - 单字段、权重 1、b_f = b 时与该字段的 BM25 相同（默认字段即 search_text 的分）。
+    //   - query：词袋，词可带 `^boost`；不收 `+` / `-` / `field:`（字段由 fields 给）——前置条件，
+    //     调用方先用 bm25f_check 校验（Cask 已做）。词过分析器与同义词展开（同 search_fields）。
+    //   - 穷举打分（不剪枝）：成本 ∝ 各查询词在各参与字段的 posting 总数；没有逐字段先截 top-k 的近似。
+    //   - 平局：分数降序、段次序、段内 docid 升序（同 search_fields）。
+    [[nodiscard]] std::expected<std::vector<search::SearchHit>,
+                                search::SearchError>
+    search_fields_bm25f(std::string_view query,
+                        std::span<const search::FieldWeight> fields,
+                        std::size_t k,
+                        const bm25::Bm25Params* params_override = nullptr,
+                        const meta::MetaFilter* filter = nullptr) const;
+    // S83：search_fields_bm25f 的参数校验。合法 ⇒ nullopt；否则 ⇒ 原因（英文短句，进 CaskFault）。
+    // 不合法：fields 为空 / 字段重名（空串与默认字段同名）/ weight 非有限或 ≤ 0 / b 非有限或 > 1 /
+    // query 里有 `+` / `-` / `field:` / boost 非有限或 ≤ 0。
+    [[nodiscard]] static std::optional<std::string>
+    bm25f_check(std::string_view query, std::span<const search::FieldWeight> fields);
     [[nodiscard]] std::expected<std::vector<search::SearchHit>,
                                 search::SearchError>
     search_wildcard(std::string_view pattern, std::size_t k,

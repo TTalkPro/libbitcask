@@ -1123,6 +1123,17 @@ public:
     search_fields(std::string_view query, std::size_t k = 10,
                   const meta::MetaFilter* filter = nullptr);
 
+    // S83：BM25F 多字段搜索。fields 给参与的字段（空串 = 默认字段）与权重 w_f、长度归一 b_f；
+    // 先按文档合成 tf̃ = Σ_f w_f·tf_f / (1 − b_f + b_f·dl_f/avgdl_f)，每个词饱和一次，df = 任一参与字段含该词的文档数。
+    // 与 search_fields（逐字段各算 BM25 再乘权重相加）不同：短字段（标题）加权不会被放大；穷举打分，
+    // 没有逐字段先截 top-k 的近似。query = 词袋（可带 `^boost`），不收 `+` / `-` / `field:`。
+    // 参数不合法（见 TextPlugin::bm25f_check）⇒ kInvalidOption。线程安全: **是**（同 search_text）。
+    [[nodiscard]] std::expected<TextSearchResult, CaskFault>
+    search_fields_bm25f(std::string_view query,
+                        std::span<const search::FieldWeight> fields,
+                        std::size_t k = 10,
+                        const meta::MetaFilter* filter = nullptr);
+
     // 反馈 2026-11-13 #4：search_fields 的归属版——命中附「命中的字段名列表」
     //（去重、首次命中序；默认字段记空串）。排序与语义同 search_fields。
     // 线程安全: **是**（并发读安全，同 search_fields）。

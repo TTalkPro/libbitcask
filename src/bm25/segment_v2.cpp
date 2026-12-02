@@ -1337,6 +1337,17 @@ std::vector<bm25::SearchResult> MmapSegment::search_fuzzy(
                                         params, live_checker, nullptr, ext);
 }
 
+// ---- S83：posting 快照(与 bool 检索的 fetch 同一取数) ----
+
+bool MmapSegment::term_postings(std::string_view field, std::string_view term,
+                                bm25::FlatPostings& out) const {
+    const Field* f = field_of(field);
+    if (f == nullptr) return false;
+    segv2::TermRec rec{};
+    if (!find_term(*f, term, rec)) return false;
+    return decode_rec(*f, rec, out);
+}
+
 // ---- bool(扁平 + 树形;共享 detail::bool_search_impl / bool_tree_impl) ----
 
 std::vector<bm25::SearchResult> MmapSegment::bool_search(

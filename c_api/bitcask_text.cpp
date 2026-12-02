@@ -244,6 +244,29 @@ BITCASK_API bitcask_error_t bitcask_search_fields_filtered(
     });
 }
 
+/* S83：BM25F 多字段检索。契约见 bitcask_text.h。 */
+BITCASK_API bitcask_error_t bitcask_search_fields_bm25f(
+    bitcask_t* cask, const char* query,
+    const bitcask_field_weight_t* fields, size_t n_fields,
+    size_t k, const bitcask_meta_filter_t* filter,
+    bitcask_search_result_t** out, bitcask_fault_t* fault) {
+    return guarded(fault, [&]() -> bitcask_error_t {
+    if (!cask || !query || !out) return BITCASK_ERR_INVALID_OPTION;
+    *out = nullptr;
+    if (n_fields == 0 || !fields) return BITCASK_ERR_INVALID_OPTION;
+    std::vector<search::FieldWeight> fw;
+    fw.reserve(n_fields);
+    for (size_t i = 0; i < n_fields; ++i) {
+        fw.push_back(search::FieldWeight{fields[i].field ? std::string(fields[i].field) : std::string(),
+                                         fields[i].weight, fields[i].b});
+    }
+    const auto pf = parse_meta_filter(filter);
+    if (!pf.ok) return BITCASK_ERR_INVALID_OPTION;
+    return finish_single(as_cpp_cask(cask)->search_fields_bm25f(query, fw, k, pf.get()),
+                         out, fault);
+    });
+}
+
 /* 反馈 2026-11-13 #4：字段命中归属版。语义同 bitcask_search_fields（含
  * _filtered），命中额外附「命中的字段名列表」（去重、首次命中序；默认字段
  * 记空串）。 */

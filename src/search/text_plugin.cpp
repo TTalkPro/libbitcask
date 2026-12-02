@@ -10,6 +10,7 @@
 #include "bitcask/text_utils.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -1248,6 +1249,191 @@ TextPlugin::search_fields_attributed(std::string_view query, std::size_t k,
         }
         k_req *= 2;
     }
+}
+
+// ---- S83：BM25F 多字段检索（契约见头文件）----
+
+std::optional<std::string>
+TextPlugin::bm25f_check(std::string_view query, std::span<const search::FieldWeight> fields) {
+    if (fields.empty()) return std::string("bm25f: fields is empty");
+    std::vector<std::string_view> seen;
+    seen.reserve(fields.size());
+    for (const auto& f : fields) {
+        if (!std::isfinite(f.weight) || f.weight <= 0.0) {
+            return std::string("bm25f: field weight must be finite and > 0");
+        }
+        if (!std::isfinite(f.b) || f.b > 1.0) {
+            return std::string("bm25f: field b must be in [0, 1] (or < 0 for the default)");
+        }
+        const std::string_view name = f.field.empty() ? kDefaultField : std::string_view(f.field);
+        if (std::find(seen.begin(), seen.end(), name) != seen.end()) {
+            return std::string("bm25f: duplicate field");
+        }
+        seen.push_back(name);
+    }
+    const auto q = bm25::parse_query(query);
+    std::optional<std::string> bad;
+    std::function<void(const bm25::QueryNode&)> walk = [&](const bm25::QueryNode& n) {
+        if (bad) return;
+        if (!n.term.empty()) {
+            if (n.op != bm25::QueryOp::SHOULD) bad = "bm25f: query must not use + / - (bag of words only)";
+            else if (!n.field.empty()) bad = "bm25f: query must not use field: (fields come from the field list)";
+            else if (!std::isfinite(n.boost) || n.boost <= 0.0F) bad = "bm25f: term boost must be finite and > 0";
+            return;
+        }
+        for (const auto& c : n.children) walk(c);
+    };
+    walk(q);
+    return bad;
+}
+
+std::expected<std::vector<SearchHit>, SearchError>
+TextPlugin::search_fields_bm25f(std::string_view query,
+                                std::span<const search::FieldWeight> fields,
+                                std::size_t k,
+                                const bm25::Bm25Params* params_override,
+                                const meta::MetaFilter* filter) const {
+    if (k == 0 || fields.empty()) return std::vector<SearchHit>{};
+    // 段的打分参数一律是 Bm25Params{}（见 segment.hpp 字段倒排的构造），这里同口径。
+    const bm25::Bm25Params params = params_override ? *params_override : bm25::Bm25Params{};
+    const double k1 = static_cast<double>(params.k1);
+
+    // 1) 查询词：词袋叶子 → 分析器 → 同义词展开；同词取最大 boost（同 bool_tree_impl 的去重口径）。
+    //    不合法的叶子（+ / - / field:，前置条件由 bm25f_check 保证）跳过，不抛。
+    std::vector<std::pair<std::string, float>> terms;
+    std::function<void(const bm25::QueryNode&)> walk = [&](const bm25::QueryNode& n) {
+        if (!n.term.empty()) {
+            if (n.op != bm25::QueryOp::SHOULD || !n.field.empty() || !(n.boost > 0.0F)) return;
+            for (auto& [norm, _] : analyzer_->analyze(n.term)) {
+                auto expanded = synonym_map_ ? synonym_map_->expand(norm) : std::span<const std::string>{};
+                if (expanded.empty()) expanded = {&norm, 1};
+                for (const auto& t : expanded) terms.emplace_back(t, n.boost);
+            }
+            return;
+        }
+        for (const auto& c : n.children) walk(c);
+    };
+    walk(bm25::parse_query(query));
+    std::sort(terms.begin(), terms.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first || (a.first == b.first && a.second > b.second);
+    });
+    terms.erase(std::unique(terms.begin(), terms.end(),
+                            [](const auto& a, const auto& b) { return a.first == b.first; }),
+                terms.end());
+    if (terms.empty()) return std::vector<SearchHit>{};
+
+    // 2) 参与字段 + 全局统计（一次视图收集；N 另取默认字段，同 term_stats）。
+    struct Fld {
+        std::string_view name;
+        double w = 1.0;
+        double b = 0.75;
+        std::uint64_t n = 0;
+        std::uint64_t sum_dl = 0;
+        double avgdl = 1.0;
+    };
+    std::vector<Fld> flds;
+    flds.reserve(fields.size());
+    for (const auto& f : fields) {
+        if (!(f.weight > 0.0) || !std::isfinite(f.weight)) continue;
+        Fld x;
+        x.name = f.field.empty() ? kDefaultField : std::string_view(f.field);
+        x.w = f.weight;
+        x.b = f.b < 0.0 ? static_cast<double>(params.b) : std::min(f.b, 1.0);
+        flds.push_back(x);
+    }
+    auto find_fld = [&flds](std::string_view name) -> const Fld* {
+        for (const auto& f : flds) if (f.name == name) return &f;
+        return nullptr;
+    };
+    auto seg_views = collect_multi_field_segment_views();
+    for (const auto& sv : seg_views) {
+        for (const auto& fv : sv.fields) {
+            for (auto& f : flds) {
+                if (f.name != fv.field_name) continue;
+                f.n += fv.inv->live_doc_count();
+                f.sum_dl += fv.inv->sum_doc_len();
+            }
+        }
+    }
+    std::uint64_t N = 0;
+    for (const auto& s : collect_default_segment_views()) N += s.inv->live_doc_count();
+    for (auto& f : flds) {
+        f.avgdl = (f.n > 0 && f.sum_dl > 0) ? static_cast<double>(f.sum_dl) / static_cast<double>(f.n) : 1.0;
+        N = std::max(N, f.n);
+    }
+
+    // 3) 逐词：跨段跨字段按文档（LSN）合成 tf̃，df = 合成后 tf̃ > 0 的文档数，再饱和一次累加到分数。
+    struct Acc {
+        double score = 0.0;
+        std::size_t seg = 0;
+        std::uint64_t docid = 0;
+    };
+    struct Tf {
+        double tf = 0.0;
+        std::size_t seg = 0;
+        std::uint64_t docid = 0;
+    };
+    std::unordered_map<Lsn, Acc> acc;
+    std::unordered_map<Lsn, Tf> tfm;
+    bm25::FlatPostings fp;
+    std::vector<char> live_buf;
+    std::vector<std::uint32_t> dls;
+    for (const auto& [term, boost] : terms) {
+        tfm.clear();
+        for (std::size_t si = 0; si < seg_views.size(); ++si) {
+            const auto& sv = seg_views[si];
+            for (const auto& fv : sv.fields) {
+                const Fld* f = find_fld(fv.field_name);
+                if (f == nullptr) continue;
+                if (!fv.inv->term_postings(term, fp) || fp.ords.empty()) continue;
+                // S56 口径：存活走段、dl 取该字段自身词数（fv.live）；手搭视图没有就退回段本身。
+                const bm25::LiveChecker& live =
+                    fv.live ? *fv.live : static_cast<const bm25::LiveChecker&>(*sv.seg);
+                live_buf.resize(fp.ords.size());
+                live.fill_is_live(fp.ords, live_buf);
+                dls.resize(fp.ords.size());
+                live.fill_doc_lens(fp.ords, dls);
+                for (std::size_t i = 0; i < fp.ords.size(); ++i) {
+                    if (!live_buf[i] || fp.tfs[i] == 0) continue;
+                    const double norm = 1.0 - f->b + f->b * static_cast<double>(dls[i]) / f->avgdl;
+                    const double c = f->w * static_cast<double>(fp.tfs[i]) / (norm > 1e-12 ? norm : 1e-12);
+                    auto& e = tfm[sv.seg->lsn_at(fp.ords[i])];
+                    e.tf += c;
+                    e.seg = si;
+                    e.docid = fp.ords[i];
+                }
+            }
+        }
+        if (tfm.empty()) continue;
+        const double df = static_cast<double>(tfm.size());
+        const double idf = std::log(1.0 + (static_cast<double>(N) - df + 0.5) / (df + 0.5));
+        const double wt = static_cast<double>(boost) * idf;
+        for (const auto& [lsn, e] : tfm) {
+            auto& a = acc[lsn];
+            a.score += wt * (e.tf * (k1 + 1.0) / (k1 + e.tf) + static_cast<double>(params.delta));
+            a.seg = e.seg;
+            a.docid = e.docid;
+        }
+    }
+
+    // 4) 排序（全序：分数降序、段次序、段内 docid 升序）后物化：判活 / filter / 外部 key，凑满 k。
+    std::vector<std::pair<Lsn, Acc>> ranked(acc.begin(), acc.end());
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        if (a.second.score != b.second.score) return a.second.score > b.second.score;
+        if (a.second.seg != b.second.seg) return a.second.seg < b.second.seg;
+        return a.second.docid < b.second.docid;
+    });
+    std::vector<SearchHit> hits;
+    hits.reserve(std::min(k, ranked.size()));
+    for (const auto& [lsn, a] : ranked) {
+        if (hits.size() >= k) break;
+        if (!docs_.is_live(lsn)) continue;
+        if (filter && !docs_.eval_meta(lsn, *filter)) continue;
+        auto ext_id = docs_.ord_to_ext(lsn);
+        if (!ext_id) continue;
+        hits.push_back(SearchHit{std::move(*ext_id), lsn, a.score});
+    }
+    return hits;
 }
 
 std::expected<std::vector<SearchHitEx>, SearchError>

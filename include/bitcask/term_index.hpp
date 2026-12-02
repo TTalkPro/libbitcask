@@ -16,6 +16,8 @@
 // 契约:
 //   - 全部方法 const、线程安全(并发查询);
 //   - docid 语义 = 段内本地(与 LiveChecker 一致);
+//   - term_postings（S83）：取一个词的原始 posting（不打分），给要跨字段按文档合成 tf 的
+//     BM25F（TextPlugin::search_fields_bm25f）用；逐字段打分的查询面合不出 BM25F。
 //   - ext（S82，14.0.0）：分段查询的全局统计（G-on-the-fly，见 inverted.hpp ExtStats）。
 //     search 早就有；短语 / 近邻 / 布尔 / 模糊 / 通配此前没有，只能用段内统计 ⇒ 封口前
 //     各 building 段分数不可比。nullptr = 段内统计（单段 / 内省用）。
@@ -42,6 +44,7 @@ namespace bitcask::bm25 {
 struct SearchResult;      // inverted.hpp
 struct ExtStats;          // inverted.hpp
 struct ScoreExplanation;  // inverted.hpp
+struct FlatPostings;      // inverted.hpp
 
 class TermIndex {
 public:
@@ -116,6 +119,13 @@ public:
         const LiveChecker& live_checker,
         const Bm25Params* params_override = nullptr) const
         -> ScoreExplanation = 0;
+
+    // ---- S83：一个词的 posting 快照（BM25F 多字段合分用）----
+    // ords 升序、tfs 平行；**不判活、不带长度**——调用方用本字段的 LiveChecker 取
+    // is_live / doc_len（同 bool_tree_impl 的 fetch 口径）。没有这个词 ⇒ false（out 内容未定义）。
+    // 两个实现方复用各自 bool 检索的取数路径（InvertedIndex::snapshot_flat / MmapSegment::decode_rec）。
+    [[nodiscard]] virtual bool term_postings(std::string_view term,
+                                             FlatPostings& out) const = 0;
 };
 
 }  // namespace bitcask::bm25

@@ -454,6 +454,10 @@ public:
         const Bm25Params* params_override = nullptr) const
         -> ScoreExplanation override;
 
+    // S83：一个词的 posting 快照（契约见 TermIndex::term_postings）。
+    [[nodiscard]] bool term_postings(std::string_view term,
+                                     FlatPostings& out) const override;
+
     auto save(std::string_view path) const -> bool;
     auto load(std::string_view path) -> bool;
     // P14e:序列化到字节缓冲(供 search.ckpt 分段嵌入)。盘字节与 save() 一致

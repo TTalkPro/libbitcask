@@ -376,6 +376,18 @@ Cask::search_fields(std::string_view query, std::size_t k,
         [&] { return text_->search_fields(query, k, nullptr, filter); });
 }
 
+// S83：BM25F 多字段搜索。契约见 cask.hpp。
+std::expected<TextSearchResult, CaskFault>
+Cask::search_fields_bm25f(std::string_view query,
+                          std::span<const search::FieldWeight> fields,
+                          std::size_t k, const meta::MetaFilter* filter) {
+    if (auto bad = text::TextPlugin::bm25f_check(query, fields)) {
+        return std::unexpected(err(CaskError::kInvalidOption, std::move(*bad)));
+    }
+    return run_search_one(/*require_vector=*/false,
+        [&] { return text_->search_fields_bm25f(query, fields, k, nullptr, filter); });
+}
+
 // search_fields_attributed：归属版（反馈 2026-11-13 #4）。骨架同 run_search_one，
 // 命中类型是 SearchFieldHit、无法复用泛型骨架。
 std::expected<std::vector<search::SearchFieldHit>, CaskFault>

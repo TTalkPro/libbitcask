@@ -1769,6 +1769,30 @@ BITCASK_API bitcask_error_t bitcask_search_fields(bitcask_t* cask,
                                                   bitcask_fault_t* fault);
 ```
 
+### 13.6b `bitcask_search_fields_bm25f`（BM25F 多字段，S83）
+
+```c
+typedef struct bitcask_field_weight_t {
+    const char* field;   /* 字段名；"" / NULL = 默认字段 */
+    double      weight;  /* w_f，有限且 > 0 */
+    double      b;       /* b_f ∈ [0, 1]；< 0 = 缺省 b（0.75） */
+} bitcask_field_weight_t;
+
+BITCASK_API bitcask_error_t bitcask_search_fields_bm25f(
+    bitcask_t* cask, const char* query,
+    const bitcask_field_weight_t* fields, size_t n_fields,
+    size_t k, const bitcask_meta_filter_t* filter,
+    bitcask_search_result_t** out, bitcask_fault_t* fault);
+```
+
+`bitcask_search_fields` 是逐字段各算 BM25 再乘 boost 相加（短字段加权后被放大，且逐字段先截 top-k）。本函数按 BM25F 合分：
+`tf~ = Σ_f weight_f · tf_f / (1 − b_f + b_f · dl_f / avgdl_f)`，每个词 `idf · tf~ · (k1 + 1) / (k1 + tf~)`；df = 任一参与字段含该词的
+存活文档数，N = 默认字段的存活文档数，都是全局统计。单字段、weight 1、b 缺省时等于该字段的 BM25（默认字段即 `bitcask_search_text`）。
+穷举打分，小 k 是大 k 的前缀。
+
+`query` 是词袋（可带 `^boost`）；`+` / `-` / `field:`、`n_fields == 0`、字段重名、weight 非有限或 ≤ 0、b 非有限或 > 1 ⇒
+`BITCASK_ERR_INVALID_OPTION`。`filter` 可为 NULL；非空时没有 meta 段的文档不通过（同 `*_filtered`）。不存在的字段不报错（贡献 0）。
+
 ### 13.7 `bitcask_search_near`（近邻）
 
 ```c

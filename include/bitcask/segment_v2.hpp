@@ -229,6 +229,9 @@ public:
         std::string_view field, const std::vector<std::string>& query_terms,
         std::uint64_t docid, const bm25::LiveChecker& live_checker,
         const bm25::Bm25Params* params_override = nullptr) const;
+    // S83：一个词在 field 上的 posting 快照（契约见 TermIndex::term_postings）。
+    [[nodiscard]] bool term_postings(std::string_view field, std::string_view term,
+                                     bm25::FlatPostings& out) const;
     [[nodiscard]] std::vector<bm25::SearchResult> search_wildcard(
         std::string_view field, const std::string& pattern, std::size_t k,
         const bm25::LiveChecker& live_checker,
@@ -418,6 +421,10 @@ public:
         -> bm25::ScoreExplanation override {
         return seg_->explain(field_, query_terms, ord, live_checker,
                              params_override);
+    }
+    [[nodiscard]] bool term_postings(std::string_view term,
+                                     bm25::FlatPostings& out) const override {
+        return seg_->term_postings(field_, term, out);
     }
 
     [[nodiscard]] const MmapSegment* segment() const noexcept { return seg_; }
