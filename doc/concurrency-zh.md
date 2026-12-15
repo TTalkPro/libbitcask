@@ -40,7 +40,7 @@
 | `read_write` | `merge_only` | 拿什么文件锁                            | active writer | 备注 |
 |---|---|---|---|---|
 | `false`      | `false`      | **不拿任何锁**                          | 不创建        | 只读快照；同进程各 handle 独立扫盘 |
-| `true`       | `false`      | `bitcask.write.lock`（`O_CREAT\|O_EXCL`） | 创建          | 常规 writer |
+| `true`       | `false`      | `bitcask.write.lock`（`O_CREAT\|O_EXCL`，S85 起内容先写进临时文件再挪上去） | 创建          | 常规 writer |
 | `true`       | `true`       | `bitcask.merge.lock`（独立文件）        | 不创建        | 周期 merge 专用，与 writer 并行不互斥 |
 
 代码定位：
@@ -52,7 +52,7 @@
   时 EEXIST → `try_remove_stale_lock` 探测 + 回收，再重试一次；二次
   EEXIST → `CaskError::kWriteLocked`。详见 `src/cask/cask.cpp` 的
   `acquire_writer_lock` 与 `try_remove_stale_lock`。
-- 「merge.lock」分支——同样 `O_CREAT|O_EXCL` 拿 `bitcask.merge.lock`；额外
+- 「merge.lock」分支——同样拿 `bitcask.merge.lock`；额外
   以**只读**方式打开 `bitcask.write.lock` 拍下 live writer 的 active file
   id（`merger_writer_active_id_`），供 `needs_merge` 排除 live writer 正在
   写的文件。详见 `src/cask/cask.cpp` 的 `Cask::acquire_open_locks`。
@@ -60,6 +60,17 @@
 文件锁的 `O_EXCL` 原子性在 Linux 上由内核保证（NFS 上有历史 bug，**不可**
 在网络盘上跑——见 `file_lock.hpp` 文件头注释）。锁内容是 `<pid>\n`（可选
 追加 `<active_file_path>`），stale-lock 回收以 `kill(pid, 0)` 探活。
+
+**S85：锁文件一出现就带着 pid**（并发打开不再双持有）。原来锁文件是以
+`O_EXCL` 建的**空**文件、之后才写 pid 行——并发方在这段窗口里读到空文件 ⇒
+pid 解析成 −1 ⇒ 判陈旧 ⇒ 删掉第一方刚建的锁、自己再拿 ⇒ 两方都持锁。现在
+先把内容写进同目录临时文件 `<锁>.tmp.<pid>.<序号>`（`O_EXCL | O_SYNC`），再
+用 `io::rename_no_replace`（POSIX `link`、Linux 退 `renameat2(RENAME_NOREPLACE)`、
+Windows `MoveFileExW` 不带 `REPLACE_EXISTING`）**不覆盖**地挪到锁路径 ⇒ 锁文件
+一出现就是完整的。`write_data` 改先写后截（原先先截到 0 再写，两步之间锁又是
+空的）。读不出 pid 的锁在 **5 s 宽限**内不回收（兼容旧版本写端）；回收改为先
+挪到墓碑名 `<锁>.stale.<pid>.<序号>`、核对是同一个文件再删，挪错了就挪回去并报
+`kWriteLocked`；`release_quiet` 只删仍是自己那把的锁。
 
 ---
 
@@ -234,9 +245,9 @@ bitcask_open(Dir, &opts, &W2, &fault);          // fault.code == BITCASK_ERR_WRI
 读锁文件拿到 W1 的 pid，`kill(pid, 0)` 探活，`ESRCH` → unlink stale lock →
 重试 acquire → 成功。详见 `src/cask/cask.cpp` 的 `try_remove_stale_lock`。
 
-竞态窗口：从读 pid 到 unlink 之间另一个 writer 可能写了新锁，我们会
-误删他的。legacy 也有同样的 race，实际暴露面极小，只发生在 crash
-recovery 路径。
+竞态窗口：**S85 已收窄**——回收不再直接 unlink，而是先把锁挪到唯一墓碑名、
+核对墓碑与判死时打开的是同一个文件，不是就挪回去并报 `kWriteLocked`；只发生在
+crash recovery 路径（正常并发打开不会进这条路）。
 
 ---
 
@@ -1023,7 +1034,7 @@ Phase 2 的并发安全：
 
 | 角色   | 锁文件                | 数量上限 | 备注                                |
 |---|---|---|---|
-| writer | `bitcask.write.lock`  | 1 / 目录 | 跨进程 enforce（`O_CREAT\|O_EXCL`） |
+| writer | `bitcask.write.lock`  | 1 / 目录 | 跨进程 enforce（`O_CREAT\|O_EXCL`；S85 起锁文件一出现就带 pid） |
 | merger | `bitcask.merge.lock`  | 1 / 目录 | 跟 writer 并行（独立文件）          |
 | reader | 无                    | ∞        | 各进程各快照，open 后不更新          |
 

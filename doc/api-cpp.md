@@ -1554,6 +1554,12 @@ HighlightResult highlight(
     const HighlightOptions& opts = {});
 ```
 
+**片段口径（S84）**：`fragment_size` 是**片段的目标长度，单位为字节**（被切的正文的字节，即 NFKC 归一化后的文本，
+不含 `pre_tag` / `post_tag`）。片段**以命中为中心**：核心（命中及后面还装得下的命中）前面留约 1/3 余量、后面留其余，
+一侧不够（正文开头 / 结尾）就让给另一侧；两端吸附到 UTF-8 字符边界（不截出半个字），并尽量吸附到空白 / 标点，
+所以实际长度通常略短于 `fragment_size`。正文比 `fragment_size` 短 ⇒ 片段就是整段正文；单个命中本身比
+`fragment_size` 长 ⇒ 片段就是这个命中、不带上下文。片段互不重叠，选哪段、片段顺序与插标签规则不变。
+
 ### 7.8 `bitcask::meta::MetaFilter` / `MetaCondition`（`meta_filter.hpp`）
 
 ```cpp

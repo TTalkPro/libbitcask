@@ -6,7 +6,7 @@ C API 是 C++ `bitcask::Cask` 的薄 `extern "C"` 包装，编译产物：
 
 | 产物 | 说明 |
 |------|------|
-| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.0.0`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.0.0)` 单一真源派生）|
+| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.1.0`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.1.0)` 单一真源派生）|
 | `libbitcask.a` | 合并全部静态归档的单一 `.a`（定义 `BITCASK_STATIC_LIB` 去掉导出修饰）|
 
 符号导出由 `BITCASK_API` 宏控制（`bitcask_kv.h` §符号导出宏），Windows 下退化为 `__declspec(dllimport/dllexport)`，其它平台默认 `__attribute__((visibility("default")))`。
@@ -130,7 +130,7 @@ cl /DBITCASK_STATIC_LIB app.c /I<c_api 头目录> bitcask_static.lib   :: 静态
 
 ## 3. 版本信息
 
-版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.0.0)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
+版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.1.0)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
 
 ```c
 BITCASK_API int          bitcask_version_major(void);
@@ -140,7 +140,9 @@ BITCASK_API const char*  bitcask_version_string(void);   // "major.minor.patch"�
 ```
 
 - `bitcask_version_string()` 返回的是库内静态字符串（指向 `BITCASK_VERSION_STRING` 宏展开的字符串字面量），**不需要 free**。
-- 运行时返回值与 `libbitcask.so.15.0.0` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
+- 运行时返回值与 `libbitcask.so.15.1.0` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
+- 15.1.0 是 **minor**：无 ABI 破坏（C++ 侧新增的 `FileLock::acquire_published` / `io::rename_no_replace` 不导出，
+  类布局不变；C ABI 零增删改），SOVERSION 保持 15。
 - 15.0.0 的 major bump 由 **C++ 公共头 ABI 变化**驱动（`bm25::TermIndex` 加纯虚函数 `term_postings`，vtable 变）；
   C ABI 只追加 `bitcask_search_fields_bm25f` 与 `bitcask_field_weight_t`，既有函数签名与 POD 布局零增删改。
 - 7.0.0 的 major bump 由 **C++ 公共头 ABI 变化**驱动（`StatusInfo` / `OkiState` /
@@ -493,10 +495,16 @@ typedef struct {
 typedef struct {
     const char* pre_tag;        // NULL = "<em>"
     const char* post_tag;       // NULL = "</em>"
-    size_t      fragment_size;  // 0 = 120
+    size_t      fragment_size;  // 0 = 120（片段目标字节数：归一化正文的字节、不含标签；S84 起以命中为中心、前后带正文）
     size_t      max_fragments;  // 0 = 3
 } bitcask_highlight_options_t;
 ```
+
+**片段口径（S84）**：`fragment_size` 是**片段的目标长度，单位为字节**（被切的正文的字节，即 NFKC 归一化后的文本，
+不含 `pre_tag` / `post_tag`）。片段**以命中为中心**：核心（命中及后面还装得下的命中）前面留约 1/3 余量、后面留其余，
+一侧不够（正文开头 / 结尾）就让给另一侧；两端吸附到 UTF-8 字符边界（不截出半个字），并尽量吸附到空白 / 标点，
+所以实际长度通常略短于 `fragment_size`。正文比 `fragment_size` 短 ⇒ 片段就是整段正文；单个命中本身比
+`fragment_size` 长 ⇒ 片段就是这个命中、不带上下文。片段互不重叠，选哪段、片段顺序与插标签规则不变。
 
 **片段可能为空。** 高亮需要文档原文，原文来自「原文 LRU」
 （C++ 侧 `SearchLayerConfig::doc_text_cache_max`，默认 1024 条，C 侧暂不可配）。

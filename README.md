@@ -9,7 +9,8 @@
 
 变更历史见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-当前版本 **15.0.0**（`SOVERSION` 15）。C++ ABI 有破坏性变更（`bm25::TermIndex` 加纯虚 `term_postings`、查询方法加尾参、`CaskRangeIter` 布局变），
+当前版本 **15.1.0**（`SOVERSION` 15）。本次发布**无 ABI 破坏**（新增的两个 C++ 函数不导出，`FileLock` 布局不变）；
+15.0.0 起 C++ ABI 有破坏性变更（`bm25::TermIndex` 加纯虚 `term_postings`、查询方法加尾参、`CaskRangeIter` 布局变），
 用 C++ 头文件的下游需重新编译；只链 C API 的下游换 `.so` 后重新链接即可。盘上格式未变，已有数据目录直接打开。
 
 ---
@@ -22,6 +23,7 @@
 - **多字段 BM25F**（S83）：按字段权重合成词频再统一归一 / 饱和（`search_fields_bm25f` / `bitcask_search_fields_bm25f`），
   治「逐字段 BM25 加权相加把短字段（标题）放大」的老毛病；`search_fields` 行为不变。
 - **分词与词统计**（S80）：用库自己的分析器切词（`analyze_text` / `bitcask_analyze`），取一组词的 N / Σdl / df（`term_stats` / `bitcask_term_stats`，与此刻 BM25 打分逐位一致）——供调用方自己算 IDF、挑多跳检索的「桥接词」。
+- **高亮片段带上下文**（S84）：片段以命中为中心，前后带上正文（`fragment_size` 单位是字节），两端吸附到字符 / 词边界，不切半个字、不切进别的命中。
 - **运维**：后台分级归并、merge、备份、离线迁移工具、状态内省。
 
 逐项能力与接口对照见 [`doc/features-zh.md`](doc/features-zh.md)。
@@ -40,7 +42,7 @@
 | **同义词词典** | open-time 不可变（`CaskOptions::synonym_map`）——无运行期 setter，无竞态 |
 | **`CaskIter`** | 不可跨线程共享，每线程一个；需要并行遍历用 `parallel_scan` |
 | **`close`** | 生命周期方法，须无在途调用。close 后新发起的调用 fail-fast 返回 `CaskError::kClosed`（不崩溃） |
-| 跨进程 | `bitcask.write.lock` / `bitcask.merge.lock`（`O_CREAT\|O_EXCL`，stale 锁按 PID 探活回收） |
+| 跨进程 | `bitcask.write.lock` / `bitcask.merge.lock`（写锁先写临时文件再**不覆盖**地挪到锁路径 ⇒ 锁文件一出现就带 PID，不会被并发方当成 stale 锁删掉；stale 锁按 PID 探活回收，读不出 PID 的锁 5 s 宽限内不回收） |
 
 需要更高写并发 → **按目录分片多个 `Cask` 实例**（单 append WAL 的横向扩展）。
 

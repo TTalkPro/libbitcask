@@ -5,7 +5,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`15.0.0`**；库 `SOVERSION` = **`15`**（= major）；
+`bitcask_version_*` = **`15.1.0`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
@@ -14,6 +14,67 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 （4.0.0 / 5.0.0 / 6.0.0 / 7.0.0 / 8.0.0 / 9.0.0 皆是）。
 
 ---
+
+## [15.1.0] - 2026-12-15（S85：写锁 / merge 锁不覆盖地发布；S84：高亮片段以命中为中心）
+
+> **版本语义**：MINOR **15.1.0**（仓主 2026-12-15 定）。**无 ABI 破坏**，`SOVERSION` 保持 **15**：两项都不动 C API、
+> `Cask` 等公共类型的布局与盘上格式——S84 只改高亮片段的内容；S85 给 `lock::FileLock` 加一个静态成员函数
+> （`acquire_published`）、`io` 加一个自由函数（`rename_no_replace`），两者都没有 `BITCASK_API`、
+> `-fvisibility=hidden` 下**不从 `.so` 导出**；`FileLock` 类布局不变。改的是 `FileLock::write_data` /
+> `release_quiet` 的**行为**（先写后截、不删别人的锁）。**C ABI 零增删改**（只改 `bitcask_highlight_options_t` 的注释）；
+> **盘上格式**（`bitcask.meta` v5 / v6、BCOK v1-v3 / BCOM v1-v4、FSCH v1、锁文件内容格式）与 15.0.0 完全相同，
+> 已有目录直接打开。下游换 `.so` 即可（SONAME 不变）；用 C++ 头文件的建议重编。
+
+### Fixed
+
+- **并发打开同一目录时两方都拿到写锁 / merge 锁**（S85，🔴；反馈 [`2026-12-03-writer-lock-empty-file-taken-as-stale-double-acquire`](feedbacks/2026-12-03-writer-lock-empty-file-taken-as-stale-double-acquire.md)，锦书经 Keelson）：
+  写锁以 `O_EXCL` 建空文件、之后才写 pid，并发方此时读到空锁 ⇒ pid = −1 ⇒ 判陈旧删掉 ⇒ 两方都持锁（新目录上一方 `kIo "write meta failed"`，
+  已有目录上两方都成写者、不报错）；merge 锁同一写法。现在锁文件先写进同目录临时文件再**不覆盖**地挪到锁路径
+  （`FileLock::acquire_published` + `io::rename_no_replace`：POSIX `link`，Linux 退 `renameat2(RENAME_NOREPLACE)`，Windows `MoveFileExW` 不带
+  REPLACE_EXISTING），一出现就带 pid；`write_data` 改先写后截，换活跃文件时锁也不会变空；读不出 pid 的锁 5 s 宽限内不回收（兼容旧版本写端）；
+  回收改为先挪到墓碑名、核对是同一个文件再删，挪错了就挪回去；`release_quiet` 不删已不是自己的锁。崩溃留下的陈旧锁、过了宽限的空锁照旧接管。
+  回归 `tests/s85_writer_lock_race_test.cpp`（两线程同时开新目录 / 已有目录 / merge_only / 同撞一把陈旧锁各 200 轮，修前 5 / 7 红）。
+  Windows 路径没有实机验证。
+- **高亮片段只有命中词、没有上下文，`fragment_size` 不起作用**（S84；反馈：Keelson `feedbacks/2026-12-14-highlight-fragment-no-context.md`，
+  bitcask-viewer 经 Keelson）：片段原为 `[命中起点, min(起点 + fragment_size, 最后一个命中的结尾))`，单命中时就是命中词本身。现在以命中为中心：
+  核心（命中及后面还装得下的命中）前面留约 1/3 余量、后面留其余，一侧不够让给另一侧；两端吸附到 UTF-8 字符边界（不截半个字），尽量吸附到
+  空白 / 标点，不留半个词、不切进别的命中；片段互不重叠。选哪段、片段顺序、S55 的插标签不变。`fragment_size` 的单位写明为**字节**
+  （NFKC 归一化后的正文，不含标签）。C / C++ 签名不变；`HighlighterOrder.OverlappingTokensMergeIntoOneTag` 的期望随之改为带上后文。
+  回归 `HighlighterContext.*`、`AnalyzerRecordTest.NgramSnippetCarriesTextAroundTheHit`、C `test_highlight_fragment_context`。
+
+### Added
+
+- `io::rename_no_replace(from, to)`：原子地把 `from` 放到 `to`，**目标已存在则失败、不覆盖**（与 `atomic_rename` 相反）。
+  返回 0 = 成功、`EEXIST` = 目标已存在、其它 errno = 本文件系统做不到（调用方自行降级）。POSIX 走 `link` + `unlink(from)`，
+  文件系统不支持硬链接时 Linux 再试 `renameat2(RENAME_NOREPLACE)`；Windows 用 `MoveFileExW(…, MOVEFILE_WRITE_THROUGH)`
+  （不带 `REPLACE_EXISTING`）。
+- `lock::FileLock::acquire_published(filename, data)`：拿写锁，且**锁文件一出现就带着 data**——先写进同目录临时文件
+  `<锁>.tmp.<pid>.<序号>`（`O_EXCL | O_SYNC`），再 `rename_no_replace` 到锁路径；目标已存在 ⇒ `EEXIST`；
+  文件系统两种挪法都不支持 ⇒ 退回旧的「建空文件再写」（由调用方对空锁的宽限兜底）。
+
+### Changed
+
+- `FileLock::write_data` 改**先 `pwrite` 后 `ftruncate`**（原为先截到 0 再写：两步之间文件是空的，并发方会把它当成陈旧锁）。
+  cask 写的内容总以同一个 pid 开头 ⇒ 任何时刻读到的锁都以本进程 pid 开头。
+- `FileLock::release_quiet` 只在**锁路径上的文件仍是自己这把**（设备号 + inode / 文件索引与 fd 相同）时才 unlink——
+  锁若已被别人挪走换成新的，不删别人的；取不到身份时照旧 unlink。
+- `try_remove_stale_lock`：读不出 pid（空 / 残缺 / 读失败）的锁，mtime 在 **5 s 宽限**内当「正在建」不回收（兼容旧版本写端）；
+  回收改为先挪到唯一墓碑名 `<锁>.stale.<pid>.<序号>`、核对是同一个文件再删，挪错了就挪回去并报 `kWriteLocked`。
+  崩溃留下的陈旧锁、过了宽限的空锁照旧接管。
+- 文档：`fragment_size` 的单位写明为**字节**（NFKC 归一化后的正文，不含标签）；`doc/api-cpp.md` §7.7、
+  `doc/api-c.md` §13.13 与 `include/bitcask/highlighter.hpp` 同步补上片段口径。
+
+### 验证
+
+- GCC Release（LTO + `-Werror`）全量构建零告警；`ctest -j4` **1056 / 1056** 通过（含新增的 `s85_writer_lock_race_test`
+  7 例与 `HighlighterContext` 13 例；另有 2 例 RSS 探针用例按设计 disabled）。
+- ASan：`bitcask_highlighter_test` 21、`bitcask_analyzer_record_test` 16、`bitcask_search_layer_test` 39、
+  `bitcask_search_highlight_cold_test` 3、`bitcask_s85_writer_lock_race_test` 7、`bitcask_file_lock_test` 9、
+  `bitcask_process_isolation_test` 4 全过，C `bitcask_c_api_test` 全过，无报告。
+- TSan：`bitcask_s85_writer_lock_race_test` 7、`bitcask_file_lock_test` 9 全过，无报告。
+- ABI：C++ 侧只新增两个**不导出**的函数、`FileLock` 布局不变 ⇒ `SOVERSION` 保持 15；C ABI 零增删改。
+- 盘上格式不变（`bitcask.meta` v5 / v6、BCOK v1-v3 / BCOM v1-v4、FSCH v1、锁文件内容格式）⇒ 15.x 建的目录直接打开。
+- ⚠️ Windows：`win32_file.cpp` 的 `rename_no_replace`（`MoveFileExW` 不覆盖、`release_quiet` 的文件索引比对）**没有机器、没编没跑**。
 
 ## [15.0.0] - 2026-12-02（S83：BM25F 多字段检索）
 
@@ -2941,7 +3002,8 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
-[Unreleased]: https://github.com/davidalphafox/libbitcask/compare/15.0.0...HEAD
+[Unreleased]: https://github.com/davidalphafox/libbitcask/compare/15.1.0...HEAD
+[15.1.0]: https://github.com/davidalphafox/libbitcask/compare/15.0.0...15.1.0
 [15.0.0]: https://github.com/davidalphafox/libbitcask/compare/14.0.0...15.0.0
 [14.0.0]: https://github.com/davidalphafox/libbitcask/compare/13.2.0...14.0.0
 [13.2.0]: https://github.com/davidalphafox/libbitcask/compare/13.1.2...13.2.0
