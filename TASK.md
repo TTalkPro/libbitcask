@@ -10,6 +10,79 @@
 
 ---
 
+## 🟢 S85 · 写锁 / merge 锁：锁文件一出现就带 pid，并发打开不再双持有（2026-12-15 立项、同日完成，随 15.1.0 发版）
+
+> 来源：下游反馈 [`feedbacks/2026-12-03-writer-lock-empty-file-taken-as-stale-double-acquire.md`](feedbacks/2026-12-03-writer-lock-empty-file-taken-as-stale-double-acquire.md)
+>（锦书经 Keelson 2.0.0 clj-bitcask，15.0.0 `810b9c2`；🔴 单写者保证被打破）。
+> 病因（读代码核实，与反馈一致）：`acquire_writer_lock` 以 `O_EXCL` 建**空**锁文件、之后才 `write_data` 写 pid 行；并发打开方此时
+> `EEXIST` ⇒ `try_remove_stale_lock` 读到空文件 ⇒ `parse_leading_pid` = −1 ⇒ 判陈旧 ⇒ `remove_file` 删掉第一方刚建的锁 ⇒ 自己再 `O_EXCL`
+> 成功 ⇒ 两方都持锁。新目录上一方 `kIo "write meta failed"`，已有目录上两方都成写者、不报错。merge 锁（`acquire_open_locks` 的 merge_only 分支）
+> 同一写法。核代码时另找到两处同类窗口：① `FileLock::write_data` 先 `ftruncate(0)` 再 `pwrite`——活跃文件换代时改写锁内容，两步之间锁又是空的；
+> ② 两方同时撞上**同一把真陈旧的锁**时，A 回收后放上新锁，B 仍按自己读到的「已死」把 A 的新锁删掉。
+> 工作面：`src/lock/file_lock.cpp` + `include/bitcask/file_lock.hpp`、`src/io/{posix,win32}_file.cpp` + `include/bitcask/io.hpp`、`src/cask/cask.cpp`、
+> `tests/s85_writer_lock_race_test.cpp`。C API、`Cask` 布局、盘上格式不变（锁文件内容格式不变）。
+
+| 项 | 状态 |
+|---|---|
+| S85-1 `io::rename_no_replace(from, to)`：不覆盖地原子挪（0 / `EEXIST` / 其它 errno）。POSIX `link` + `unlink(from)`，文件系统不支持硬链接时 Linux 退 `renameat2(RENAME_NOREPLACE)`（直接 syscall）；Windows `MoveFileExW(…, MOVEFILE_WRITE_THROUGH)`（不带 REPLACE_EXISTING） | ✅ |
+| S85-2 `FileLock::acquire_published(path, data)`：先写同目录临时文件 `<锁>.tmp.<pid>.<序号>`（`O_EXCL \| O_SYNC`），再 `rename_no_replace` 到锁路径 ⇒ 锁文件一出现就是完整的 pid 行 + 令牌行；目标已存在 ⇒ `EEXIST`；文件系统两种挪法都不支持 ⇒ 退回旧的「建空文件再写」 | ✅ |
+| S85-3 `FileLock::write_data` 改先 `pwrite` 后 `ftruncate` 到新长度（cask 写的内容总以同一个 pid 开头 ⇒ 任何时刻都不空）；`release_quiet` 只在锁路径上仍是自己这把（`handle_identity` = `path_identity`）时才 unlink，不删别人换上的锁 | ✅ |
+| S85-4 `try_remove_stale_lock`：读不出 pid（空 / 残缺 / 读失败）的锁 mtime 在 5 s 宽限内当「正在建」不回收（兼容旧版本写端）；回收改为先 `atomic_rename` 到唯一墓碑名 `<锁>.stale.<pid>.<序号>`，再核对墓碑与判死时打开的是同一个文件，不是 ⇒ 不覆盖地挪回去、报 `kWriteLocked`；注释「只在 crash recovery 路径出现」改掉 | ✅ |
+| S85-5 写锁与 merge 锁共用 `acquire_lock_file`（写锁另做目录 fsync，S67 不变） | ✅ |
+| S85-6 回归 `tests/s85_writer_lock_race_test.cpp`（7 个）：两线程栅栏同时开 **新目录 / 已有目录 / merge_only**、**同撞一把陈旧锁**，各 200 轮，恰好一个成功、另一个 `kWriteLocked`；陈旧锁（pid 不存在）写锁 / merge 锁照旧接管；空锁宽限内 `kWriteLocked`、mtime 拨回 5 分钟后接管（写锁 / merge 锁）；持锁期间锁文件首行恒为本进程 pid、关库后无锁 / 临时文件 / 墓碑残留 | ✅ |
+| S85-7 反馈回填、README 表末列、CHANGELOG `[15.1.0]` | ✅ |
+
+**落地记录**：
+- 修前读数（同一份新用例，15.0.0 代码，gcc release，`--gtest_repeat=3`，各用例首次失败的轮次）：新目录 0 / 2 / 0 轮即失败（失败方报 `write meta failed`
+  或两方都成功）；已有目录 30 / 4 / 1 轮（两方都成功 = 双写者）；merge_only 2 / 4 / 0 轮（双持有）；同撞一把陈旧锁 8 / 9 / 10 轮（双持有）；
+  空锁宽限用例失败（空锁被当场回收）。共 5 / 7 红。
+- 修后：7 / 7 绿；`--gtest_repeat=10`（每个并发用例 2000 轮）无失败、/tmp 无残留。全量与 sanitizer 读数见下。
+- 留下的边角：① 三方在微秒级窗口里同时撞同一把陈旧锁时，B 把 A 新放的锁挪走、挪回去前 C 已放上自己的锁 ⇒ A 丢了目录项（A 关库不会删 C 的锁，
+  但那一刻有两个持有者）——比原来「任两方并发打开」窄几个数量级，没再往下做。② 进程崩在「建好临时文件」与「挪到锁路径」之间会留下
+  `bitcask.write.lock.tmp.<pid>.<n>`（几十字节，不影响打开；库里没有按名字清它的地方）。③ 旧版本（≤ 15.0.0）进程与新版本并发打开同一目录时，
+  旧版本那一方仍可能把新版本的锁当陈旧锁删（它不认宽限）；新版本这一方对旧版本的空锁有 5 s 宽限。④ Windows 路径（`MoveFileExW` 不覆盖、
+  `release_quiet` 的身份比对走文件索引）按代码写了，**没有 Windows 机器、没编没跑**。
+- ABI：`FileLock` 加一个静态成员函数、`io` 加一个自由函数（都没有 `BITCASK_API`，`-fvisibility=hidden` 下不从 `.so` 导出）；类布局不变；
+  C API 不变。`write_data` / `release_quiet` 行为变化见上。
+- 验证：见下方「S84 + S85 验证」。
+
+---
+
+## 🟢 S84 · 高亮片段以命中为中心、前后带正文（2026-12-15 立项、同日完成，随 15.1.0 发版）
+
+> 来源：Keelson 转 bitcask-viewer V-27 的反馈 `~/workspace/keelson/feedbacks/2026-12-14-highlight-fragment-no-context.md`（keelson 2.2.0 / libbitcask 15.0.0）：
+> `search-highlighted` 的片段永远只是「第一个命中 … 最后一个命中」，单命中时就是命中词本身，`fragment_size` 不起作用（热 / 冷一样）。
+> 病因（读代码核实，与反馈一致）：`select_best_fragments` 的片段 = `[命中起点, min(起点 + fragment_size, 剩余命中里最后一个的结尾))`——
+> 右端截到最后一个命中的结尾而不是正文长度，左端就是命中起点，命中前后都没有正文。自初始源码（`0a9765a`）起如此；S55 只改片段内插标签。
+> 工作面：`src/search/highlighter.cpp`、`include/bitcask/highlighter.hpp`（注释）、`c_api/bitcask_kv.h`（`fragment_size` 注释）、
+> `tests/highlighter_test.cpp`、`tests/analyzer_record_test.cpp`、`tests/c_api_test.c`。签名、结构体、C API 都不动。
+
+| 项 | 状态 |
+|---|---|
+| S84-1 选哪段不变：每轮以剩余命中为起点数 `[start, start + fragment_size)` 内的命中、取最多的；片段按选中顺序（命中多的在前）；选定后消费片段内的命中。S55 的片段内排序 / 合并插标签不动 | ✅ |
+| S84-2 切多大：核心 = 锚点所在「命中块」（重叠 / 相接的 token 合并）+ 顺序并入后面还能装进 `fragment_size` 的剩余命中块；余量 = `fragment_size` − 核心长度，前给 1/3、后给其余，一侧不够（正文开头 / 结尾、或撞上已选片段）就让给另一侧 ⇒ 不越出正文、片段互不重叠 | ✅ |
+| S84-3 两端只往里收：UTF-8 字符边界（必做）→ 本侧上下文一半以内的空白 / 标点（ASCII 标点、`·`、通用标点、CJK 符号与标点、全角标点）→ 仍在词中间（两侧都是拉丁 / 希腊 / 西里尔等「词字符」）就收到本侧最近的词边界，CJK 字与字之间直接可切 → 不切进上下文里的其它命中块 → 去两端空白 | ✅ |
+| S84-4 `fragment_size` 单位写明：**字节**（NFKC 归一化后的正文，不含标签）；正文更短 ⇒ 整段；单个命中更长 ⇒ 只给命中；0 ⇒ 只给命中（C 侧 0 仍取缺省 120） | ✅ |
+| S84-5 回归：`HighlighterContext.*`（13 个，直接喂 `highlight()` 断言片段原样）——单命中前约 1/3 后其余、命中在开头 / 结尾、长词切在词中间收到词边界、半个词宁可不带、多命中跨度大于 `fragment_size`（三连那段先出、各命中只出现一次）、中文片段（字数与无半字；`fragment_size` 0～133 逐个扫）、中文吸附到 `，` / `。`、上下文不切进第二个命中、`fragment_size` 0 / 1 / 3 / 4 / 正文长 / 10000、反馈原文；`AnalyzerRecordTest.NgramSnippetCarriesTextAroundTheHit`（ngram 库热 / 冷读回）；C `test_highlight_fragment_context`（缺省整段 / 24 字节 / 1 字节，`strcmp` 判，不走 `assert`）。`HighlighterOrder.OverlappingTokensMergeIntoOneTag` 的期望改为 `<em>着色器</em>纹理`（旧期望就是本 bug） | ✅ |
+| S84-6 Keelson 反馈末尾追加「处理」段、CHANGELOG `[15.1.0]` | ✅ |
+
+**落地记录**：
+- 修前（旧 `highlighter.cpp` + 新测试）：`HighlighterContext` 13 / 13 红，C `test_highlight_fragment_context` 红（片段 = `<em>fox</em>`）。修后全绿。
+- 片段长度：≤ max(`fragment_size`, 核心长度)；吸附只往里收，所以通常略短于 `fragment_size`（如 40 字节的英文例子实得 39）。
+- 只动片段内容：`Snippet.score` 仍是片段内命中数；多片段时顺序规则不变，但片段现在带上下文、彼此不重叠，命中挤在一起时片段数可能比以前少。
+- ABI / API：无变化（`select_best_fragments` 是匿名命名空间里的函数，多传一个正文参数）。
+- 验证：见下方「S84 + S85 验证」。
+
+**S84 + S85 验证**（.13，gcc release = Release + LTO + `-Werror`）：
+- 全量 `ctest -j4`：**1056 / 1056 通过**（另有 2 个本来就 Disabled 的 RSS 探针），编译 0 告警。S53 的 `HighlightColdTest` 在 -j16 下有既有偶发失败
+  （与本两项无关，见 S55 落地记录），这次 -j4 没出现。
+- ASan（`build-asan`）：`bitcask_highlighter_test` 21、`bitcask_analyzer_record_test` 16、`bitcask_search_layer_test` 39、`bitcask_search_highlight_cold_test` 3、
+  `bitcask_s85_writer_lock_race_test` 7、`bitcask_file_lock_test` 9、`bitcask_process_isolation_test` 4 全过，C `bitcask_c_api_test` 全过，无报告。
+- TSan（`build-tsan`）：`bitcask_s85_writer_lock_race_test` 7、`bitcask_file_lock_test` 9 全过，无报告。
+- Windows：没有机器，`win32_file.cpp` 的 `rename_no_replace` 没编没跑。
+
+---
+
 ## 🟢 S83 · BM25F 多字段检索（2026-12-02 立项、同日完成，随 15.0.0 发版）
 
 > 来源：下游 bitcask 反馈 [`feedbacks/2026-12-02-search-fields-per-field-bm25-overweights-short-fields-want-bm25f.md`](feedbacks/2026-12-02-search-fields-per-field-bm25-overweights-short-fields-want-bm25f.md)。

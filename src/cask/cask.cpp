@@ -138,53 +138,99 @@ parse_start_token(std::span<const std::byte> bytes) noexcept {
 // （detail::take_stale_writer_evidence）。Cask 不能加数据成员，所以走线程局部。
 thread_local std::optional<std::uint32_t> tl_stale_writer_active;
 
-// 如果锁文件里记录的 pid 已死，尝试删掉它，让 caller 重试 O_EXCL acquire。
+// S85：读不出 pid 的锁（空文件 / 内容残缺）在这段时间内当作「正在建」，不回收。15.0.0 及更早的写端
+// 先 O_EXCL 建空文件、之后才写 pid，并发打开方在两步之间读到的就是空锁；新写端
+// （FileLock::acquire_published）的锁一出现就带 pid，但目录里可能还有旧版本进程。崩溃留下的空锁过了宽限照旧回收。
+constexpr auto kUnreadableLockGrace = std::chrono::seconds(5);
+
+// 锁文件最后修改距今是否还在宽限内。取不到 mtime（文件已消失等）按「还在」算——宁可这次报 kWriteLocked。
+[[nodiscard]] bool lock_recently_touched(const std::string& path) noexcept {
+    std::error_code ec;
+    const auto mtime = fs::last_write_time(bitcask::detail::from_utf8(path), ec);
+    if (ec) return true;
+    const auto age = fs::file_time_type::clock::now() - mtime;
+    return age < kUnreadableLockGrace;
+}
+
+// 陈旧锁先挪到这个唯一的墓碑名，再核对挪走的是不是刚才判死的那一把。
+[[nodiscard]] std::string stale_tombstone_name(const std::string& path) {
+    static std::atomic<std::uint64_t> seq{0};
+    return path + ".stale." + std::to_string(io::current_process_id()) + "." +
+           std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+}
+
+// 如果锁文件里记录的 pid 已死（或读不出 pid 且过了宽限），回收它，让 caller 重试拿锁。返回 true = 值得重试。
 //
-// 竞态窗口：从读 pid 到 unlink 之间，另一 writer 可能写了新 lock 而被误删；
-// 暴露面极小——只在 crash recovery 路径出现，正常运行不会碰到。
+// S85：此前注释说「从读 pid 到 unlink 之间的竞态只在 crash recovery 路径出现」——不对：15.0.0 的写端建锁时
+// 先建空文件、后写 pid，任何两个并发打开都会撞上「读到空锁 ⇒ pid = −1 ⇒ 判死 ⇒ 删掉别人刚建的锁」，
+// 两方都拿到写锁（feedbacks/2026-12-03-writer-lock-empty-file-taken-as-stale-double-acquire.md）。现在：
+//   1. 写端用 FileLock::acquire_published，锁文件一出现就带 pid；write_data 先写后截，任何时刻都不空；
+//   2. 读不出 pid 的锁在 kUnreadableLockGrace 内不回收（兼容旧写端的空锁窗口）；
+//   3. 回收不直接 unlink 锁路径：先 rename 到唯一的墓碑名，再核对墓碑与判死时读的是同一个文件（设备号 +
+//      inode / 文件索引）。不是 ⇒ 判死之后锁已被别人回收并换上新锁，我们挪走的是活锁 ⇒ 不覆盖地挪回去、
+//      报 kWriteLocked。挪回去时若又有第三方放上了锁（三方同时撞同一把陈旧锁），被挪走的那一方就丢了锁的
+//      目录项——它关库时 release_quiet 认得出不是自己的锁、不会删别人的，但这一刻会有两个持有者；需要三个
+//      打开方在微秒级窗口里同时撞同一把陈旧锁，不再往下处理。
 [[nodiscard]] bool try_remove_stale_lock(const std::string& path) noexcept {
     auto rl = lock::FileLock::acquire(path, /*write*/ false);
-    if (!rl) return false;  // file vanished or unreadable; the retry will surface the right error
+    if (!rl) return true;  // 已经没了（持有者刚释放 / 别人刚回收）：重试一次拿锁，结果自会说明
 
+    const auto ident = io::handle_identity(rl->fd());
     auto data = rl->read_data();
     bool dead = false;
     if (data) {
         const std::span<const std::byte> payload(data->data(), data->size());
         const int pid = parse_leading_pid(payload);
-        // pid == -1 means "no parseable PID" (e.g. legacy hadn't written
-        // it yet, or the writer crashed mid-write). Treat as stale.
-        //
         // S37-5：带令牌比对。令牌为 0（老锁文件 / POSIX）时 process_alive
         // 退化为纯 pid 判断，与本届之前逐字一致。Windows 上它是唯一能挡住
         // 「新进程复用了崩溃进程 PID → 有效 stale lock 永远回收不掉 →
         // 库彻底打不开」的东西。
         const std::uint64_t token = parse_start_token(payload);
-        if (pid == -1 || !io::process_alive(pid, token)) {
+        if (pid == -1) {
+            // 读不出 pid：旧写端正在建（空文件），或崩在建文件与写 pid 之间。见 kUnreadableLockGrace。
+            dead = !lock_recently_touched(path);
+        } else if (!io::process_alive(pid, token)) {
             dead = true;
         }
     } else {
-        dead = true;  // can't read content; treat as stale
+        dead = !lock_recently_touched(path);  // 读不出来：同上
     }
     rl->release_quiet();  // closes fd; read locks don't unlink
     if (!dead) return false;
+
+    std::string tomb;
+    try {
+        tomb = stale_tombstone_name(path);
+    } catch (...) {
+        return false;
+    }
+    if (!io::atomic_rename(path, tomb)) return true;  // 已被别人挪走 / 删掉：重试一次拿锁
+    const auto moved = io::path_identity(tomb);
+    if (ident && moved && !(*ident == *moved)) {
+        // 挪走的不是判死的那一把：放回去（不覆盖）。放不回去就删掉墓碑，免得留垃圾。
+        if (io::rename_no_replace(tomb, path) != 0) (void)io::remove_file(tomb);
+        return false;
+    }
+    (void)io::remove_file(tomb);
     // S67：记下「上一个写者是崩掉的」以及它当时的活跃文件。
     tl_stale_writer_active =
         data ? parse_active_file_id_from_lock(
                    std::span<const std::byte>(data->data(), data->size()))
              : std::uint32_t{0};
-    return io::remove_file(path);
+    return true;
 }
 
-// 拿 bitcask.write.lock，自带 stale-lock 回收。先只写一行 pid；active
-// data file 路径要等 ensure_active_writer 创建文件后才能补上。
-// Cask::open 跟 close_write_file → 下一次 put 重新拿锁时都走这条路径。
+// 拿一把写锁 / merge 锁（锁文件一出现就带 pid 行 + 进程令牌行），自带陈旧锁回收。被别人持有 ⇒ kWriteLocked。
 [[nodiscard]] std::expected<lock::FileLock, CaskFault>
-acquire_writer_lock(const std::string& dirname) {
-    const auto lock_path = bitcask::detail::to_utf8(bitcask::detail::from_utf8(dirname) / "bitcask.write.lock");
-    auto fl = lock::FileLock::acquire(lock_path, /*write*/ true);
+acquire_lock_file(const std::string& lock_path) {
+    // S37-5：pid 行 + 进程实例令牌行（见 make_lock_payload / parse_start_token）。
+    const std::string pid_line = make_lock_payload(/*active_path=*/"");
+    const auto pid_bytes = std::span<const std::byte>(
+        reinterpret_cast<const std::byte*>(pid_line.data()), pid_line.size());
+    auto fl = lock::FileLock::acquire_published(lock_path, pid_bytes);
     if (!fl && fl.error().errnum == EEXIST) {
         if (try_remove_stale_lock(lock_path)) {
-            fl = lock::FileLock::acquire(lock_path, /*write*/ true);
+            fl = lock::FileLock::acquire_published(lock_path, pid_bytes);
         }
     }
     if (!fl) {
@@ -193,12 +239,17 @@ acquire_writer_lock(const std::string& dirname) {
         }
         return std::unexpected(io_fault(fl.error().errnum, lock_path));
     }
-    // S37-5：pid 行 + 进程实例令牌行（见 make_lock_payload / parse_start_token）。
-    const std::string pid_line = make_lock_payload(/*active_path=*/"");
-    auto pid_bytes = std::span<const std::byte>(
-        reinterpret_cast<const std::byte*>(pid_line.data()),
-        pid_line.size());
-    (void)fl->write_data(pid_bytes);
+    return std::move(*fl);
+}
+
+// 拿 bitcask.write.lock，自带 stale-lock 回收。先只写一行 pid；active
+// data file 路径要等 ensure_active_writer 创建文件后才能补上。
+// Cask::open 跟 close_write_file → 下一次 put 重新拿锁时都走这条路径。
+[[nodiscard]] std::expected<lock::FileLock, CaskFault>
+acquire_writer_lock(const std::string& dirname) {
+    const auto lock_path = bitcask::detail::to_utf8(bitcask::detail::from_utf8(dirname) / "bitcask.write.lock");
+    auto fl = acquire_lock_file(lock_path);
+    if (!fl) return std::unexpected(fl.error());
     // S67：让「写锁文件存在」这件事本身持久。恢复用它判断上一个写者是否正常关闭
     // （正常关闭 = 先 fsync 活跃文件、后删锁）：锁文件的目录项若可能随掉电丢失，
     // 「没有锁文件」就不能当作「已正常关闭」的证据。每次拿锁一次目录 fsync。
@@ -420,24 +471,9 @@ std::expected<void, CaskFault> Cask::acquire_open_locks() {
     // merge_only 路径。
     const auto lock_path =
         bitcask::detail::to_utf8(bitcask::detail::from_utf8(dirname_) / "bitcask.merge.lock");
-    auto fl = lock::FileLock::acquire(lock_path, /*write*/ true);
-    if (!fl && fl.error().errnum == EEXIST) {
-        if (try_remove_stale_lock(lock_path)) {
-            fl = lock::FileLock::acquire(lock_path, /*write*/ true);
-        }
-    }
-    if (!fl) {
-        if (fl.error().errnum == EEXIST) {
-            return std::unexpected(err(CaskError::kWriteLocked, lock_path));
-        }
-        return std::unexpected(io_fault(fl.error().errnum, lock_path));
-    }
-    // S37-5：pid 行 + 进程实例令牌行（见 make_lock_payload / parse_start_token）。
-    const std::string pid_line = make_lock_payload(/*active_path=*/"");
-    auto pid_bytes = std::span<const std::byte>(
-        reinterpret_cast<const std::byte*>(pid_line.data()),
-        pid_line.size());
-    (void)fl->write_data(pid_bytes);
+    // S85：与写锁同一条路径（锁文件一出现就带 pid；陈旧回收见 try_remove_stale_lock）。
+    auto fl = acquire_lock_file(lock_path);
+    if (!fl) return std::unexpected(fl.error());
     write_lock_ = std::move(*fl);
 
     // 拍 live writer 的 active file id 快照，给 needs_merge 用。

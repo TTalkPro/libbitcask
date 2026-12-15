@@ -1043,7 +1043,7 @@ typedef struct {
 typedef struct {
     const char* pre_tag;        /* NULL = "<em>" */
     const char* post_tag;       /* NULL = "</em>" */
-    size_t      fragment_size;  /* 0 = 120（片段目标字节数） */
+    size_t      fragment_size;  /* 0 = 120（片段目标字节数：归一化正文的字节、不含标签；S84 起以命中为中心、前后带正文，见 highlighter.hpp） */
     size_t      max_fragments;  /* 0 = 3（每条命中最多几个片段） */
 } bitcask_highlight_options_t;
 

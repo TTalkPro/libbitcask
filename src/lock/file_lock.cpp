@@ -1,8 +1,11 @@
 #include "bitcask/file_lock.hpp"
 
+#include <atomic>
 #include <cerrno>
-
+#include <cstdint>
+#include <string>
 #include <utility>
+
 #include "bitcask/detail/file_util.hpp"
 
 namespace bitcask::lock {
@@ -28,6 +31,41 @@ FileLock::acquire(std::string_view filename, bool is_write_lock) noexcept {
     return FileLock(*fh, is_write_lock, std::move(path));
 }
 
+std::expected<FileLock, io::IoError>
+FileLock::acquire_published(std::string_view filename, std::span<const std::byte> data) noexcept {
+    // 临时文件名：pid 区分进程、序号区分本进程内的线程 / 次数。不同进程 / 线程永不同名 ⇒ O_EXCL 不会撞。
+    static std::atomic<std::uint64_t> seq{0};
+    const std::string path(filename);
+    std::string tmp;
+    try {
+        tmp = path + ".tmp." + std::to_string(io::current_process_id()) + "." +
+              std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+    } catch (...) {
+        return std::unexpected(io::IoError{ENOMEM});
+    }
+    const io::OpenFlag flags = io::OpenFlag::kCreate | io::OpenFlag::kSyncAll |
+                               io::OpenFlag::kNoAppend | io::OpenFlag::kCloseOnExec;
+    auto fh = io::open_handle(tmp, flags);  // 0600
+    if (!fh) return std::unexpected(io::IoError{fh.error()});
+    // O_SYNC ⇒ 写完即落盘；放上锁路径之前内容已经完整。
+    if (!data.empty() && !io::pwrite_all(*fh, data.data(), data.size(), 0)) {
+        const int e = errno != 0 ? errno : EIO;
+        io::close_handle(*fh);
+        (void)io::remove_file(tmp);
+        return std::unexpected(io::IoError{e});
+    }
+    const int rc = io::rename_no_replace(tmp, path);
+    if (rc == 0) return FileLock(*fh, /*is_write_lock=*/true, path);
+    io::close_handle(*fh);
+    (void)io::remove_file(tmp);
+    if (rc == EEXIST) return std::unexpected(io::IoError{EEXIST});
+    // 文件系统做不到不覆盖地挪：退回旧做法（建空文件再写）。
+    auto fl = acquire(path, /*is_write_lock=*/true);
+    if (!fl) return fl;
+    (void)fl->write_data(data);
+    return fl;
+}
+
 void FileLock::release_quiet() noexcept {
     // S37-5：原为 `fd_ >= 0`——把 FileHandle 当成 int 的硬编码。Windows 下
     // 该别名是 void*，此式不再可编译。统一走 io::handle_valid。
@@ -37,7 +75,12 @@ void FileLock::release_quiet() noexcept {
         // 可能会被旧 reader 读出 garbage。这是 legacy lock_release 里的
         // 既定顺序，照搬。
         if (is_write_lock_ && !filename_.empty()) {
-            bitcask::detail::remove_utf8(filename_);
+            // S85：锁路径上若已不是自己这把（被别人当陈旧锁挪走、换上了新锁），不删别人的。
+            const auto mine = io::handle_identity(fd_);
+            const auto there = io::path_identity(filename_);
+            if (!mine || !there || *mine == *there) {
+                bitcask::detail::remove_utf8(filename_);
+            }
         }
         io::close_handle(fd_);
         fd_ = io::kInvalidHandle;
@@ -73,26 +116,32 @@ FileLock::read_data() noexcept {
     return buf;
 }
 
-// truncate 到 0 然后 pwrite(0, data)：等价于「覆盖整个文件」。
+// pwrite(0, data) 然后 ftruncate 到 data 的长度：等价于「覆盖整个文件」。
 // 仅写锁可用——读锁返回 kNotWritable。给 cask 把「pid + active file 路径」
 // 写到 write.lock 里用。
+// S85：原为先 truncate 到 0 再 pwrite——两步之间锁文件是空的，并发打开方读到空锁会判陈旧删掉。
+// 现在先写后截：新内容盖住开头、截掉旧内容多出的尾巴，任何时刻文件都不空（cask 写的内容总以
+// 同一个 pid 开头）。
 std::expected<void, FileLock::WriteError>
 FileLock::write_data(std::span<const std::byte> data) noexcept {
     if (!is_write_lock_) {
         return std::unexpected(WriteError{WriteErrorKind::kNotWritable, 0});
     }
-    if (!io::truncate_handle(fd_, 0)) {
-        return std::unexpected(WriteError{WriteErrorKind::kTruncate, errno});
-    }
     // legacy 是单次 pwrite——不循环。这里照搬，以便错误语义完全一致：
     // 部分写在 legacy 里也算成功，不重试。锁文件容量极小，这种简化没
     // 实际风险。
+    std::size_t written = 0;
     if (!data.empty()) {
         // legacy 是单次 pwrite——不循环，故不用 io::pwrite_all（那会重试补齐，
         // 改变「部分写也算成功」的既有语义）。
-        if (!io::pwrite_once(fd_, data.data(), data.size(), 0)) {
+        const auto n = io::pwrite_once(fd_, data.data(), data.size(), 0);
+        if (!n) {
             return std::unexpected(WriteError{WriteErrorKind::kPwrite, errno});
         }
+        written = *n;
+    }
+    if (!io::truncate_handle(fd_, written)) {
+        return std::unexpected(WriteError{WriteErrorKind::kTruncate, errno});
     }
     return {};
 }

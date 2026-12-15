@@ -7,6 +7,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -360,6 +363,26 @@ std::optional<std::size_t> pwrite_once(FileHandle h, const void* buf,
 // MOVEFILE_WRITE_THROUGH)，因为 CRT 的 rename 目标存在即失败（见 io.hpp）。
 bool atomic_rename(const std::string& from, const std::string& to) noexcept {
     return std::rename(from.c_str(), to.c_str()) == 0;
+}
+
+// S85：见 io.hpp。link 在所有 POSIX 上都是「目标已存在即 EEXIST」；文件系统不支持硬链接（vfat / exFAT 等）
+// 时 Linux 退到 renameat2(RENAME_NOREPLACE)（直接走 syscall：glibc 2.28 之前没有包装）。
+int rename_no_replace(const std::string& from, const std::string& to) noexcept {
+    if (::link(from.c_str(), to.c_str()) == 0) {
+        (void)::unlink(from.c_str());
+        return 0;
+    }
+    int e = errno;
+    if (e == EEXIST) return EEXIST;
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned kRenameNoReplace = 1U;  // RENAME_NOREPLACE（<linux/fs.h>）
+    if (::syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(),
+                  kRenameNoReplace) == 0) {
+        return 0;
+    }
+    e = errno;
+#endif
+    return e != 0 ? e : EIO;
 }
 
 void sync_directory(const std::string& path) noexcept {

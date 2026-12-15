@@ -430,6 +430,15 @@ pwrite_once(FileHandle h, const void* buf, std::size_t len,
 [[nodiscard]] bool atomic_rename(const std::string& from,
                                  const std::string& to) noexcept;
 
+// S85：把 from 原子地放到 to，**目标已存在则失败、不覆盖**（与 atomic_rename 相反）。成功后 from 不再存在。
+// 返回 0 = 成功；EEXIST = 目标已存在；其它 errno = 本文件系统做不到（调用方自己退回别的办法）。
+// 给锁文件用：先把内容写进同目录的临时文件，再不覆盖地放到锁路径上 ⇒ 锁文件一出现就是完整的。
+//   POSIX：link(from, to) 后 unlink(from)；文件系统不支持硬链接时 Linux 再试 renameat2(RENAME_NOREPLACE)。
+//   Windows：MoveFileExW(from, to, MOVEFILE_WRITE_THROUGH)（不带 REPLACE_EXISTING）。本库的句柄都带
+//   FILE_SHARE_DELETE，from 仍被自己打开着也能挪。
+[[nodiscard]] int rename_no_replace(const std::string& from,
+                                    const std::string& to) noexcept;
+
 // fsync 路径所在目录，使其中的 rename 持久化。尽力而为（打不开即跳过）。
 // Windows 无对应物 → 后端将降为 no-op，rename 的目录项持久性改由
 // MOVEFILE_WRITE_THROUGH 承担（持久性契约不变，机制不同）。

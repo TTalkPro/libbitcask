@@ -870,6 +870,16 @@ target_link_libraries(bitcask_s83_search_fields_bm25f_test PRIVATE
 )
 gtest_discover_tests(bitcask_s83_search_fields_bm25f_test ${_bitcask_test_props})
 
+# S85：写锁 / merge 锁并发打开恰好一个持有者（锁文件一出现就带 pid）；陈旧锁 / 过了宽限的空锁照旧接管。
+add_executable(bitcask_s85_writer_lock_race_test s85_writer_lock_race_test.cpp)
+target_link_libraries(bitcask_s85_writer_lock_race_test PRIVATE
+    GTest::gtest_main
+    bitcask_cask
+    bitcask_warnings
+    bitcask_sanitizers
+)
+gtest_discover_tests(bitcask_s85_writer_lock_race_test ${_bitcask_test_props})
+
 # S17-1：index.manifest 格式测试——header-only（只需 gtest + zlib via codec）。
 add_executable(bitcask_index_manifest_test index_manifest_test.cpp)
 target_link_libraries(bitcask_index_manifest_test PRIVATE

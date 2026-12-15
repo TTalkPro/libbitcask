@@ -325,8 +325,8 @@ TEST(HighlighterOrder, OverlappingTokensMergeIntoOneTag) {
     q["着色器"] = {TokenInfo{0, 0, 9}};
     const auto r = bitcask::search::highlight(text, q, {});
     ASSERT_EQ(r.snippets.size(), 1U);
-    // 片段止于最后一个命中的末尾（select_best_fragments 的既有口径），故不带后面的「纹理」。
-    EXPECT_EQ(r.snippets[0].text, "<em>着色器</em>");
+    // S84：片段以命中为中心、带上前后正文（此前止于最后一个命中的末尾，不带后面的「纹理」）。
+    EXPECT_EQ(r.snippets[0].text, "<em>着色器</em>纹理");
 }
 
 // ── 端到端：ngram 库的高亮（热 / 冷读回）──────────────────────
@@ -371,6 +371,33 @@ TEST_F(AnalyzerRecordTest, NgramLibraryHighlightsHotAndColdLoad) {
     EXPECT_EQ(snippet_of(**c, "着色器", ColdText::kSkip), "") << "冷 + 缺省：无片段（S53 语义不变）";
     const auto cold = snippet_of(**c, "着色器", ColdText::kLoad);
     EXPECT_NE(cold.find("<em>着色器</em>"), std::string::npos) << cold;
+    (*c)->close();
+}
+
+// S84（keelson feedbacks/2026-12-14-highlight-fragment-no-context.md）：ngram 库里单命中的片段带着前后正文，
+// 热（本进程写的）与冷读回（kLoad）一样。修复前两者都只有「<em>着色器</em>」。
+TEST_F(AnalyzerRecordTest, NgramSnippetCarriesTextAroundTheHit) {
+    const std::string text =
+        "第 2 篇 · 图形：光栅化 着色器 纹理 抗锯齿 合成。rasterization shaders textures anti aliasing (doc 2)";
+    {
+        auto c = Cask::open(dir_.string(), options(AnalyzerConfig{}), &test_registry());
+        ASSERT_TRUE(c);
+        DocInput d;
+        d.text = bytes(text);
+        ASSERT_TRUE((*c)->put_doc(bytes("target"), d));
+        const auto hot = snippet_of(**c, "着色器", ColdText::kSkip);
+        EXPECT_NE(hot.find("光栅化 <em>着色器</em> 纹理"), std::string::npos) << hot;
+        EXPECT_NE(hot.find("rasterization"), std::string::npos) << hot;
+        const auto en = snippet_of(**c, "shaders", ColdText::kSkip);
+        EXPECT_NE(en.find("rasterization <em>shaders</em> textures"), std::string::npos) << en;
+        (*c)->close();
+    }
+    auto ro = options(whitespace(), false, true);
+    ro.search_config->doc_text_cache_max = 0;
+    auto c = Cask::open(dir_.string(), ro, &test_registry());
+    ASSERT_TRUE(c);
+    const auto cold = snippet_of(**c, "着色器", ColdText::kLoad);
+    EXPECT_NE(cold.find("光栅化 <em>着色器</em> 纹理"), std::string::npos) << cold;
     (*c)->close();
 }
 

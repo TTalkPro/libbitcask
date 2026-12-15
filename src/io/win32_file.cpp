@@ -674,6 +674,20 @@ bool atomic_rename(const std::string& from, const std::string& to) noexcept {
     }
 }
 
+// S85：见 io.hpp。不带 MOVEFILE_REPLACE_EXISTING ⇒ 目标已存在时 ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS
+// （errno_of 都翻成 EEXIST）；WRITE_THROUGH 理由同 atomic_rename。不做退避重试：这里的「目标已存在」
+// 就是答案（锁被别人拿着），不是瞬时冲突。
+int rename_no_replace(const std::string& from, const std::string& to) noexcept {
+    auto wf = native_path(from);
+    auto wt = native_path(to);
+    if (!wf || !wt) return EINVAL;
+    if (::MoveFileExW(wf->c_str(), wt->c_str(), MOVEFILE_WRITE_THROUGH) != FALSE) {
+        return 0;
+    }
+    const int e = errno_of(::GetLastError());
+    return e != 0 ? e : EIO;
+}
+
 // no-op：Windows 打不开目录做 fsync（CreateFileW 即便带
 // FILE_FLAG_BACKUP_SEMANTICS 拿到目录句柄，FlushFileBuffers 对它也不刷
 // 目录项）。rename 的目录项持久性改由 atomic_rename 的

@@ -70,7 +70,19 @@ public:
     [[nodiscard]] static std::expected<FileLock, io::IoError>
     acquire(std::string_view filename, bool is_write_lock) noexcept;
 
+    // S85：拿写锁，**锁文件一出现就带着 data**。acquire(filename, true) 之后再 write_data 有一段「锁文件
+    // 已存在、内容还是空的」窗口，并发方在这时读到空文件会当成陈旧锁删掉、自己再拿 ⇒ 两方都持锁
+    // （feedbacks/2026-12-03-writer-lock-empty-file-taken-as-stale-double-acquire.md）。这里先把 data 写进
+    // 同目录的临时文件 `<filename>.tmp.<pid>.<序号>`（O_EXCL | O_SYNC），再 io::rename_no_replace 到 filename：
+    // 已存在 ⇒ EEXIST（同 acquire）。文件系统两种不覆盖的挪法都不支持时，退回 acquire + write_data（旧行为，
+    // 由调用方对空锁的宽限兜底）。返回的对象与 acquire(filename, true) 的一样（写锁、filename 是锁路径）。
+    // 线程安全: 是（同 acquire）。
+    [[nodiscard]] static std::expected<FileLock, io::IoError>
+    acquire_published(std::string_view filename, std::span<const std::byte> data) noexcept;
+
     // 释放锁：close fd；如果是 write lock 还会 unlink 锁文件。
+    // S85：只在锁路径上的文件仍是自己这把（设备号 + inode / 文件索引与 fd 相同）时才 unlink——锁若已被别人
+    // 挪走换成新的，不删别人的。取不到身份时照旧 unlink。
     // 错误吞掉——legacy 行为；这一步出错也没有恢复路径。
     // 线程安全: 否（改 fd_）；caller 保证同一对象此刻无其它线程在用。
     void release_quiet() noexcept;
@@ -82,9 +94,10 @@ public:
     [[nodiscard]] std::expected<std::vector<std::byte>, ReadError>
     read_data() noexcept;
 
-    // truncate 到 0 然后 pwrite(offset=0, data)。仅写锁可用——读锁会返回
-    // kNotWritable。给 cask 写「我是当前 writer，pid=N，active=...」用。
-    // 线程安全: 否（先 ftruncate 再 pwrite，非原子，多线程并发会撕裂内容）；
+    // 覆盖写：S85 起先 pwrite(offset=0, data) 再 ftruncate 到 data 的长度（原为先 truncate 到 0 再写——
+    // 两步之间文件是空的，并发方会把它当成陈旧锁）。cask 写的内容总以同一个 pid 开头，所以任何时刻读到的
+    // 都以本进程 pid 开头。仅写锁可用——读锁会返回 kNotWritable。给 cask 写「我是当前 writer，pid=N，active=...」用。
+    // 线程安全: 否（pwrite 与 ftruncate 两步，非原子，多线程并发会撕裂内容）；
     // caller 保证对同一对象 write_data 调用串行。
     enum class WriteErrorKind { kNotWritable, kTruncate, kPwrite };
     struct WriteError { WriteErrorKind kind; int errnum = 0; };

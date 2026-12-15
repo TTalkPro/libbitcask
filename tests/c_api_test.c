@@ -39,6 +39,7 @@ static const char* const kAllTestDirs[] = {
     TDIR("batch"),
     TDIR("filter"),
     TDIR("hlcold"),
+    TDIR("hlctx"),
     TDIR("metaread"),
     TDIR("fields"),
     TDIR("flush_after_iter"),
@@ -2401,6 +2402,63 @@ static int test_highlight_load_cold(void) {
     return 0;
 }
 
+#define HX_CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "FAIL test_highlight_fragment_context: line %d: %s\n", __LINE__, #cond); \
+    if (r) bitcask_search_result_ex_free(r); if (cask) bitcask_close(cask); return 1; } } while (0)
+
+/* S84：片段以命中为中心、前后带正文（keelson feedbacks/2026-12-14-highlight-fragment-no-context.md）。
+ * 修复前单命中的片段就是 "<em>fox</em>"，fragment_size 不起作用。
+ * ⚠ 调用 ⛔ 写进 assert（Release 带 NDEBUG 会整个编掉），全走 HX_CHECK。 */
+static int test_highlight_fragment_context(void) {
+    const char* dir = TDIR("hlctx");
+    rmrf(dir);
+    bitcask_options_t opts;
+    bitcask_options_init(&opts);
+    opts.read_write = 1;
+    opts.enable_search = 1;
+    opts.analyzer_type = BITCASK_ANALYZER_WHITESPACE;
+    bitcask_t* cask = NULL;
+    bitcask_search_result_ex_t* r = NULL;
+    bitcask_fault_t fault;
+    HX_CHECK(bitcask_open(dir, &opts, &cask, &fault) == BITCASK_OK);
+    static const char kText[] = "alpha beta gamma delta fox epsilon zeta eta";
+    HX_CHECK(bitcask_put(cask, (bitcask_slice_t){"x1", 2},
+                         (bitcask_slice_t){kText, sizeof(kText) - 1}, 0, &fault) == BITCASK_OK);
+
+    /* 缺省 120 字节 > 正文 ⇒ 整段正文。 */
+    HX_CHECK(bitcask_search_text_highlight(cask, "fox", 10, NULL, &r, &fault) == BITCASK_OK);
+    HX_CHECK(r != NULL && r->count == 1 && r->hits[0].highlights_count == 1);
+    HX_CHECK(strcmp(r->hits[0].highlights[0].text,
+                    "alpha beta gamma delta <em>fox</em> epsilon zeta eta") == 0);
+    bitcask_search_result_ex_free(r);
+    r = NULL;
+
+    /* 24 字节：余量 21，前约 1/3、后其余，两端收到空格处。 */
+    bitcask_highlight_options_t ho;
+    memset(&ho, 0, sizeof(ho));
+    ho.fragment_size = 24;
+    HX_CHECK(bitcask_search_text_highlight(cask, "fox", 10, &ho, &r, &fault) == BITCASK_OK);
+    HX_CHECK(r != NULL && r->count == 1 && r->hits[0].highlights_count == 1);
+    HX_CHECK(strcmp(r->hits[0].highlights[0].text, "delta <em>fox</em> epsilon zeta") == 0);
+    bitcask_search_result_ex_free(r);
+    r = NULL;
+
+    /* 1 字节：装不下上下文 ⇒ 只有命中本身。 */
+    ho.fragment_size = 1;
+    HX_CHECK(bitcask_search_text_highlight(cask, "fox", 10, &ho, &r, &fault) == BITCASK_OK);
+    HX_CHECK(r != NULL && r->count == 1 && r->hits[0].highlights_count == 1);
+    HX_CHECK(strcmp(r->hits[0].highlights[0].text, "<em>fox</em>") == 0);
+    bitcask_search_result_ex_free(r);
+    r = NULL;
+
+    bitcask_close(cask);
+    cask = NULL;
+    rmrf(dir);
+    printf("PASS test_highlight_fragment_context\n");
+    return 0;
+}
+#undef HX_CHECK
+
 #define MR_CHECK(cond) do { if (!(cond)) { \
     fprintf(stderr, "FAIL test_meta_read_and_stored_analyzer: line %d: %s\n", __LINE__, #cond); \
     if (cask) bitcask_close(cask); if (info) bitcask_meta_info_free(info); return 1; } } while (0)
@@ -3113,6 +3171,7 @@ int main(void) {
     failures += test_doc_fields_and_meta();
     failures += test_paging_and_highlight();
     failures += test_highlight_load_cold();
+    failures += test_highlight_fragment_context();
     failures += test_meta_read_and_stored_analyzer();
     failures += test_field_snippets_and_update_doc();
     failures += test_meta_string_array();
