@@ -5,13 +5,43 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`15.1.1`**；库 `SOVERSION` = **`15`**（= major）；
+`bitcask_version_*` = **`15.1.2`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
 `field.schema` = **FSCH v1**。
 **盘上格式破坏不驱动 major**（3.1.0 / 5.1.0 两次先例）——major 只在 ABI 破坏时 bump
 （4.0.0 / 5.0.0 / 6.0.0 / 7.0.0 / 8.0.0 / 9.0.0 皆是）。
+
+---
+
+## [15.1.2] - 2026-12-16（S87：库内读路径的 fd 原子带 CLOEXEC）
+
+> **版本语义**：PATCH **15.1.2**。C API 零增删改，类布局不变，盘上格式不变；`detail/file_util.hpp` 新增一个 inline 函数
+> `open_read_cloexec`，`synonym_map.hpp` / `search_checkpoint.hpp` 只改 inline 函数体。下游换 `.so` 即可。
+
+### Fixed
+
+- **短暂打开的读路径不带 CLOEXEC，宿主多线程并发 spawn 时子进程继承 fd**（S87，🟡；反馈 [`2026-12-16-transient-read-opens-missing-cloexec`](feedbacks/2026-12-16-transient-read-opens-missing-cloexec.md)，strake CLOEXEC 普查）：
+  `read_meta`（每次 `Cask::open`）、`SynonymMap::load_from_file`、`jieba_missing_dict_file` 用 `std::ifstream`（libstdc++ 走不带 `"e"` 的 `fopen`）；
+  `read_file_bytes`（keydir 快照 / HNSW payload / BM25 段 / migrate 整读）与 `SearchCheckpoint::open` 的 `io::File::open` 漏了 `kCloseOnExec`。
+  五处统一改走新的 `detail::open_read_cloexec`（`O_RDONLY | O_CLOEXEC`；Windows 句柄本不继承）。报错分类与报文不变。
+  附带：Windows 上同义词表路径改按 UTF-8 解释（原 `ifstream(std::string)` 按 ANSI 代码页），与库内其它路径一致。
+
+### Added
+
+- `scripts/check-cloexec.sh`（CI `path-encoding` 作业）：禁 `std::*fstream`、裸 `fopen`、漏 `kCloseOnExec` 的 `io::File::open` / `open_handle`、裸建 fd 的系统调用。
+
+### 已知未改
+
+- `third_party/cppjieba` 读词典仍用 `std::ifstream`（建 jieba 分析器时短暂打开），不改 third_party。
+
+### 验证
+
+- GCC Release（LTO + `-Werror`）全量构建零告警；`ctest -j6` **1065 / 1065** 通过（含新增
+  `ProcessIsolationTest.TransientReadOpensAreNotInheritedUnderConcurrentSpawn`——修前 40 次 spawn 40 次泄漏——与 `ReadOpenHelpersSetFdCloexec`；
+  2 例 RSS 探针按设计 disabled）。
+- ASan / UBSan：改动相关 12 个测试可执行 162 例 + C API smoke 全过，无报告。
 
 ---
 
@@ -3030,7 +3060,7 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
-[Unreleased]: https://github.com/davidalphafox/libbitcask/compare/15.1.1...HEAD
+[15.1.2]: https://github.com/davidalphafox/libbitcask/compare/15.1.1...15.1.2
 [15.1.1]: https://github.com/davidalphafox/libbitcask/compare/15.1.0...15.1.1
 [15.1.0]: https://github.com/davidalphafox/libbitcask/compare/15.0.0...15.1.0
 [15.0.0]: https://github.com/davidalphafox/libbitcask/compare/14.0.0...15.0.0

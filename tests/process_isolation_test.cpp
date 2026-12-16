@@ -9,17 +9,25 @@
 #include <gtest/gtest.h>
 
 #include <bitcask/cask.hpp>
+#include <bitcask/detail/file_util.hpp>
 #include <bitcask/index_registry.hpp>
+#include <bitcask/jieba_analyzer.hpp>
+#include <bitcask/meta_file.hpp>
+#include <bitcask/search_checkpoint.hpp>
+#include <bitcask/synonym_map.hpp>
 
 #include "support/crash_child.hpp"
 #include "support/test_paths.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -188,4 +196,104 @@ TEST_F(ProcessIsolationTest, StaleLockFromCrashedProcessIsTakenOver) {
     auto v = (*c)->get(as_bytes("k"));
     ASSERT_TRUE(v.has_value());
     (*c)->close();
+}
+
+// S87：**短暂打开**也不得被并发 spawn 的子进程继承（strake CLOEXEC 普查，2026-12-16）。
+//
+// 上面的 LibraryFdsAreNotInheritedAcrossExec 只看「spawn 那一刻长期开着的 fd」；
+// read_meta / SynonymMap::load_from_file / jieba_missing_dict_file / read_file_bytes /
+// SearchCheckpoint::open 打开即关，单线程下 spawn 时它们早关了。宿主多线程时，
+// 另一条线程恰在打开期间 fork+exec，不带 CLOEXEC 的 fd 就进了子进程（下游 strake
+// 反馈 #21 的形态：子进程继承了不该有的 fd）。这里让几条线程不停地走这些入口，
+// 主线程同时连续 spawn 探针子进程——修前 std::ifstream 的三处几乎每次都被抓到。
+TEST_F(ProcessIsolationTest, TransientReadOpensAreNotInheritedUnderConcurrentSpawn) {
+    const auto write_file = [](const fs::path& p, std::string_view body) {
+        std::ofstream o(p, std::ios::binary);  // 测试侧建档，不在被测路径上
+        o.write(body.data(), static_cast<std::streamsize>(body.size()));
+    };
+    // 只需「文件在、打得开」：内容不合法也照样先 open，解析失败与本用例无关。
+    write_file(dir_ / "bitcask.meta", std::string(256, 'x'));
+    write_file(dir_ / "synonyms.txt", "fast,quick,rapid\nbig,large\n");
+    write_file(dir_ / "blob.bin", std::string(4096, 'b'));
+    write_file(dir_ / "probe.ckpt", std::string(64, 'c'));
+    const fs::path dict = dir_ / "dict";
+    fs::create_directories(dict);
+    for (const char* n : {"jieba.dict.utf8", "hmm_model.utf8", "user.dict.utf8",
+                          "idf.utf8", "stop_words.utf8"}) {
+        write_file(dict / n, "x\n");
+    }
+    const std::string d = dir_.string();
+    const std::string syn = (dir_ / "synonyms.txt").string();
+    const std::string blob = (dir_ / "blob.bin").string();
+    const std::string ckpt = (dir_ / "probe.ckpt").string();
+    const std::string dict_s = dict.string();
+
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> calls{0};
+    std::vector<std::thread> readers;
+    const auto loop = [&](auto fn) {
+        readers.emplace_back([&stop, &calls, fn] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                fn();
+                calls.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    };
+    loop([&] { (void)bitcask::meta::read_meta(d); });
+    loop([&] {
+        bitcask::text::SynonymMap m;
+        (void)m.load_from_file(syn);
+    });
+    loop([&] { (void)bitcask::text::jieba_missing_dict_file(dict_s); });
+    loop([&] { (void)bitcask::detail::read_file_bytes(blob); });
+    loop([&] { (void)bitcask::search::SearchCheckpoint::open(ckpt); });
+
+    constexpr int kSpawns = 40;
+    int leaks = 0;
+    int other = 0;
+    for (int i = 0; i < kSpawns; ++i) {
+        const int rc = bitcask::test::spawn_crash_child("cloexec_probe", d);
+        if (rc == kLeakFound) ++leaks;
+        else if (rc != kNoLeak) ++other;
+    }
+    stop.store(true);
+    for (auto& t : readers) t.join();
+
+    EXPECT_GT(calls.load(), 0u);
+    EXPECT_EQ(other, 0) << "探针子进程异常退出";
+    EXPECT_EQ(leaks, 0) << kSpawns << " 次 spawn 里有 " << leaks
+                        << " 次子进程继承了库内短暂打开的 fd";
+}
+
+// S87：读路径的打开包装**原子**带 FD_CLOEXEC——确定性检查（上面的并发用例是概率性的）。
+// open_read_cloexec（read_meta / SynonymMap / jieba 词典探测 / read_file_bytes 的公共入口）、
+// SearchCheckpoint::open 长期持有的句柄、fopen_utf8 的三种 mode。
+TEST_F(ProcessIsolationTest, ReadOpenHelpersSetFdCloexec) {
+    const auto has_cloexec = [](int fd) {
+        const int fl = ::fcntl(fd, F_GETFD);
+        return fl != -1 && (fl & FD_CLOEXEC) != 0;
+    };
+    const std::string plain = (dir_ / "plain.bin").string();
+    {
+        std::ofstream o(plain, std::ios::binary);
+        o << "payload";
+    }
+    {
+        auto f = bitcask::detail::open_read_cloexec(plain);
+        ASSERT_TRUE(f.has_value());
+        EXPECT_TRUE(has_cloexec(f->fd()));
+    }
+    {
+        const std::string ckpt = (dir_ / "s87.ckpt").string();
+        ASSERT_TRUE(bitcask::search::SearchCheckpoint::write(ckpt, 7, {}));
+        auto oc = bitcask::search::SearchCheckpoint::open(ckpt);
+        ASSERT_TRUE(oc.has_value());
+        EXPECT_EQ(oc->watermark, 7u);
+        EXPECT_TRUE(has_cloexec(oc->file.fd()));
+    }
+    for (const char* mode : {"rb", "ab", "wb"}) {
+        bitcask::detail::FilePtr f{bitcask::detail::fopen_utf8(plain, mode)};
+        ASSERT_TRUE(f) << mode;
+        EXPECT_TRUE(has_cloexec(::fileno(f.get()))) << mode;
+    }
 }

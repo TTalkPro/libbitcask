@@ -291,7 +291,7 @@ public:
     [[nodiscard]] static std::optional<OpenedCheckpoint>
     open(std::string_view path) {
         using namespace detail;
-        auto f = io::File::open(path, io::OpenFlag::kReadOnly);
+        auto f = ::bitcask::detail::open_read_cloexec(path);  // S87：原先漏了 kCloseOnExec
         if (!f) return std::nullopt;
         const auto fsz = io::handle_size(f->fd());
         if (!fsz || *fsz < kHeaderLen + kTrailerLen) return std::nullopt;

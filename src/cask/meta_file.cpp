@@ -2,8 +2,7 @@
 
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -157,25 +156,40 @@ bool meta_exists(std::string_view dirname) {
 
 std::expected<MetaConfig, MetaError> read_meta(std::string_view dirname) {
     const auto path = bitcask::detail::from_utf8(dirname) / "bitcask.meta";
-    std::ifstream f(path, std::ios::binary);
+    // S87：原为 std::ifstream（fopen 不带 "e"，fd 无 O_CLOEXEC，并发 fork+exec
+    // 的子进程会继承）。改走 open_read_cloexec 整读；错误分类与报文不变：
+    // 打不开 ⇒ kIo + errno；读不满定长头（含读失败）⇒ kCorrupt / EIO。
+    auto f = bitcask::detail::open_read_cloexec(bitcask::detail::to_utf8(path));
     if (!f) {
-        return std::unexpected(MetaError{errno, "cannot open bitcask.meta", MetaError::Kind::kIo});
+        return std::unexpected(MetaError{f.error().errnum, "cannot open bitcask.meta", MetaError::Kind::kIo});
     }
+    std::vector<char> buf;
+    {
+        const auto sz = io::handle_size(f->fd());
+        bool ok = sz.has_value() &&
+                  *sz <= static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)());
+        if (ok && *sz > 0) {
+            buf.resize(static_cast<std::size_t>(*sz));
+            ok = io::pread_all(f->fd(), buf.data(), buf.size(), 0);
+        }
+        if (!ok) buf.clear();
+    }
+    f->close_quiet();
 
     char header[kMetaFileSize];
-    f.read(header, static_cast<std::streamsize>(kMetaFileSize));
-    if (!f || f.gcount() != static_cast<std::streamsize>(kMetaFileSize)) {
+    if (buf.size() < kMetaFileSize) {
         return std::unexpected(MetaError{EIO, "read meta file truncated", MetaError::Kind::kCorrupt});
     }
+    std::memcpy(header, buf.data(), kMetaFileSize);
     // C1:可选尾段。缺失/截断/版本未知/CRC 不符 → analyzer_fp 保持 0(未记录)。
     char tail[kMetaTailSize] = {0};
-    f.read(tail, static_cast<std::streamsize>(kMetaTailSize));
-    const bool have_tail =
-        f.gcount() == static_cast<std::streamsize>(kMetaTailSize);
+    const bool have_tail = buf.size() >= kMetaFileSize + kMetaTailSize;
+    if (have_tail) std::memcpy(tail, buf.data() + kMetaFileSize, kMetaTailSize);
     // S55:C2 尾段(若有)——其余字节一并读入,解析在下面。
     std::vector<char> tail2;
     if (have_tail) {
-        tail2.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        tail2.assign(buf.begin() + static_cast<std::ptrdiff_t>(kMetaFileSize + kMetaTailSize),
+                     buf.end());
     }
 
     if (std::memcmp(header, kMetaMagic, kMetaMagicSize) != 0) {

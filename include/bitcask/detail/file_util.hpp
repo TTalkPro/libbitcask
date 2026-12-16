@@ -20,12 +20,14 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <expected>
 #include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "bitcask/io.hpp"  // S37-1：宿主原语一律经 io seam（原 <fcntl.h>/<unistd.h>）
@@ -87,6 +89,22 @@ using FilePtr = std::unique_ptr<std::FILE, FileCloser>;
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// 只读打开，fd **原子**带 CLOEXEC（S87）。
+//
+// 库内一切「打开来读」都走这里（整文件读、ckpt、bitcask.meta、同义词表、
+// jieba 词典探测），不用 std::ifstream：libstdc++ 的 filebuf 走不带 "e" 的
+// fopen，fd 不带 O_CLOEXEC。宿主多线程时另一条线程恰在打开期间 fork+exec，
+// 子进程就继承了这个 fd（下游 strake CLOEXEC 普查，2026-12-16）。打开后再补
+// fcntl(FD_CLOEXEC) 也不行——open 与 fcntl 之间的窗口照样漏。
+// POSIX：O_RDONLY | O_CLOEXEC；Windows：CreateFileW 句柄本就不继承，
+// kCloseOnExec 在那边是 no-op。路径按 UTF-8（与 fopen_utf8 同口径）。
+// ---------------------------------------------------------------------------
+[[nodiscard]] inline std::expected<io::File, io::IoError>
+open_read_cloexec(std::string_view path) noexcept {
+    return io::File::open(path, io::OpenFlag::kReadOnly | io::OpenFlag::kCloseOnExec);
+}
+
 // std::remove 的 UTF-8 版（P0）。同上：CRT 的 remove 也按 ANSI 解释窄路径。
 // 走 io::remove_file（Windows 后端是 DeleteFileW + widen，POSIX 是 ::remove）。
 inline void remove_utf8(const std::string& path) noexcept {
@@ -143,7 +161,7 @@ template <class Byte = std::byte>
 [[nodiscard]] std::optional<std::vector<Byte>>
 read_file_bytes(const std::string& path) {
     static_assert(sizeof(Byte) == 1, "read_file_bytes: Byte 须为单字节类型");
-    auto f = io::File::open(path, io::OpenFlag::kReadOnly);
+    auto f = open_read_cloexec(path);  // S87：原先漏了 kCloseOnExec
     if (!f) return std::nullopt;
     const auto sz = io::handle_size(f->fd());
     if (!sz) return std::nullopt;

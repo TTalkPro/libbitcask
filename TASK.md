@@ -10,6 +10,56 @@
 
 ---
 
+## 🟢 S87 · 库内读路径的 fd 原子带 CLOEXEC：std::ifstream 退场、io 打开漏 kCloseOnExec 补齐（2026-12-16 立项、同日完成，随 15.1.2 发版）
+
+> 来源：下游反馈 [`feedbacks/2026-12-16-transient-read-opens-missing-cloexec.md`](feedbacks/2026-12-16-transient-read-opens-missing-cloexec.md)
+>（strake 反馈 #21 修完后的 CLOEXEC 普查；🟡 `meta_file.cpp` / `synonym_map.hpp` 的 `std::ifstream` 不带 CLOEXEC，宿主多线程并发 spawn 时子进程继承）。
+> 病因：libstdc++ 的 `basic_filebuf` 走不带 `"e"` 的 `fopen`；io 层的 `O_CLOEXEC` 要调用方显式给 `OpenFlag::kCloseOnExec`，有两处漏给。
+> W1（e788bb2）只修了长期持有的 data / hint / lock / ckpt 写端，`LibraryFdsAreNotInheritedAcrossExec` 也只看 spawn 那一刻开着的 fd——
+> 短暂打开的读路径单线程下永远看不见。
+> 工作面：`include/bitcask/detail/file_util.hpp`、`include/bitcask/search_checkpoint.hpp`、`src/cask/meta_file.cpp`、`include/bitcask/synonym_map.hpp`、
+> `src/text/jieba_analyzer.cpp`、`CMakeLists.txt`（`bitcask_text` 链 `bitcask_io`）、`scripts/check-cloexec.sh`（新）、`.github/workflows/ci.yml`；
+> 测试 `tests/process_isolation_test.cpp`。
+
+**普查**（`src` / `include` / `c_api` / `tools`，不含 `third_party/`；Windows 句柄默认不继承，`kCloseOnExec` 在 win32 后端是 no-op）：
+
+| 建 fd 的地方 | 原子 CLOEXEC？ | 处理 |
+|---|---|---|
+| `src/cask/meta_file.cpp:160` `read_meta` 的 `std::ifstream` | ❌ | 改走 `open_read_cloexec` 整读 |
+| `include/bitcask/synonym_map.hpp:22` `load_from_file` 的 `std::ifstream` | ❌ | 同上 |
+| `src/text/jieba_analyzer.cpp:88` `jieba_missing_dict_file` 的 `std::ifstream`（探词典可读） | ❌ | 改 `open_read_cloexec` 探 |
+| `include/bitcask/detail/file_util.hpp:146` `read_file_bytes` 的 `io::File::open(kReadOnly)` | ❌ 漏 `kCloseOnExec` | 改 `open_read_cloexec` |
+| `include/bitcask/search_checkpoint.hpp:294` `SearchCheckpoint::open` 的 `io::File::open(kReadOnly)` | ❌ 漏 `kCloseOnExec` | 改 `open_read_cloexec` |
+| `src/io/posix_file.cpp:91` `open_handle` 的 `::open`（其余 14 处 `open_handle` / `PosixFile::open` 调用：data_file / oki_run / file_lock ×2 / segment_v2 / field_schema / hnsw ×4 / ivf_rq ×2 / diskann ×2） | ✅ 都带 `kCloseOnExec` | 不改 |
+| `src/io/posix_file.cpp:389` `sync_directory` 的 `::open(O_DIRECTORY)` | ✅ `O_CLOEXEC` | 不改 |
+| `detail::fopen_utf8`（inverted / migrate / field_schema / index_manifest / segment / AtomicFileWriter / tools） | ✅ POSIX 下自动补 `"e"`（W1） | 不改 |
+| `fs::directory_iterator`（scanner / oki_state / migrate / cask / recovery） | ✅ libstdc++ → glibc `opendir`，自带 `O_CLOEXEC` | 不改 |
+| `mmap`（`posix_file.cpp:260`） | 不建 fd | — |
+| `pipe` / `dup` / `socket` / `mkstemp` / `creat` / `openat` / `eventfd` / `epoll` / `inotify` / `memfd` / `popen` | 库内没有 | — |
+| `bench/`（`/proc/self/status` 的 `ifstream`、`fopen`）、`tests/` | ❌ | 不改：不进宿主进程 |
+| `third_party/cppjieba`（`DictTrie` / `HMMModel` / `KeywordExtractor` 用 `std::ifstream` 读词典，`Cask::open` 建 jieba 分析器时） | ❌ | 不改（不动 third_party）；短暂打开，留作已知项 |
+
+| 项 | 状态 |
+|---|---|
+| S87-1 `detail::open_read_cloexec(path)`（`kReadOnly \| kCloseOnExec`，路径 UTF-8）；`read_file_bytes` / `SearchCheckpoint::open` 改走它 | ✅ |
+| S87-2 `read_meta`：`std::ifstream` → `open_read_cloexec` + 整读（`handle_size` + `pread_all`）后按原逻辑切头 / C1 尾 / C2 尾；报错分类与报文不变（打不开 ⇒ `kIo` + errno；读不满 / 读失败 ⇒ `kCorrupt` / `EIO`） | ✅ |
+| S87-3 `SynonymMap::load_from_file`：同上整读后进 `istringstream`，解析不动；打不开 ⇒ false，打开了读失败 ⇒ 空表、true（同原 `ifstream`）。附带：Windows 上路径改按 UTF-8（原 `ifstream(std::string)` 按 ANSI 代码页） | ✅ |
+| S87-4 `jieba_missing_dict_file`：`std::ifstream` 探可读 → `open_read_cloexec`（`bitcask_text` 新链 `bitcask_io`） | ✅ |
+| S87-5 守门 `scripts/check-cloexec.sh`（CI `path-encoding` 作业加一步）：禁 `std::*fstream`、裸 `fopen`、漏 `kCloseOnExec` 的 `io::File::open` / `io::PosixFile::open` / `io::open_handle`（局部 `flags` 变量传入的放行）、裸建 fd 的系统调用；对 15.1.1 源码报出上表前五处中的四处（`read_file_bytes` 在放行的 `file_util.hpp` 里，由运行期用例盖） | ✅ |
+| S87-6 回归：`ProcessIsolationTest.TransientReadOpensAreNotInheritedUnderConcurrentSpawn`（5 条线程不停走 `read_meta` / `load_from_file` / `jieba_missing_dict_file` / `read_file_bytes` / `SearchCheckpoint::open`，主线程连续 40 次 spawn `cloexec_probe`）；`ProcessIsolationTest.ReadOpenHelpersSetFdCloexec`（`open_read_cloexec`、`SearchCheckpoint::open` 持有的句柄、`fopen_utf8` 的 `rb` / `ab` / `wb` 各查 `F_GETFD & FD_CLOEXEC`） | ✅ |
+| S87-7 反馈新建 + README 表、CHANGELOG `[15.1.2]` | ✅ |
+
+**落地记录**：
+- 修前读数（15.1.1 源码 + 新用例，gcc release）：`TransientReadOpensAreNotInheritedUnderConcurrentSpawn` **40 次 spawn 40 次泄漏**；`check-cloexec.sh` 报 4 处。
+- 修后：上述用例 `--gtest_repeat=20` 全过；`check-cloexec.sh` / `check-path-encoding.sh` OK。
+- ABI：C API 零增删改，类布局不变；`file_util.hpp` 新增一个 inline 函数，`synonym_map.hpp` / `search_checkpoint.hpp` 只改 inline 函数体。盘上格式不变。
+- 验证：`build-gcc-release`（Release + LTO + `-Werror`）全量编译无告警，`ctest -j6` **1065 / 1065 通过**（2 个 Disabled 的 RSS 探针未跑）；
+  `build-asan`（`detect_leaks=1`）改动相关 12 个测试可执行（process_isolation / synonym / jieba_analyzer / analyzer_record / s57_feedback / meta_unicode_version /
+  s62_meta_multivalue / atomic_batch / checkpoint_recovery / crash_recovery / search_layer / path_utf8）共 162 个用例 + C API smoke 全绿，无 sanitizer 报告。
+- 没做的：cppjieba 词典读取（third_party）仍不带 CLOEXEC；宿主若要彻底，需在 exec 前自行关 fd（strake 已这么做）。
+
+---
+
 ## 🟢 S86 · 检索入口在边界 k 下统一口径：k = 0 ⇒ 空、k 极大不报错（2026-12-16 立项、同日完成，随 15.1.1 发版）
 
 > 来源：下游反馈 [`feedbacks/2026-12-16-search-fields-k0-segv.md`](feedbacks/2026-12-16-search-fields-k0-segv.md)

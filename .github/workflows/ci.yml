@@ -28,6 +28,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check narrow-path encoding convention
         run: bash scripts/check-path-encoding.sh
+      # S87：库内建的 fd 一律原子带 CLOEXEC（std::*fstream / 裸 fopen / 漏 kCloseOnExec 的 io::File::open）。
+      - name: Check CLOEXEC convention
+        run: bash scripts/check-cloexec.sh
 
   # ---------------------------------------------------------------------------
   # Release 构建 + 全量 ctest。

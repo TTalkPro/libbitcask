@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <span>
 #include <sstream>
@@ -12,15 +12,29 @@
 #include <unordered_set>
 #include <vector>
 
+#include "bitcask/detail/file_util.hpp"  // S87：open_read_cloexec
+
 namespace bitcask::text {
 
 class SynonymMap {
 public:
     SynonymMap() = default;
 
+    // 一行一组、逗号分隔、两端去空白（\r 一并去掉，CRLF 文件照常）。
+    // 打不开 ⇒ false；打开了但读失败 ⇒ 当空表、true（与原 std::ifstream 版一致）。
+    // S87：原为 std::ifstream（fd 无 O_CLOEXEC），改走 open_read_cloexec 整读。
     [[nodiscard]] bool load_from_file(const std::string& path) {
-        std::ifstream file(path);
-        if (!file) return false;
+        auto f = bitcask::detail::open_read_cloexec(path);
+        if (!f) return false;
+        std::string content;
+        if (const auto sz = io::handle_size(f->fd());
+            sz && *sz > 0 &&
+            *sz <= static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)())) {
+            content.resize(static_cast<std::size_t>(*sz));
+            if (!io::pread_all(f->fd(), content.data(), content.size(), 0)) content.clear();
+        }
+        f->close_quiet();
+        std::istringstream file(std::move(content));
         std::string line;
         while (std::getline(file, line)) {
             if (line.empty()) continue;

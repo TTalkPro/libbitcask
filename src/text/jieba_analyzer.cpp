@@ -6,12 +6,12 @@
 #include "bitcask/jieba_analyzer.hpp"
 #include "bitcask/text_utils.hpp"
 
+#include "bitcask/detail/file_util.hpp"  // S87：open_read_cloexec
 #include "bitcask/detail/path_utf8.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <system_error>
 #include <string>
 #include <string_view>
@@ -85,8 +85,8 @@ std::string jieba_missing_dict_file(const std::string& dict_dir) {
         std::error_code ec;
         // 目录在 Linux 上也能被 ifstream「打开」——先确认是普通文件。
         if (!std::filesystem::is_regular_file(file_path, ec) || ec) return p;
-        std::ifstream f(file_path, std::ios::binary);
-        if (!f.is_open()) return p;
+        // S87：原为 std::ifstream 探可读（fd 无 O_CLOEXEC）；open_read_cloexec 收 UTF-8 窄串。
+        if (!bitcask::detail::open_read_cloexec(p)) return p;
     }
     return {};
 }
