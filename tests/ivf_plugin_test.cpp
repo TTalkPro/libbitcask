@@ -3,9 +3,11 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "bitcask/ivf_plugin.hpp"
 
@@ -231,5 +233,58 @@ TEST(IvfPlugin, RebaseMinDocsWindow) {
     EXPECT_EQ(p.chain_state().next_seq, 1u);
     EXPECT_EQ(p.sealed_size(), 4u);
     EXPECT_EQ(p.window_size(), 0u);
+    fs::remove_all(dir);
+}
+
+// S86（feedbacks/2026-12-16-search-fields-k0-segv.md）：sealed + window 双路的边界 k。
+// k = 0 ⇒ 空；k / ef 极大（含有符号负数转 size_t）⇒ 与「k 足够大」同一结果、不抛 length_error
+// （此前 hits.reserve(k) / 窗口 HNSW reserve(ef) 抛；ef ≥ 2^32 时 nprobe 截成 0）。
+// DiskANN 与 IVF 共用 SealedSegmentVectorPlugin::search，这里只测 IVF。
+TEST(IvfPlugin, S86KBoundsOnSealedAndWindow) {
+    const fs::path dir = fs::temp_directory_path() / "bitcask_ivfp_s86";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::uint16_t dim = 8;
+    FakeDocTable dt;
+    vec::IvfPlugin p(ivf_cfg(dim), dt);
+    const std::string dir_s = dir.string();  // OpenContext::dir 是 string_view
+    plugin::OpenContext ctx;
+    ctx.dir = dir_s;
+    ASSERT_EQ(p.open(ctx), plugin::PluginStatus::kOk);
+    std::vector<std::vector<float>> vs;
+    for (std::uint64_t i = 0; i < 6; ++i) vs.push_back(axis_vec(dim, i));
+    for (std::uint64_t i = 0; i < 4; ++i) put_keyed(p, i, vs[i]);
+    plugin::FlushRequest req;
+    req.watermark = 4;
+    ASSERT_EQ(p.flush(req).status, plugin::PluginStatus::kOk);
+    for (std::uint64_t i = 4; i < 6; ++i) put_keyed(p, i, vs[i]);
+    ASSERT_EQ(p.sealed_size(), 4u);
+    ASSERT_EQ(p.window_size(), 2u);
+
+    constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+    auto q = axis_vec(dim, 0);
+    const std::span<const float> qs(q.data(), dim);
+    auto keys = [](const std::vector<search::SearchHit>& hs) {
+        std::vector<std::string> out;
+        for (const auto& h : hs) out.push_back(h.key);
+        return out;
+    };
+    for (std::size_t ef : {std::size_t{0}, std::size_t{64}, kMax}) {
+        auto z = p.search(qs, 0, ef, nullptr);
+        ASSERT_TRUE(z.has_value()) << "ef=" << ef;
+        EXPECT_TRUE(z->empty()) << "k = 0 应回空，ef=" << ef << " 回了 " << z->size() << " 条";
+    }
+    auto big = p.search(qs, 100, 0, nullptr);
+    ASSERT_TRUE(big.has_value());
+    EXPECT_EQ(big->size(), 6u);
+    auto huge = p.search(qs, kMax, 0, nullptr);
+    ASSERT_TRUE(huge.has_value());
+    EXPECT_EQ(keys(*huge), keys(*big));
+    auto huge_ef = p.search(qs, kMax, kMax, nullptr);
+    ASSERT_TRUE(huge_ef.has_value());
+    EXPECT_EQ(keys(*huge_ef), keys(*big));
+    auto two = p.search(qs, 2, std::size_t{1} << 32, nullptr);  // nprobe 截断边界
+    ASSERT_TRUE(two.has_value());
+    EXPECT_EQ(two->size(), 2u);
     fs::remove_all(dir);
 }

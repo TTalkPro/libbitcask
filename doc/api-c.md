@@ -6,7 +6,7 @@ C API 是 C++ `bitcask::Cask` 的薄 `extern "C"` 包装，编译产物：
 
 | 产物 | 说明 |
 |------|------|
-| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.1.0`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.1.0)` 单一真源派生）|
+| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.1.1`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.1.1)` 单一真源派生）|
 | `libbitcask.a` | 合并全部静态归档的单一 `.a`（定义 `BITCASK_STATIC_LIB` 去掉导出修饰）|
 
 符号导出由 `BITCASK_API` 宏控制（`bitcask_kv.h` §符号导出宏），Windows 下退化为 `__declspec(dllimport/dllexport)`，其它平台默认 `__attribute__((visibility("default")))`。
@@ -130,7 +130,7 @@ cl /DBITCASK_STATIC_LIB app.c /I<c_api 头目录> bitcask_static.lib   :: 静态
 
 ## 3. 版本信息
 
-版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.1.0)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
+版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.1.1)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
 
 ```c
 BITCASK_API int          bitcask_version_major(void);
@@ -140,7 +140,8 @@ BITCASK_API const char*  bitcask_version_string(void);   // "major.minor.patch"�
 ```
 
 - `bitcask_version_string()` 返回的是库内静态字符串（指向 `BITCASK_VERSION_STRING` 宏展开的字符串字面量），**不需要 free**。
-- 运行时返回值与 `libbitcask.so.15.1.0` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
+- 运行时返回值与 `libbitcask.so.15.1.1` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
+- 15.1.1 是 **patch**：无 ABI 破坏（C API 零增删改，类布局与盘上格式不变），SOVERSION 保持 15。
 - 15.1.0 是 **minor**：无 ABI 破坏（C++ 侧新增的 `FileLock::acquire_published` / `io::rename_no_replace` 不导出，
   类布局不变；C ABI 零增删改），SOVERSION 保持 15。
 - 15.0.0 的 major bump 由 **C++ 公共头 ABI 变化**驱动（`bm25::TermIndex` 加纯虚函数 `term_postings`，vtable 变）；
@@ -1707,6 +1708,8 @@ BITCASK_API bitcask_error_t bitcask_search_text(bitcask_t* cask,
 
 `query`：NUL 结尾 UTF-8。`k`：返回 top-k。`out`：成功 `*out` 指向 malloc 结果，调用方 `bitcask_search_result_free`。
 
+- **边界 k**（S86，全部检索入口同一口径：文本 / 短语 / 布尔 / 多字段 / BM25F / 近邻 / 模糊 / 通配 / 高亮 / 向量 / 混合 / `bitcask_vector_rank` 及其 `_filtered` / `_ex` / 批量变体）：`k = 0` ⇒ `BITCASK_OK` + `count == 0`，不论带不带过滤、`offset` 是多少（≤ 15.1.0：无过滤的多字段 / 短语 / 布尔 / 近邻 / 模糊 / 通配段错误，带过滤的反而回全部命中）；`k` 极大（含上层有符号负数转 `size_t`）⇒ 与「`k` 足够大」同一结果，不报错（≤ 15.1.0：向量 / 混合报 `BITCASK_ERR_IO "unexpected exception: vector::reserve"`）。参数本身的错误（已关闭、向量维度不符、BM25F 字段表不合法）在 `k = 0` 时照旧报。
+
 ### 13.2 `bitcask_search_text_filtered`（词袋 + meta 过滤）
 
 ```c
@@ -1886,6 +1889,7 @@ BITCASK_API bitcask_error_t bitcask_bool_search_ex(
 - `offset` = 跳过排名前 `offset` 条。实现是 overfetch `k + offset` 后截断——
   **深分页成本线性增长**；`offset` 很大时应改用游标式方案。
 - `offset` 超过总命中数 → `BITCASK_OK` + `count == 0`，不是错误。
+- `k + offset` 饱和、不回绕（S86；≤ 15.1.0 `k = SIZE_MAX`、`offset = 1` 回绕成 0，短语 / 布尔段错误、词袋回空）；`k = 0` ⇒ 空，不论 `offset`。
 - **不提供总命中数**：WAND/BMW 剪枝下 total 只能给下界，误导大于价值（C++ 侧同样不给）。
 - 结果所有权同 §13.10：`bitcask_search_result_free`。
 - ⚠️ `filter` 非空时——**哪怕是一棵空树**——没有 meta 段的文档一律不通过（引擎

@@ -147,7 +147,14 @@ VectorPlugin::search(std::span<const float> query, std::size_t k,
         scale_query(qn.data(), query.data(), inv, query.size());
         q = qn;
     }
+    // S86：k / ef 夹到图规模（含软删节点，≥ 可能的命中数）：k 极大（含有符号负数转 size_t）
+    // 与「k 足够大」同一结果，不再在 reserve(ef) 抛 length_error；夹后的 ef 仍 ≥ 图规模，探索面不变。
+    // k = 0 ⇒ 空（参数校验在前，维度不符照旧报错）。
+    const std::size_t n = hnsw->size();
+    k = std::min(k, n);
+    if (k == 0) return std::vector<search::SearchHit>{};
     if (ef == 0) ef = std::max<std::size_t>(k, 64);
+    ef = std::min(ef, std::max<std::size_t>(n, 64));
 
     // V5：filter 与 is_live 组合为 HNSW live callback。S51 起是遍历期过滤：
     // 被拒节点只当导航路标、不进结果集，凑满 ef 个通过者才收敛（此前实为

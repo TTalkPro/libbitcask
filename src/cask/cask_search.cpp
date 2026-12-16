@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
@@ -34,6 +35,14 @@ CaskFault Cask::search_error_fault(search::SearchError e) {
 
 static CaskFault search_fault(search::SearchError e) {
     return Cask::search_error_fault(e);
+}
+
+// S86：分页 overfetch 的候选数 = k + offset，饱和、不回绕（此前 k = SIZE_MAX、offset = 1 回绕成 0，
+// 短语 / 布尔带着 0 进内核段错误，search_text 回空）。k = 0 ⇒ 0：这一页不要结果，不论 offset。
+static std::size_t page_window(std::size_t k, std::size_t offset) {
+    if (k == 0) return 0;
+    constexpr auto kMax = std::numeric_limits<std::size_t>::max();
+    return offset > kMax - k ? kMax : k + offset;
 }
 
 // S14-4/S19-2：merge/close 收链入口（原 SearchLayer::force_ckpt_rebase）。
@@ -216,7 +225,7 @@ Cask::search_text(std::string_view query, std::size_t k,
                   const meta::MetaFilter* filter, std::size_t offset) {
     return run_search_one(/*require_vector=*/false,
         [&] {
-            auto hits = text_->search_text(query, k + offset, nullptr, filter);
+            auto hits = text_->search_text(query, page_window(k, offset), nullptr, filter);
             if (hits && offset > 0) {  // S13-D10：overfetch 后丢前 offset 条
                 if (hits->size() > offset) {
                     hits->erase(hits->begin(),
@@ -355,7 +364,7 @@ Cask::search_phrase(std::string_view query, std::size_t k,
                     std::size_t offset, const meta::MetaFilter* filter) {
     return run_search_one(/*require_vector=*/false,
         [&] {
-            auto hits = text_->search_phrase(query, k + offset, nullptr, filter);
+            auto hits = text_->search_phrase(query, page_window(k, offset), nullptr, filter);
             if (hits && offset > 0) {  // S13-D10
                 if (hits->size() > offset) {
                     hits->erase(hits->begin(),
@@ -461,7 +470,7 @@ Cask::bool_search(std::string_view query, std::size_t k,
                   std::size_t offset, const meta::MetaFilter* filter) {
     return run_search_one(/*require_vector=*/false,
         [&] {
-            auto hits = text_->bool_search(query, k + offset, nullptr, filter);
+            auto hits = text_->bool_search(query, page_window(k, offset), nullptr, filter);
             if (hits && offset > 0) {  // S13-D10
                 if (hits->size() > offset) {
                     hits->erase(hits->begin(),

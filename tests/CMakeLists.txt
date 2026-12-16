@@ -880,6 +880,17 @@ target_link_libraries(bitcask_s85_writer_lock_race_test PRIVATE
 )
 gtest_discover_tests(bitcask_s85_writer_lock_race_test ${_bitcask_test_props})
 
+# S86：检索入口在边界 k 下的统一口径——k = 0 ⇒ 每个入口回空、不报错（15.1.0 无过滤的 fields / 短语 / 布尔 / 近邻 /
+# 模糊 / 通配段错误，带过滤的反而回全部命中）；k 极大与「足够大」同结果（分页 k + offset 饱和、向量 k / ef 夹到索引规模）。
+add_executable(bitcask_s86_search_k_bounds_test s86_search_k_bounds_test.cpp)
+target_link_libraries(bitcask_s86_search_k_bounds_test PRIVATE
+    GTest::gtest_main
+    bitcask_cask
+    bitcask_warnings
+    bitcask_sanitizers
+)
+gtest_discover_tests(bitcask_s86_search_k_bounds_test ${_bitcask_test_props})
+
 # S17-1：index.manifest 格式测试——header-only（只需 gtest + zlib via codec）。
 add_executable(bitcask_index_manifest_test index_manifest_test.cpp)
 target_link_libraries(bitcask_index_manifest_test PRIVATE

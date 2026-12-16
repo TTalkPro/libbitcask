@@ -103,6 +103,8 @@ using TopKHeap =
 // posting）。在此前提下同分后到者 ord 必然更大、全序下必败，故准入只需比
 // 分数（与旧堆逐字相同，热循环零额外开销——全序比较实测在大量同分的穷举
 // 路径上 +5~15%）；全序只体现在逐出（堆比较器）。
+// **k = 0 不在此处理**：`heap.size() < 0` 恒假，会对空堆取 top()（空 vector front()，Release 段错误）。
+// 热循环里不加分支——各 top-k 内核进门处 `k == 0 ⇒ return {}`（S86，feedbacks/2026-12-16-search-fields-k0-segv.md）。
 // 强制内联：穷举路径每候选调一次，未内联时调用本身即可测。
 BITCASK_FORCE_INLINE void topk_offer(TopKHeap& heap, std::size_t k, float score,
                                      std::uint64_t ord) {
@@ -174,6 +176,7 @@ inline std::vector<SearchResult> score_bow_topk(
     const Bm25Params& params, const LiveChecker& live_checker,
     const std::vector<std::pair<std::string, std::uint64_t>>* global_df = nullptr,  // S29-5：扁平化
     const ExtStats* ext = nullptr) {
+    if (k == 0) return {};  // S86：k = 0 ⇒ 空；topk_offer 在 k = 0 时会对空堆取 top()（见其注释）
     // S27-2：global_df 非空 → idf 用全局 df（G-on-the-fly）；N/sum_dl 亦已由
     // caller 传全局值。本地 live_df 仍用于跳空/reserve。
     // S82：ext 非空（模糊 / 通配）⇒ 列表里没有的词再问 ext->df_fn（见 resolve_df）。
@@ -296,6 +299,7 @@ inline std::vector<SearchResult> search_wand_impl(
     std::uint64_t sum_dl,
     const std::vector<std::pair<std::string, std::uint64_t>>* global_df,
     std::size_t query_term_count) {
+    if (k == 0) return {};  // S86：k = 0 ⇒ 空；topk_offer 在 k = 0 时会对空堆取 top()（见其注释）
     struct TermPostings {
         std::string_view term;
         const FlatPostings* fp = nullptr;  // caller 持有的快照（评分期间稳定）
@@ -615,6 +619,7 @@ inline std::vector<SearchResult> phrase_search_impl(
     std::uint64_t N,
     std::uint64_t sum_dl,
     std::uint64_t first_df_global = 0) {  // S82：首词的全局 df（0 = 用本段 live_df）
+    if (k == 0) return {};  // S86：k = 0 ⇒ 空；topk_offer 在 k = 0 时会对空堆取 top()（见其注释）
     if (pls.empty()) return {};
     auto avgdl = N > 0 ? static_cast<double>(sum_dl) / static_cast<double>(N) : 1.0;
 
@@ -819,6 +824,7 @@ inline std::vector<SearchResult> bool_search_impl(
     std::uint64_t sum_dl,
     const std::function<bool(std::string_view, FlatPostings&)>& fetch,
     const ExtStats* ext = nullptr) {  // S82：分段查询的全局 df（N / sum_dl 已由 caller 换成全局值）
+    if (k == 0) return {};  // S86：k = 0 ⇒ 空；topk_offer 在 k = 0 时会对空堆取 top()（见其注释）
     std::vector<std::string> must_terms;
     std::vector<std::string> should_terms;
     std::vector<std::string> must_not_terms;
@@ -1322,6 +1328,7 @@ inline std::vector<SearchResult> bool_tree_impl(
     const std::function<std::vector<SearchResult>(
         const std::vector<std::string>&)>& phrase_fn,
     const ExtStats* ext = nullptr) {  // S82：分段查询的全局 df（N / sum_dl 已由 caller 换成全局值）
+    if (k == 0) return {};  // S86：k = 0 ⇒ 空；topk_offer 在 k = 0 时会对空堆取 top()（见其注释）
     // term 叶 → live ord 升序集（posting ords 本就 ord 升序）。
     auto term_ords = [&](const std::string& term) {
         std::vector<std::uint64_t> out;
@@ -1515,6 +1522,7 @@ inline std::vector<SearchResult> search_maxscore_impl(
     std::uint64_t sum_dl,
     const std::vector<std::pair<std::string, std::uint64_t>>* global_df,
     std::size_t query_term_count) {
+    if (k == 0) return {};  // S86：k = 0 ⇒ 空；topk_offer 在 k = 0 时会对空堆取 top()（见其注释）
     (void)query_term_count;
     struct Tp {
         std::string_view term;

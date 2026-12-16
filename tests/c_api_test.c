@@ -62,6 +62,7 @@ static const char* const kAllTestDirs[] = {
     TDIR("veng"),
     TDIR("s80"),
     TDIR("vhbatch"),
+    TDIR("kbounds"),
 };
 
 static void cleanup_all_test_dirs(void) {
@@ -3142,6 +3143,202 @@ static int test_range_batch_view(void) {
     return fails;
 }
 
+#define KB_CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "FAIL test_search_k_bounds: line %d: %s\n", __LINE__, #cond); \
+    if (cask) bitcask_close(cask); return 1; } } while (0)
+
+/* S86（feedbacks/2026-12-16-search-fields-k0-segv.md）：k = 0 ⇒ 每个检索入口都回空结果、BITCASK_OK
+ * （15.1.0：无过滤的 search_fields / _ex / _highlight、phrase / bool / near / fuzzy / wildcard 段错误；
+ * 带过滤的 text / phrase / bool / near / fuzzy / wildcard 反而回全部命中）；k = SIZE_MAX 与分页
+ * offset 相加不回绕、向量 k / ef 极大不报错。⚠ 调用 ⛔ 写进 assert（Release 带 NDEBUG 会整个编掉）。 */
+static size_t kb_count(bitcask_search_result_t* r) {
+    size_t n = r ? r->count : (size_t)-1;
+    bitcask_search_result_free(r);
+    return n;
+}
+
+static int test_search_k_bounds(void) {
+    const char* dir = TDIR("kbounds");
+    rmrf(dir);
+    bitcask_options_t opts;
+    bitcask_options_init(&opts);
+    opts.read_write = 1;
+    opts.enable_search = 1;
+    opts.analyzer_type = BITCASK_ANALYZER_WHITESPACE;
+    opts.vector_dim = 4;
+    opts.vector_metric = BITCASK_VECTOR_METRIC_COSINE;
+    bitcask_t* cask = NULL;
+    bitcask_fault_t fault;
+    KB_CHECK(bitcask_open(dir, &opts, &cask, &fault) == BITCASK_OK);
+
+    static const char* const texts[3] = {"alpha beta gamma", "alpha delta", "beta alpha gamma alpha"};
+    static const char* const titles[3] = {"alpha", "beta alpha", "alpha beta"};
+    for (int i = 0; i < 3; i++) {
+        char key[8];
+        snprintf(key, sizeof(key), "d%d", i);
+        bitcask_meta_entry_t me;
+        memset(&me, 0, sizeof(me));
+        me.key = "x";
+        me.value.type = BITCASK_META_VALUE_INT64;
+        me.value.i64 = i;
+        bitcask_slice_t blob = {NULL, 0};
+        KB_CHECK(bitcask_meta_encode(&me, 1, &blob, &fault) == BITCASK_OK);
+        const float v[4] = {1.0f, (float)i, 0.5f, 0.0f};
+        bitcask_doc_field_t fld = {{"title", 5}, {titles[i], strlen(titles[i])}};
+        bitcask_doc_input_ex_t doc;
+        memset(&doc, 0, sizeof(doc));
+        doc.text = (bitcask_slice_t){texts[i], strlen(texts[i])};
+        doc.meta = blob;
+        doc.vector = v;
+        doc.vector_len = 4;
+        doc.fields = &fld;
+        doc.fields_count = 1;
+        const bitcask_error_t pe =
+            bitcask_put_doc_ex(cask, (bitcask_slice_t){key, strlen(key)}, &doc, 0, &fault);
+        bitcask_meta_blob_free(&blob);
+        KB_CHECK(pe == BITCASK_OK);
+    }
+    bitcask_meta_condition_t cond;
+    memset(&cond, 0, sizeof(cond));
+    cond.key = "x";
+    cond.op = BITCASK_META_OP_EXISTS;
+    bitcask_meta_filter_t filt;
+    memset(&filt, 0, sizeof(filt));
+    filt.conditions = &cond;
+    filt.conditions_count = 1;
+    const float q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    const bitcask_field_weight_t fw[2] = {{"title", 2.0, -1.0}, {"", 1.0, -1.0}};
+
+    for (int pass = 0; pass < 2; pass++) {  /* 0 = building 段；1 = checkpoint 之后的封口段 */
+        if (pass == 1) KB_CHECK(bitcask_checkpoint(cask, &fault) == BITCASK_OK);
+        for (int fi = 0; fi < 2; fi++) {
+            const bitcask_meta_filter_t* f = fi ? &filt : NULL;
+            bitcask_search_result_t* r = NULL;
+            r = NULL; KB_CHECK(bitcask_search_text_ex(cask, "alpha", 0, f, 0, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+            r = NULL; KB_CHECK(bitcask_search_phrase_filtered(cask, "alpha beta", 0, f, 0, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+            r = NULL; KB_CHECK(bitcask_bool_search_filtered(cask, "+alpha beta", 0, f, 0, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+            r = NULL; KB_CHECK(bitcask_bool_search_filtered(cask, "+alpha (beta gamma)", 0, f, 0, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+            r = NULL; KB_CHECK(bitcask_search_fields_filtered(cask, "title:alpha beta", 0, f, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+            r = NULL; KB_CHECK(bitcask_search_fields_bm25f(cask, "alpha beta", fw, 2, 0, f, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+            r = NULL; KB_CHECK(bitcask_search_near_filtered(cask, "alpha gamma", 3, 0, f, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+            r = NULL; KB_CHECK(bitcask_search_fuzzy_filtered(cask, "alphx", 0, 1, f, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+            r = NULL; KB_CHECK(bitcask_search_wildcard_filtered(cask, "alp*", 0, f, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+            r = NULL; KB_CHECK(bitcask_search_vector_filtered(cask, q, 4, 0, 0, f, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+            r = NULL; KB_CHECK(bitcask_search_hybrid_filtered(cask, "alpha", q, 4, 0, f, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+
+            bitcask_search_fields_result_t* fr = NULL;
+            if (f) KB_CHECK(bitcask_search_fields_ex_filtered(cask, "title:alpha beta", 0, f, &fr, &fault) == BITCASK_OK);
+            else   KB_CHECK(bitcask_search_fields_ex(cask, "title:alpha beta", 0, &fr, &fault) == BITCASK_OK);
+            KB_CHECK(fr != NULL && fr->count == 0);
+            bitcask_search_fields_result_free(fr);
+
+            bitcask_search_fields_hl_result_t* hr = NULL;
+            KB_CHECK(bitcask_search_fields_highlight(cask, "title:alpha beta", 0, NULL, f, &hr, &fault) == BITCASK_OK);
+            KB_CHECK(hr != NULL && hr->count == 0);
+            bitcask_search_fields_hl_result_free(hr);
+        }
+        /* 无过滤的老入口（不带 _filtered / _ex 的那批）。 */
+        bitcask_search_result_t* r = NULL;
+        r = NULL; KB_CHECK(bitcask_search_text(cask, "alpha", 0, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        r = NULL; KB_CHECK(bitcask_search_text_filtered(cask, "alpha", 0, &filt, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        r = NULL; KB_CHECK(bitcask_search_phrase(cask, "alpha beta", 0, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        r = NULL; KB_CHECK(bitcask_search_phrase_ex(cask, "alpha beta", 0, 1, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        r = NULL; KB_CHECK(bitcask_bool_search(cask, "+alpha beta", 0, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        r = NULL; KB_CHECK(bitcask_bool_search_ex(cask, "+alpha beta", 0, 1, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        r = NULL; KB_CHECK(bitcask_search_fields(cask, "title:alpha beta", 0, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        r = NULL; KB_CHECK(bitcask_search_near(cask, "alpha gamma", 3, 0, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        r = NULL; KB_CHECK(bitcask_search_fuzzy(cask, "alphx", 0, 1, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        r = NULL; KB_CHECK(bitcask_search_wildcard(cask, "alp*", 0, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        r = NULL; KB_CHECK(bitcask_search_vector(cask, q, 4, 0, 0, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        r = NULL; KB_CHECK(bitcask_search_hybrid(cask, "alpha", q, 4, 0, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 0);
+        {
+            const void* const rk[2] = {"d0", "d1"};
+            const size_t rl[2] = {2, 2};
+            r = NULL; KB_CHECK(bitcask_vector_rank(cask, q, 4, rk, rl, 2, 0, &r, &fault) == BITCASK_OK);
+            KB_CHECK(kb_count(r) == 0);
+        }
+        bitcask_search_result_ex_t* xr = NULL;
+        KB_CHECK(bitcask_search_text_highlight(cask, "alpha", 0, NULL, &xr, &fault) == BITCASK_OK);
+        KB_CHECK(xr != NULL && xr->count == 0);
+        bitcask_search_result_ex_free(xr);
+        xr = NULL;
+        KB_CHECK(bitcask_search_text_highlight_ex(cask, "alpha", 0, NULL, BITCASK_HIGHLIGHT_LOAD_COLD, &xr,
+                                                  &fault) == BITCASK_OK);
+        KB_CHECK(xr != NULL && xr->count == 0);
+        bitcask_search_result_ex_free(xr);
+        {
+            const char* qs[2] = {"alpha", "beta"};
+            bitcask_search_result_t** rs = NULL;
+            KB_CHECK(bitcask_search_text_batch(cask, qs, 2, 0, &rs, &fault) == BITCASK_OK);
+            KB_CHECK(rs != NULL && rs[0] != NULL && rs[0]->count == 0 && rs[1] != NULL && rs[1]->count == 0);
+            bitcask_search_result_batch_free(rs, 2);
+            const float* vqs[1] = {q};
+            rs = NULL;
+            KB_CHECK(bitcask_search_vector_batch(cask, vqs, 1, 4, 0, 0, &rs, &fault) == BITCASK_OK);
+            KB_CHECK(rs != NULL && rs[0] != NULL && rs[0]->count == 0);
+            bitcask_search_result_batch_free(rs, 1);
+            bitcask_hybrid_query_t hq[1] = {{"alpha", q, 4}};
+            rs = NULL;
+            KB_CHECK(bitcask_search_hybrid_batch(cask, hq, 1, 0, &rs, &fault) == BITCASK_OK);
+            KB_CHECK(rs != NULL && rs[0] != NULL && rs[0]->count == 0);
+            bitcask_search_result_batch_free(rs, 1);
+        }
+
+        /* k = SIZE_MAX：分页不回绕（k + offset 饱和），向量 k / ef 极大不报错。 */
+        size_t full = 0;
+        r = NULL; KB_CHECK(bitcask_search_text_ex(cask, "alpha", 1000, NULL, 0, &r, &fault) == BITCASK_OK);
+        full = kb_count(r);
+        KB_CHECK(full == 3);
+        r = NULL; KB_CHECK(bitcask_search_text_ex(cask, "alpha", SIZE_MAX, NULL, 1, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == full - 1);
+        r = NULL; KB_CHECK(bitcask_search_phrase_ex(cask, "alpha beta", 1000, 0, &r, &fault) == BITCASK_OK);
+        full = kb_count(r);
+        KB_CHECK(full >= 1);
+        r = NULL; KB_CHECK(bitcask_search_phrase_ex(cask, "alpha beta", SIZE_MAX, 1, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == full - 1);
+        r = NULL; KB_CHECK(bitcask_bool_search_ex(cask, "+alpha beta", 1000, 0, &r, &fault) == BITCASK_OK);
+        full = kb_count(r);
+        KB_CHECK(full >= 1);
+        r = NULL; KB_CHECK(bitcask_bool_search_ex(cask, "+alpha beta", SIZE_MAX, 1, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == full - 1);
+        r = NULL; KB_CHECK(bitcask_search_vector(cask, q, 4, SIZE_MAX, 0, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 3);
+        r = NULL; KB_CHECK(bitcask_search_vector(cask, q, 4, 2, SIZE_MAX, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 2);
+        r = NULL; KB_CHECK(bitcask_search_hybrid(cask, "alpha", q, 4, SIZE_MAX, &r, &fault) == BITCASK_OK);
+        KB_CHECK(kb_count(r) == 3);
+    }
+
+    bitcask_close(cask);
+    rmrf(dir);
+    printf("PASS test_search_k_bounds\n");
+    return 0;
+}
+#undef KB_CHECK
+
 int main(void) {
     // 各用例使用固定 /tmp 路径且原先不清理——跨运行/跨二进制版本累积的
     // checkpoint 残留会污染 reopen（尤以向量批量用例敏感，陈旧 vec.ckpt →
@@ -3178,6 +3375,7 @@ int main(void) {
     failures += test_meta_filter_query();
     failures += test_merge_policy_files_checkpoint();
     failures += test_analyze_term_stats();
+    failures += test_search_k_bounds();
 
     if (failures == 0) {
         printf("\n=== All C API tests passed ===\n");

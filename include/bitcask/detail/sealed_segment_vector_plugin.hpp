@@ -355,6 +355,16 @@ SealedSegmentVectorPlugin<SealedT>::search(std::span<const float> query,
         live = [&dt](std::uint64_t ord) -> bool { return dt.is_live(ord); };
     }
 
+    // S86：k / ef 夹到两路规模之和（含软删，≥ 可能的命中数）：k 极大与「k 足够大」同一结果，
+    // 不再在 hits.reserve(k) / 窗口 HNSW 的 reserve(ef) 抛 length_error；夹后 ef ≥ 规模，nprobe / beam-L /
+    // 窗口 ef 的探索面不变（也挡住 ef ≥ 2^32 时 nprobe 截成 0）。k = 0 ⇒ 空，不依赖两路各自对 k = 0 的处理
+    // （下面的合并循环先 push 再判 hits.size() >= k，k = 0 时只靠两路都回空才不出条目）。
+    const std::size_t n =
+        (seg && seg->opened() ? static_cast<std::size_t>(seg->size()) : 0) + (w ? w->size() : 0);
+    k = std::min(k, n);
+    if (k == 0) return std::vector<search::SearchHit>{};
+    if (ef != 0) ef = std::min(ef, std::max<std::size_t>(n, 64));
+
     // 双路：sealed（ef 由派生类映射为 nprobe / beam-L）+ window（HNSW）。
     std::vector<std::pair<float, std::uint64_t>> merged;
     if (seg && seg->opened() && seg->size() > 0) {

@@ -5,13 +5,41 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`15.1.0`**；库 `SOVERSION` = **`15`**（= major）；
+`bitcask_version_*` = **`15.1.1`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
 `field.schema` = **FSCH v1**。
 **盘上格式破坏不驱动 major**（3.1.0 / 5.1.0 两次先例）——major 只在 ABI 破坏时 bump
 （4.0.0 / 5.0.0 / 6.0.0 / 7.0.0 / 8.0.0 / 9.0.0 皆是）。
+
+---
+
+## [15.1.1] - 2026-12-16（S86：检索入口在边界 k 下统一口径）
+
+> **版本语义**：PATCH **15.1.1**。C API 零增删改，`Cask` / `TextPlugin` / 插件类布局不变，盘上格式不变；
+> `include/bitcask/detail/sealed_segment_vector_plugin.hpp` 只改模板函数体。下游换 `.so` 即可（SONAME 不变）。
+
+### Fixed
+
+- **k = 0 时多字段 / 短语 / 布尔 / 近邻 / 模糊 / 通配检索段错误**（S86，🔴；反馈 [`2026-12-16-search-fields-k0-segv`](feedbacks/2026-12-16-search-fields-k0-segv.md)，keelson clj-bitcask）：
+  top-k 内核的入堆口 `topk_offer` 在 k = 0 时对空堆取 `top()`；无过滤时 k 原样进内核。受影响的 C 入口：`bitcask_search_fields` / `_ex` /
+  `_highlight`、`bitcask_search_phrase`、`bitcask_bool_search`、`bitcask_search_near`、`bitcask_search_fuzzy`、`bitcask_search_wildcard`（不带过滤时）。
+  修法：六个 top-k 内核与 `TextPlugin` 各公开检索入口进门 `k == 0 ⇒ 空`。
+- **带过滤的 k = 0 回全部命中**（S86）：`*_filtered` 的文本 / 短语 / 布尔 / 近邻 / 模糊 / 通配在 k = 0 时把 0 当成「不截断」。现在回空。
+- **分页 `k + offset` 回绕**（S86）：`bitcask_search_text_ex` / `bitcask_search_phrase_ex` / `bitcask_bool_search_ex`（及 `_filtered`）在
+  k = `SIZE_MAX`、offset ≥ 1 时回绕成小数——词袋回空、短语 / 布尔段错误。现在饱和。
+- **向量 / 混合检索 k 极大报 `BITCASK_ERR_IO`**（S86）：`reserve(k)` / `reserve(ef)` 抛 `length_error`（`"unexpected exception: vector::reserve"`）；
+  混合检索 `K' = max(k×4, 64)` 在 k ≥ 2^62 时回绕成 64。现在 k / ef 夹到索引规模（含软删，夹后 ef 仍 ≥ 规模、结果不变），K' 饱和。HNSW / IVF-RQ / DiskANN 同修。
+
+统一口径写进 `doc/api-c.md` §13.1：全部检索入口 k = 0 ⇒ `BITCASK_OK` + 空结果（参数错误照旧报），k 极大 ⇒ 与「k 足够大」同一结果。
+回归 `tests/s86_search_k_bounds_test.cpp`、`IvfPlugin.S86KBoundsOnSealedAndWindow`、C `test_search_k_bounds`。
+
+### 验证
+
+- GCC Release（LTO + `-Werror`）全量构建零告警；`ctest -j8` **1063 / 1063** 通过（含新增的 s86 用例 6 例、
+  `IvfPlugin.S86KBoundsOnSealedAndWindow` 与 C `test_search_k_bounds`；2 例 RSS 探针用例按设计 disabled）。
+- ASan / UBSan：s86 / c_api / ivf_plugin 相关用例全过，无报告。
 
 ---
 
@@ -3002,7 +3030,8 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
-[Unreleased]: https://github.com/davidalphafox/libbitcask/compare/15.1.0...HEAD
+[Unreleased]: https://github.com/davidalphafox/libbitcask/compare/15.1.1...HEAD
+[15.1.1]: https://github.com/davidalphafox/libbitcask/compare/15.1.0...15.1.1
 [15.1.0]: https://github.com/davidalphafox/libbitcask/compare/15.0.0...15.1.0
 [15.0.0]: https://github.com/davidalphafox/libbitcask/compare/14.0.0...15.0.0
 [14.0.0]: https://github.com/davidalphafox/libbitcask/compare/13.2.0...14.0.0

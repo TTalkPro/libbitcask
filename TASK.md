@@ -10,6 +10,71 @@
 
 ---
 
+## 🟢 S86 · 检索入口在边界 k 下统一口径：k = 0 ⇒ 空、k 极大不报错（2026-12-16 立项、同日完成，随 15.1.1 发版）
+
+> 来源：下游反馈 [`feedbacks/2026-12-16-search-fields-k0-segv.md`](feedbacks/2026-12-16-search-fields-k0-segv.md)
+>（keelson clj-bitcask D-68，15.1.0 `a4bffbf`；🔴 k = 0 时 `bitcask_search_fields_highlight` / 不带过滤的 `bitcask_search_fields_ex` 段错误）。
+> 病因（UBSan 栈 + 读代码）：top-k 内核的入堆口 `topk_offer`（`src/bm25/bm25_search_impl.hpp`）是「`heap.size() < k` 就收，否则与 `heap.top()` 比」——
+> k = 0 时第一支恒假，**对空堆取 `top()`**（空 vector `front()`，Release 段错误）。六个 top-k 内核（`score_bow_topk` / `search_wand_impl` /
+> `phrase_search_impl` / `bool_search_impl` / `bool_tree_impl` / `search_maxscore_impl`）进门都没有 k = 0 早退；`TextPlugin` 无过滤时
+> `initial_k_req` 把 k 原样当首轮候选数 ⇒ k = 0 进内核。`search_text` / `search_text_highlight` 走 `multi_segment_search`（自带 `k == 0` 早退）所以不崩。
+> 排查同族入口时另找到三处边界问题（见下表）：① 带过滤的 k = 0 首轮候选数是 `max(k×4, 64)`，不崩，但 `materialize_hits` 把 k = 0 当「不截断」⇒
+> **回全部命中**；② `_ex` 分页的 `k + offset` 回绕（k = SIZE_MAX、offset = 1 ⇒ 0）⇒ 短语 / 布尔段错误、词袋回空；③ 向量 / 混合 k 极大时
+> `reserve(ef)` / `hits.reserve(k)` 抛 `length_error` ⇒ C API `BITCASK_ERR_IO "unexpected exception: vector::reserve"`；混合检索 `K' = max(k×4, 64)`
+> 在 k ≥ 2^62 时回绕成 64。C API 的 k 是 `size_t`，「负数」只能是上层有符号数转过来的极大值，与 ③ 同一格。
+> 工作面：`src/bm25/bm25_search_impl.hpp`、`src/search/text_plugin.cpp`、`src/cask/cask_search.cpp`、`src/search/vector_plugin.cpp`、
+> `include/bitcask/detail/sealed_segment_vector_plugin.hpp`、`src/search/hybrid_searcher.cpp`、`doc/api-c.md`；
+> 测试 `tests/s86_search_k_bounds_test.cpp`（新）、`tests/c_api_test.c`、`tests/ivf_plugin_test.cpp`、`tests/CMakeLists.txt`。
+
+**口径**（全部检索入口：文本 / 短语 / 布尔（扁平、树形）/ 多字段 / 归属 / 逐字段片段 / BM25F / 近邻 / 模糊 / 通配 / 高亮（含冷读回）/ 向量 / 混合 /
+`rank_by_vector`，及其 `_filtered` / `_ex` / 批量变体）：
+
+- k = 0 ⇒ 空结果、`BITCASK_OK`，不论带不带过滤、`offset` 是多少；参数本身的错误（已关闭、向量维度不符、BM25F 字段表不合法）照旧报——k 不吞别的错；
+- k 极大 ⇒ 与「k 足够大」同一结果、不报错；分页 `k + offset` 饱和；向量 k / ef 夹到索引规模（夹后 ef 仍 ≥ 规模，探索面不变）。
+
+| 项 | 状态 |
+|---|---|
+| S86-1 内核：六个 top-k 内核进门 `if (k == 0) return {};`；`topk_offer` 注释写明 k = 0 不在热循环里处理 | ✅ |
+| S86-2 `TextPlugin` 公开检索入口（`search_text` / `search_phrase` / `search_near` / `search_fuzzy` / `bool_search` / `search_wildcard` / `search_fields_attributed`（`search_fields` 经它）/ `search_text_highlight`）进门 k = 0 ⇒ 空，不进内核、不进 `materialize_hits`（BM25F 早有） | ✅ |
+| S86-3 `Cask` 分页：`page_window(k, offset)`——k = 0 ⇒ 0，否则 `k + offset` 饱和；`search_text` / `search_phrase` / `bool_search` 三处 | ✅ |
+| S86-4 向量：`VectorPlugin::search`（HNSW）与 `SealedSegmentVectorPlugin::search`（IVF-RQ / DiskANN 共用）在参数校验之后把 k 夹到索引规模（含软删）、k = 0 ⇒ 空、ef 夹到 `max(规模, 64)`；`HybridSearcher` 的 K' 饱和（k = 0 不早退：两路照跑、维度不符照旧报，融合后截到 0） | ✅ |
+| S86-5 回归：C++ `tests/s86_search_k_bounds_test.cpp`（6 个：k = 0 全部入口 × 带不带过滤 × 封口前 / 后；k = SIZE_MAX 与 k = 1000 同结果（含 offset、ef = SIZE_MAX、混合 k = 2^62）× 封口前 / 后；k = 0 照报参数错误；倒排内核直接收 k = 0（WAND / MaxScore 两条））；`IvfPlugin.S86KBoundsOnSealedAndWindow`（封口段 + 窗口双路，k = 0 / k、ef = SIZE_MAX / ef = 2^32）；C API `test_search_k_bounds`（全部 C 入口 k = 0 × 带不带过滤 × 封口前 / 后，加 SIZE_MAX + offset、向量 k / ef 极大） | ✅ |
+| S86-6 `doc/api-c.md` §13.1「边界 k」、§13.12 分页饱和；反馈回填、README 表末列、CHANGELOG `[15.1.1]` | ✅ |
+
+**落地记录**：
+- 修前读数（15.1.0 代码 + 新用例）：
+  - gcc release：`SearchKBoundsTest` 两个 k = 0 用例与 `SearchKBoundsKernel` 进程 **SIGSEGV（exit 139）**；两个大 k 用例 `vector::reserve` 异常失败；
+    `KZeroStillReportsArgumentErrors` 修前就绿（守的是「修后别把错误吞掉」）。C API `bitcask_c_api_test` 跑到 `test_search_k_bounds` 段错误（exit 139）。
+  - ASan / UBSan：同上各用例在 `stl_vector.h:1226 front()` 报 `reference binding to null pointer`；`IvfPlugin.S86KBoundsOnSealedAndWindow` 抛
+    `vector::reserve`（它的 k = 0 断言修前就过：两路各自对 k = 0 回空）。
+  - 探针矩阵（每格一个进程，35 个 C 入口 × k ∈ {0, 1, 3, SIZE_MAX}）见下表「修前」列。
+- 修后：上述全绿；探针矩阵全部 `rc 0`、k = 0 一律 0 条、k = SIZE_MAX 与 k = 3（≥ 文档数）同条数；IVF-RQ / DiskANN 引擎下向量 / 混合各格同 HNSW。
+
+| 入口（C API） | k = 0 修前 | k = SIZE_MAX 修前 | 修后 |
+|---|---|---|---|
+| `search_text` / `_batch` / `_highlight` / `_highlight_ex(cold)` / `_ex(off=0)` | 空 | 全部 | 同修前 |
+| `search_text_filtered` / `_ex(filter)` | **全部命中**（3 / 3） | 全部 | k = 0 空 |
+| `search_text_ex(off=1)` | 空 | **空**（k + 1 回绕成 0） | k = MAX 回 2（全部去掉第 1 条） |
+| `search_phrase` / `bool_search` | **SIGSEGV** | 全部 | k = 0 空 |
+| `search_phrase_ex(off=1)` / `bool_search_ex(off=1)` | 空 | **SIGSEGV**（回绕成 0） | k = MAX 全部去掉第 1 条 |
+| `search_phrase_filtered` / `bool_search_filtered` | **全部命中** | 全部 | k = 0 空 |
+| `search_fields` / `_ex` / `_highlight` | **SIGSEGV** | 全部 | k = 0 空 |
+| `search_fields_filtered` / `_ex_filtered` / `_highlight(filter)` | 空 | 全部 | 同修前 |
+| `search_fields_bm25f`（带不带过滤） | 空 | 全部 | 同修前 |
+| `search_near` / `search_fuzzy` / `search_wildcard` | **SIGSEGV** | 全部 | k = 0 空 |
+| `search_near_filtered` / `search_fuzzy_filtered` / `search_wildcard_filtered` | **全部命中** | 全部 | k = 0 空 |
+| `search_vector` / `_filtered` / `_batch`（HNSW / IVF-RQ / DiskANN） | 空 | **`BITCASK_ERR_IO`**（`vector::reserve`） | k = MAX 全部 |
+| `search_hybrid` / `_filtered` / `_batch`（三引擎） | 空 | **`BITCASK_ERR_IO`** | k = MAX 全部 |
+| `vector_rank` | 空 | 全部 | 同修前 |
+
+- ABI：C API 零增删改；`Cask` / `TextPlugin` / 插件类布局不变；`include/bitcask/detail/sealed_segment_vector_plugin.hpp` 只改模板函数体。
+  可见行为变化：带过滤的 k = 0 由「全部命中」变为空；向量 / 混合 k 极大由报错变为返回全部；`_ex` 分页 k + offset 饱和。盘上格式不变。
+- 没做的：`materialize_hits` 仍把 k = 0 当「不截断」（内部约定，公开入口已在前面早退）；IVF / DiskANN 的 k 边界只在插件层（IVF）与 C 探针（两引擎）测过，
+  没进 Cask 级 gtest。
+- 验证：`build-gcc-release`（Release + LTO + `-Werror`）全量编译无告警，`ctest -j4` **1063 / 1063 通过**（2 个 Disabled 的 RSS 探针未跑，51 s；本轮没碰到 S53 `HighlightColdTest` 的既有偶发）；`build-asan`（clang Debug + ASan / UBSan，`detect_leaks=1`）与检索相关的 18 个测试可执行（s86 / c_api / ivf_plugin / diskann_plugin / vector_plugin / inverted / text_plugin / searcher / search_layer / search_fields_scoring / s60_s61 / s82 / s83 / meta_filter_query / search_highlight_cold / segment_v2 / fuzzy / wildcard）共 289 个用例 + C API smoke 全绿，无 sanitizer 报告。
+
+---
+
 ## 🟢 S85 · 写锁 / merge 锁：锁文件一出现就带 pid，并发打开不再双持有（2026-12-15 立项、同日完成，随 15.1.0 发版）
 
 > 来源：下游反馈 [`feedbacks/2026-12-03-writer-lock-empty-file-taken-as-stale-double-acquire.md`](feedbacks/2026-12-03-writer-lock-empty-file-taken-as-stale-double-acquire.md)

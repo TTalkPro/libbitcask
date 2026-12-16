@@ -656,6 +656,7 @@ void TextPlugin::maybe_auto_compact() {
 
 // D2：bm25 结果集 → SearchHit 物化骨架。filter 非空时按 meta_blob 后过滤；
 // k>0 时截断。S27-3 Slice B2a：加全局 is_live 兜底（段级 is_live 不知道宿主墓碑）。
+// k = 0 = 不截断：公开入口在 S86 起已先把 k = 0 早退成空，此前带过滤的 k = 0 会走到这里、回全部命中。
 std::vector<SearchHit> TextPlugin::materialize_hits(
     const std::vector<bm25::SearchResult>& results,
     const bm25::DocTable& doc_table,
@@ -773,6 +774,7 @@ std::expected<std::vector<SearchHit>, SearchError>
 TextPlugin::search_text(std::string_view query, std::size_t k,
                          const bm25::Bm25Params* params_override,
                          const meta::MetaFilter* filter) const {
+    if (k == 0) return std::vector<SearchHit>{};  // S86：k = 0 ⇒ 空，不进内核
     // S10-A1:缓存检查前置以跳过 ~20µs NLP analyze（详见 TASK.md）。
     // 安全前提:CacheKey 仅依赖 (query_type, query, k_req),不依赖 analyze 结果。
     if (query.empty()) return std::vector<SearchHit>{};
@@ -830,6 +832,7 @@ std::expected<std::vector<SearchHit>, SearchError>
 TextPlugin::search_phrase(std::string_view query, std::size_t k,
                            const bm25::Bm25Params* params_override,
                            const meta::MetaFilter* filter) const {
+    if (k == 0) return std::vector<SearchHit>{};  // S86：k = 0 ⇒ 空，不进内核
     // S10-A1:缓存检查前置（同 search_text）。
     if (query.empty()) return std::vector<SearchHit>{};
 
@@ -876,6 +879,7 @@ std::expected<std::vector<SearchHit>, SearchError>
 TextPlugin::search_near(std::string_view query, std::uint32_t slop, std::size_t k,
                          const bm25::Bm25Params* params_override,
                          const meta::MetaFilter* filter) const {
+    if (k == 0) return std::vector<SearchHit>{};  // S86：k = 0 ⇒ 空，不进内核
     // 近邻依赖查询词序——用 analyze_with_positions 还原（D2 helper，同 phrase）。
     const auto terms = ordered_query_terms(query);
     if (terms.empty()) return std::vector<SearchHit>{};
@@ -904,6 +908,7 @@ std::expected<std::vector<SearchHit>, SearchError>
 TextPlugin::search_fuzzy(std::string_view query, std::size_t k, std::uint32_t max_edit_distance,
                           const bm25::Bm25Params* params_override,
                           const meta::MetaFilter* filter) const {
+    if (k == 0) return std::vector<SearchHit>{};  // S86：k = 0 ⇒ 空，不进内核
     auto term_freqs = analyzer_->analyze(query);
     if (term_freqs.empty()) return std::vector<SearchHit>{};
 
@@ -938,6 +943,7 @@ std::expected<std::vector<SearchHit>, SearchError>
 TextPlugin::bool_search(std::string_view query, std::size_t k,
                          const bm25::Bm25Params* params_override,
                          const meta::MetaFilter* filter) const {
+    if (k == 0) return std::vector<SearchHit>{};  // S86：k = 0 ⇒ 空，不进内核
     // S10-A1:缓存检查前置（同 search_text）。
     if (query.empty()) return std::vector<SearchHit>{};
 
@@ -1056,6 +1062,7 @@ std::expected<std::vector<SearchHit>, SearchError>
 TextPlugin::search_wildcard(std::string_view pattern, std::size_t k,
                              const bm25::Bm25Params* params_override,
                              const meta::MetaFilter* filter) const {
+    if (k == 0) return std::vector<SearchHit>{};  // S86：k = 0 ⇒ 空，不进内核
     const std::string pat(pattern);
     auto fetch = [&](std::size_t k_req) -> FetchOut {
         std::vector<bm25::SearchResult> results;
@@ -1093,6 +1100,7 @@ std::expected<std::vector<search::SearchFieldHit>, SearchError>
 TextPlugin::search_fields_attributed(std::string_view query, std::size_t k,
                                      const bm25::Bm25Params* params_override,
                                      const meta::MetaFilter* filter) const {
+    if (k == 0) return std::vector<search::SearchFieldHit>{};  // S86：k = 0 ⇒ 空，不进内核
     auto qnode = bitcask::bm25::parse_query(query);
 
     std::vector<const bm25::QueryNode*> leaves;
@@ -1439,6 +1447,7 @@ TextPlugin::search_fields_bm25f(std::string_view query,
 std::expected<std::vector<SearchHitEx>, SearchError>
 TextPlugin::search_text_highlight(std::string_view query, std::size_t k,
                                    const HighlightOptions& opts) const {
+    if (k == 0) return std::vector<SearchHitEx>{};  // S86：k = 0 ⇒ 空，不进内核
     auto term_freqs = analyzer_->analyze(query);
     if (term_freqs.empty()) return std::vector<SearchHitEx>{};
 

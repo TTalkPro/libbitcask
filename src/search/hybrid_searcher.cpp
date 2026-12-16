@@ -4,6 +4,7 @@
 #include "bitcask/hybrid_searcher.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <unordered_map>
 #include <utility>
 
@@ -17,7 +18,10 @@ HybridSearcher::search(std::string_view text_query,
     if (text_query.empty() && vec_query.empty()) {
         return std::unexpected(SearchError::kEmptyHybridQuery);
     }
-    const std::size_t kp = std::max<std::size_t>(k * 4, 64);  // K'
+    // S86：K' = max(k×4, 64) 饱和——此前 k ≥ 2^62 时 k×4 回绕（2^62 × 4 ≡ 0 ⇒ K' = 64），大 k 反而
+    // 只融合前 64 条。k = 0 不早退：两路照跑（维度不符等参数错误照旧报），融合后截到 0 条。
+    constexpr std::size_t kMaxK = std::numeric_limits<std::size_t>::max();
+    const std::size_t kp = std::max<std::size_t>(k > kMaxK / 4 ? kMaxK : k * 4, 64);  // K'
 
     // V5:filter 独立走两条路(text 后过滤 + vec 折 live callback)——只有
     // 同时通过两路 filter 的文档才进 RRF 融合,符合「filter 收紧 live」语义。
