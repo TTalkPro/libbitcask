@@ -218,6 +218,19 @@ std::size_t VectorPlugin::size() const {
     return hnsw ? hnsw->size() : 0;
 }
 
+VectorNodeStats VectorPlugin::node_stats() const {
+    VectorNodeStats st;
+    auto hnsw = hnsw_.load(std::memory_order_acquire);
+    if (!hnsw) return st;
+    // 节点 id 0..size-1 的 ord 在 count_ 发布前已写好（search 同一读法）。
+    const auto n = static_cast<std::uint32_t>(hnsw->size());
+    st.total_nodes = n;
+    st.live_nodes = count_live_ords(docs_, n, [&hnsw](std::uint64_t id) {
+        return hnsw->node_ord(static_cast<std::uint32_t>(id));
+    });
+    return st;
+}
+
 void VectorPlugin::serialize_delta_log(std::vector<std::byte>& out) const {
     delta_.serialize(config_.dim, out);  // S32-M0b：格式单一真源
 }

@@ -1820,6 +1820,124 @@ BITCASK_API bitcask_error_t bitcask_checkpoint(bitcask_t* cask,
     });
 }
 
+// S88：一次调用的压缩。
+BITCASK_API void bitcask_compact_options_init(bitcask_compact_options_t* opts) {
+    if (!opts) return;
+    const bitcask::CompactOptions d{};
+    opts->struct_size        = sizeof(bitcask_compact_options_t);
+    opts->flags              = 0;
+    opts->segment_dead_ratio = d.segment_dead_ratio;
+    opts->vector_dead_ratio  = d.vector_dead_ratio;
+}
+
+BITCASK_API void bitcask_compact_report_init(bitcask_compact_report_t* report) {
+    if (!report) return;
+    std::memset(report, 0, sizeof(*report));
+    report->struct_size = sizeof(bitcask_compact_report_t);
+}
+
+BITCASK_API bitcask_error_t bitcask_compact(bitcask_t* cask,
+                                            const bitcask_compact_options_t* opts,
+                                            bitcask_compact_report_t* report,
+                                            bitcask_fault_t* fault) {
+    // S13-M2：extern "C" 异常隔离
+    return guarded(fault, [&]() -> bitcask_error_t {
+    if (!cask) return BITCASK_ERR_INVALID_OPTION;
+    const auto bad = [&](const char* msg) {
+        if (fault) {
+            fault->code = BITCASK_ERR_INVALID_OPTION;
+            fault->errnum = 0;
+            snprintf(fault->detail, BITCASK_DETAIL_MAX, "compact: %s", msg);
+        }
+        return BITCASK_ERR_INVALID_OPTION;
+    };
+    constexpr uint32_t kKnownFlags = BITCASK_COMPACT_ALL_FILES |
+                                     BITCASK_COMPACT_KEEP_ACTIVE |
+                                     BITCASK_COMPACT_SKIP_SEGMENTS |
+                                     BITCASK_COMPACT_SKIP_VECTORS;
+    bitcask::CompactOptions co;
+    if (opts) {
+        // 按 struct_size 读前缀（同 bitcask_open_tuning_t）：连 flags 都没覆盖到 = 没经 init。
+        constexpr std::size_t kNeedFlags =
+            offsetof(bitcask_compact_options_t, flags) + sizeof(opts->flags);
+        constexpr std::size_t kNeedRatio =
+            offsetof(bitcask_compact_options_t, segment_dead_ratio) +
+            sizeof(opts->segment_dead_ratio);
+        constexpr std::size_t kNeedVecRatio =
+            offsetof(bitcask_compact_options_t, vector_dead_ratio) +
+            sizeof(opts->vector_dead_ratio);
+        if (opts->struct_size < kNeedFlags) {
+            return bad("options struct_size too small (call bitcask_compact_options_init first)");
+        }
+        if ((opts->flags & ~kKnownFlags) != 0) return bad("unknown flag bits");
+        if (opts->flags & BITCASK_COMPACT_ALL_FILES) {
+            co.files = bitcask::CompactOptions::FileSelection::kAll;
+        }
+        co.seal_active = (opts->flags & BITCASK_COMPACT_KEEP_ACTIVE) == 0;
+        co.reclaim_segments = (opts->flags & BITCASK_COMPACT_SKIP_SEGMENTS) == 0;
+        co.reclaim_vectors = (opts->flags & BITCASK_COMPACT_SKIP_VECTORS) == 0;
+        if (opts->struct_size >= kNeedRatio) {
+            co.segment_dead_ratio = opts->segment_dead_ratio;
+        }
+        if (opts->struct_size >= kNeedVecRatio) {
+            co.vector_dead_ratio = opts->vector_dead_ratio;
+        }
+    }
+    if (report) {
+        constexpr std::size_t kNeedReport =
+            offsetof(bitcask_compact_report_t, data_files_before) +
+            sizeof(report->data_files_before);
+        if (report->struct_size < kNeedReport) {
+            return bad("report struct_size too small (call bitcask_compact_report_init first)");
+        }
+    }
+    auto result = as_cpp_cask(cask)->compact(co);
+    if (!result) {
+        to_c_error(result.error(), fault);
+        return to_c_error_kind(result.error().kind);
+    }
+    if (report) {
+        bitcask_compact_report_t r;
+        std::memset(&r, 0, sizeof(r));
+        const auto& c = *result;
+        r.data_files_before    = c.data_files_before;
+        r.data_files_after     = c.data_files_after;
+        r.data_bytes_before    = c.data_bytes_before;
+        r.data_bytes_after     = c.data_bytes_after;
+        r.files_merged         = c.files_merged;
+        r.files_removed        = c.files_removed;
+        r.merge_records_kept   = c.merge.records_kept;
+        r.merge_bytes_written  = c.merge.bytes_written;
+        r.active_sealed        = c.active_sealed ? 1 : 0;
+        r.segments_before      = c.segments_before;
+        r.segments_after       = c.segments_after;
+        r.segment_bytes_before = c.segment_bytes_before;
+        r.segment_bytes_after  = c.segment_bytes_after;
+        r.segments_reclaimed   = c.segments_reclaimed;
+        r.segments_written     = c.segments_written;
+        r.segment_docs_dropped = c.segment_docs_dropped;
+        r.total_bytes_before   = c.total_bytes_before;
+        r.total_bytes_after    = c.total_bytes_after;
+        r.vector_rebuild       = static_cast<int>(c.vector_rebuild);
+        r.vector_nodes_before  = c.vector_nodes_before;
+        r.vector_live_before   = c.vector_live_before;
+        r.vector_nodes_after   = c.vector_nodes_after;
+        r.vector_live_after    = c.vector_live_after;
+        r.vector_nodes_dropped = c.vector_nodes_dropped;
+        r.vector_bytes_before  = c.vector_bytes_before;
+        r.vector_bytes_after   = c.vector_bytes_after;
+        // 只写调用方认得的前缀（struct_size 本身不动）。
+        const std::size_t n = std::min(report->struct_size, sizeof(r));
+        constexpr std::size_t kHead = sizeof(r.struct_size);
+        if (n > kHead) {
+            std::memcpy(reinterpret_cast<char*>(report) + kHead,
+                        reinterpret_cast<const char*>(&r) + kHead, n - kHead);
+        }
+    }
+    return BITCASK_OK;
+    });
+}
+
 BITCASK_API int bitcask_is_empty(bitcask_t* cask) {
     // S13-M2：extern "C" 异常隔离
     try {

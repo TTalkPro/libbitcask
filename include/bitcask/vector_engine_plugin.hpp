@@ -14,16 +14,51 @@
 
 #pragma once
 
+#include "bitcask/live_checker.hpp"
 #include "bitcask/meta_filter.hpp"
 #include "bitcask/plugin_api.hpp"
 #include "bitcask/search_types.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <span>
 #include <vector>
 
 namespace bitcask::vec {
+
+// S88：向量索引条目统计（Cask::vector_stats / compact 的向量回收判据）。各引擎以**非虚**成员
+// node_stats() 提供（本基类不加虚函数——宿主按 meta.vector_engine 分发到具体类型）。
+struct VectorNodeStats {
+    std::uint64_t total_nodes = 0;  // 索引里的向量条目（含软删死节点：已删 / 被覆盖写的旧版本）
+    std::uint64_t live_nodes  = 0;  // 其中 ord 仍存活（DocTable::is_live）的
+};
+
+// S88：Cask::compact 向量回收的缺省死节点阈值——死节点占比 ≥ 此值（且至少一个死）即重建
+// （与 bm25 段的 kDefaultSegmentReclaimDeadRatio 同值）。
+inline constexpr double kDefaultVectorReclaimDeadRatio = 0.2;
+
+// S88：数 n 个条目里 ord 存活的个数（ord_at(i) 给第 i 个条目的 ord）。批量 fill_is_live——
+// 一批一次虚调用 / 一把锁（同 search 的批量过滤）。
+template <typename OrdAt>
+[[nodiscard]] std::uint64_t count_live_ords(const bm25::LiveChecker& live,
+                                            std::uint64_t n, OrdAt&& ord_at) {
+    constexpr std::size_t kBatch = 1024;
+    std::array<std::uint64_t, kBatch> ords{};
+    std::array<char, kBatch> out{};
+    std::uint64_t alive = 0;
+    for (std::uint64_t i = 0; i < n;) {
+        const auto m = static_cast<std::size_t>(
+            n - i < kBatch ? n - i : static_cast<std::uint64_t>(kBatch));
+        for (std::size_t j = 0; j < m; ++j) ords[j] = ord_at(i + j);
+        live.fill_is_live(std::span<const std::uint64_t>(ords.data(), m),
+                          std::span<char>(out.data(), m));
+        for (std::size_t j = 0; j < m; ++j) alive += out[j] != 0 ? 1u : 0u;
+        i += m;
+    }
+    return alive;
+}
 
 class VectorEnginePlugin : public plugin::CaskPlugin {
 public:
@@ -59,6 +94,9 @@ public:
            const meta::MetaFilter* filter) const = 0;
 
     // merge 收尾清死（单写者上下文;实现可 no-op 若清死延迟到下次 base）。
+    // S88：Cask::compact 的向量回收（死节点占比达阈值）同样调它——在 checkpoint 的独占闭包里、
+    // 成对保存之前，故同一次保存即走 base（HNSW：clone_live 换图；IVF / DiskANN：置 rebase，
+    // base 只收活条目重建封口段）。
     virtual void rebuild() = 0;
 
     // 索引规模（观测用;含软删）。

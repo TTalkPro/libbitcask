@@ -537,4 +537,49 @@ BITCASK_API bitcask_error_t bitcask_term_stats(bitcask_t* cask, const char* fiel
     });
 }
 
+// S88：bm25 段统计。
+BITCASK_API void bitcask_segment_stats_free(bitcask_segment_stats_t* stats) {
+    if (!stats) return;
+    std::free(stats->segments);
+    std::free(stats);
+}
+
+BITCASK_API bitcask_error_t bitcask_segment_stats(bitcask_t* cask,
+                                                  bitcask_segment_stats_t** out,
+                                                  bitcask_fault_t* fault) {
+    return guarded(fault, [&]() -> bitcask_error_t {
+    if (!cask || !out) return BITCASK_ERR_INVALID_OPTION;
+    *out = nullptr;
+    auto res = as_cpp_cask(cask)->segment_stats();
+    if (!res) {
+        to_c_error(res.error(), fault);
+        return to_c_error_kind(res.error().kind);
+    }
+    auto* r = static_cast<bitcask_segment_stats_t*>(
+        std::calloc(1, sizeof(bitcask_segment_stats_t)));
+    if (!r) { set_oom_fault(fault); return BITCASK_ERR_IO; }
+    r->struct_size = sizeof(bitcask_segment_stats_t);
+    r->count = res->size();
+    if (!res->empty()) {
+        r->segments = static_cast<bitcask_segment_stat_t*>(
+            std::malloc(res->size() * sizeof(bitcask_segment_stat_t)));
+        if (!r->segments) {
+            std::free(r);
+            set_oom_fault(fault);
+            return BITCASK_ERR_IO;
+        }
+        for (std::size_t i = 0; i < res->size(); ++i) {
+            const auto& st = (*res)[i];
+            r->segments[i] = bitcask_segment_stat_t{st.seg_id, st.doc_count,
+                                                    st.live_docs, st.bytes};
+            r->total_docs += st.doc_count;
+            r->live_docs += st.live_docs;
+            r->bytes += st.bytes;
+        }
+    }
+    *out = r;
+    return BITCASK_OK;
+    });
+}
+
 }  // extern "C"

@@ -10,6 +10,90 @@
 
 ---
 
+## 🟢 S88 · 一次调用的压缩 compact + 可配阈值的 bm25 段回收 + 段统计（2026-12-27 立项、同日编码完成，随 15.2.0 发版）
+
+> 来源：下游反馈 [`feedbacks/2026-12-28-no-auto-compaction-truth-store-grows-segments-reclaim-gated.md`](feedbacks/2026-12-28-no-auto-compaction-truth-store-grows-segments-reclaim-gated.md)
+>（锦书 🟠：真相库纯 KV 盘上 142.2 MiB、活数据 22.9 MiB；检索库 bm25 段死 43% 一个月没回收，强制 merge 后 bm25_segments 一字节没少）。
+> 病因：① 库不自动 merge，下游要自己编排 `close_write_file` → `needs_merge` → `merge` → `checkpoint`，active 不进候选、退休文件到下一落点才删；
+> ② 段回收只挂在 checkpoint 静止点（`maybe_merge_segments`），判据写死 `live * 2 <= doc_count`、每次至多一组，不写的库不 flush ⇒ 永不回收；
+> `Cask::merge` 只重写 data 文件，merge 收尾的 `TextPlugin::compact` 对 mmap 段是空操作（只摘全死段）。
+> 工作面：`include/bitcask/cask.hpp`、`src/cask/cask.cpp`、`include/bitcask/text_plugin.hpp`、`src/search/text_plugin.cpp`、`include/bitcask/segment_set.hpp`、
+> `c_api/bitcask_kv.{h,cpp}`、`c_api/bitcask_text.{h,cpp}`；测试 `tests/s88_compact_test.cpp`（新）、`tests/c_api_test.c`、`tests/CMakeLists.txt`；
+> 文档 `doc/merge-policy-zh.md`、`doc/api-c.md`、`doc/api-cpp.md`。
+
+**设计取舍**：
+- **接口形状**：C++ `Cask::compact(const CompactOptions&) → expected<CompactReport>`、`Cask::segment_stats()`；C `bitcask_compact(cask, opts, report, fault)`
+  （选项 / 回报都走 `struct_size` 前缀纪律，同 `bitcask_open_tuning_t`）、`bitcask_segment_stats` / `_free`（库分配，同 `bitcask_term_stats`）。
+  阈值放进 compact 选项而不是 `TextPluginConfig` / `CaskOptions`——后两者加字段 = 改公开结构布局 = C++ ABI 破坏。
+- **安全点**：段回收在 `checkpoint_locked` 的独占闭包里、成对保存**之前**执行——就是 checkpoint 封口 / `maybe_merge_segments` 所在的同一个
+  `run_exclusive`（本库暂停应用，无并发 on_put / on_delete），换入复用 `maybe_merge_segments` 的路径（提出 `merge_segment_group`）。清单随同一次
+  `save_component_base` 提交、输入段文件随之删除；崩溃语义与 `maybe_merge_segments` 相同（回退合并前、输出成孤儿）。查询并发经 snapshot + pin。
+- **封口 active 不放写锁**：与 `close_write_file` 同样落盘换下，但保留 `write.lock`（compact 之后别的进程不该趁机成写者）；下次写入
+  `ensure_active_writer` 见锁在、active 空 ⇒ 直接建新文件。active 为空不封口（不留空文件）。
+- **退休文件当场删**：放在 checkpoint 之后；与「merge 后调 checkpoint」入口排水同一处境（在途 get 有 S13-F5 重查重试，迭代器 pin fd）。
+- **merge_only 旁车**：只做选文件 merge + 删退休文件——不封口（没有 active）、不碰段、不写 checkpoint（S58：旁车不拥有检索索引，写 ckpt 会覆盖写者的）。
+- **并发契约**：compact 算一次 merge（同一目录同时只许一次 merge / compact，含旁车）；不加新互斥量（加数据成员 = 改 `Cask` 布局）。
+- **缺省值**：compact 段阈值 0.2（同 merge 收尾死 posting 压实的 `kMergeCompactDeadRatio`）；checkpoint 静止点判据不动（行为缺省不变）。
+
+| 项 | 状态 |
+|---|---|
+| S88-1 `TextPlugin::reclaim_segments(min_dead_ratio)`：① 全死段摘除；② 死文档占比 ≥ 阈值（且 ≥ 1 篇死）的段每 `merge_fan_in`（0 ⇒ 8）个一组重写，循环到没有够格段；`maybe_merge_segments` 尾部提出 `merge_segment_group` 共用 | ✅ |
+| S88-2 `TextPlugin::segment_stats()` + `SegmentSet::snapshot_entries()`（shared 锁下成对快照）；`Cask::segment_stats()`（无索引 ⇒ `kNoIndex`） | ✅ |
+| S88-3 `Cask::checkpoint()` 主体提出 `checkpoint_locked(in_exclusive)`（行为不变）；`Cask::compact`：量前 → 封口 active → 选文件（`kPolicy` / `kAll`，同 needs_merge 的排除规则）→ `merge(files)` → `checkpoint_locked(reclaim)` → 排水退休文件（计数）→ 量后 | ✅ |
+| S88-4 C API：`bitcask_compact` / `bitcask_compact_options_init` / `bitcask_compact_report_init`、`BITCASK_COMPACT_ALL_FILES / KEEP_ACTIVE / SKIP_SEGMENTS`；`bitcask_segment_stats` / `_free` | ✅ |
+| S88-5 测试：`tests/s88_compact_test.cpp` 7 例 + C `test_compact`（见落地记录） | ✅ |
+| S88-6 文档：`merge-policy-zh.md` §1.1 / §1.2（compact 步骤、KV merge 不碰段、两处段回收的判据 / 频度 / 触发条件）、`api-c.md` §12.5d / §13.14b / §15、`api-cpp.md` §5.7 / §11.2；反馈回填、README 表末列、CHANGELOG `[Unreleased]` | ✅ |
+| S88-7 向量回收（2026-12-27 追加）：`CompactOptions::reclaim_vectors` / `vector_dead_ratio`（缺省 0.2，[0, 1]）；compact 第 ② 步没 merge 时，在 checkpoint 同一独占闭包里（段回收之后、成对保存之前）按死节点占比调 `VectorEnginePlugin::rebuild()`，同一次保存走 base；② 已 merge ⇒ 回报 `kMerge`、不重复 | ✅ |
+| S88-8 向量统计：`vec::VectorNodeStats` + 非虚 `VectorPlugin::node_stats()` / `SealedSegmentVectorPlugin::node_stats()`（批量 `fill_is_live`，`vec::count_live_ords`）；`Cask::vector_stats()`（宿主按 `meta.vector_engine` 分发，`VectorEnginePlugin` 不加虚函数）；C `bitcask_vector_stats` / `_init` | ✅ |
+| S88-9 回报 / C 面：`CompactReport::vector_rebuild`（kNone / kMerge / kRatio）+ 前后节点 / 存活 / 字节 + `vector_nodes_dropped`；C 选项末尾 `vector_dead_ratio`、`BITCASK_COMPACT_SKIP_VECTORS`（0x8）、回报末尾 8 个字段 + `BITCASK_COMPACT_VECTOR_REBUILD_*` | ✅ |
+| S88-10 测试 `tests/s88_vector_reclaim_test.cpp`（新，7 例）+ C `test_compact_vectors`；文档 `merge-policy-zh.md` §1.3（新）、`hnsw-lifecycle-zh.md` §2.4.1（新）、`api-c.md` §12.5d / §14.8（新）、`api-cpp.md` §5.7 | ✅ |
+
+**落地记录**：
+- 修前（15.1.2）：没有一次调用的入口；`merge()` 后 bm25 段原封不动（新用例 `DeadSegmentReclaimedWithoutFurtherWrites` 钉住「merge 不回收段」这一点，修后照旧成立）；
+  死 45% 的段 checkpoint 不选（live 55 > 100 / 2），不写的库永远停在那里。
+- 修后：纯 KV 200 key × 500 B 覆盖写 20 轮（盘上 > 1.8 MB、十几个文件）→ 一次 `compact` 回到 < 活数据 × 1.3，被并文件当场不在盘上；
+  检索库死 45% 的段经缺省 0.2 回收，`segment_docs_dropped == 45`，检索结果逐条不变，回收后覆盖写 / 删除定位正确，重开一致；
+  并发用例（2 写者 × ≥ 2500 次覆盖写 / 删除 + 2 查询线程，期间 8 次 compact，release 一轮约 8 次段回收、78 个 data 文件被并）结束后每个 key 的最终版本可检索、旧版本检索不到。
+- ABI：C API 只追加（5 个函数、4 个结构、3 个宏）；C++ 只新增结构 / 常量 / 非虚成员函数（`Cask::compact` / `segment_stats` / 私有 `checkpoint_locked`、
+  `TextPlugin::reclaim_segments` / `segment_stats` / 私有 `merge_segment_group`、inline `SegmentSet::snapshot_entries`），无数据成员、无虚函数变化 ⇒ 类布局不变。盘上格式不变。
+- 验证：`build-gcc-release`（Release + LTO + `-Werror`）全量编译零告警，`ctest -j6` **1072 / 1072 通过**（2 个 Disabled 的 RSS 探针未跑；+7 = 新用例）；
+  `build-asan`（`detect_leaks=1`）改动相关 13 个测试可执行（s88_compact / checkpoint_recovery / crash_recovery / index_crash_recovery / merge_concurrent_writer /
+  s57_feedback / s81_cache_rebase / s82_segment_global_stats / search_layer / segment_v2 / text_plugin / c_api_shutdown + C API smoke）共 135 例 + C smoke 全绿，无报告；
+  `build-tsan`（项目 `cmake/tsan.supp`）：`s88_compact`（`ConcurrentWithWritersAndQueries` / `DeadSegmentReclaimedWithoutFurtherWrites` 各 `--gtest_repeat=3`）、
+  merge_concurrent_writer / checkpoint_recovery / text_plugin / C API smoke 全绿无报告（不带 supp 时 `text_plugin_test.SegmentLifecycleVsQueryStress` 报一处 TBB
+  `concurrent_hash_map` 惰性 rehash 与封口遍历的竞态——既有、在 `race:*tbb*` 抑制里，与本次无关）。
+- 没做的：库仍不在后台自动压缩（触发时机交给下游）；checkpoint 静止点的判据（live ≤ 1/2、每次一组）没改成可配——要配就得动 `TextPluginConfig`（C++ ABI）；
+  compact 不加库内互斥（加成员 = 改 `Cask` 布局），并发 merge / compact 仍是调用方约束。
+
+**向量回收（S88-7 ～ S88-10，2026-12-27 追加）**：
+- 缺口：向量死节点（已删 / 被覆盖写的旧版本）只在 KV merge 提交时随 `on_merge_commit` → `run_serialized(rebuild)` 清掉；compact 第 ② 步 KV 策略选不中文件
+  ⇒ 不 merge ⇒ 不重建。HNSW 的 base 原样序列化整张图（含死节点），所以盘上 `vec.vec` / `vec.qc8` / `vec.ckpt` 永远按全部节点；IVF / DiskANN 的任何一次 base
+  本就只收活条目（死条目最多活到下一次 base），`rebuild()` 只是置 rebase。
+- 取舍：阈值单独一个 `vector_dead_ratio`（缺省 0.2，同段阈值）——与段阈值共用会让两种代价迥异的重建绑在一起；跳过位 `SKIP_VECTORS` 对称于 `SKIP_SEGMENTS`。
+  **安全点**：重建放在 `checkpoint_locked` 的同一个独占闭包里（段回收之后、`save_search_ckpt_paired` 之前）——维护线程独占、本库暂停应用，比 merge 收尾的
+  `run_serialized`（reducer 静止点）同等或更强；查询经 `hnsw_` / `sealed_` 快照并发。随后同一次保存里插件自身 `rebase_needed_`（rebuild 置位）让向量组件走 base，
+  不依赖宿主的全局 rebase。② 已 merge 过（`on_merge_commit` 已投递、FIFO 先于该闭包）⇒ 不判阈值，回报 `kMerge`、`vector_nodes_dropped` 取 merge 前快照。
+  死节点数在闭包内量（`node_stats`：图节点 / 段记录 + 窗口节点的 ord 批量 `fill_is_live`），重建清掉的就是这些。统计不加虚函数：`VectorEnginePlugin` 布局 /
+  vtable 不动，宿主按 `meta.vector_engine` static_cast 到具体类型调非虚 `node_stats()`（与工厂同一分发）。字节按文件名前缀量（`vec.` / `ivf.` / `diskann.`）。
+- 落地：KV 碎片阈值拉满（`frag_merge_trigger = frag_threshold = 100`、small_file 关）使策略选不中文件；HNSW dim 128、200 篇 → 覆盖写 120 + 删 20（图 320 节点、
+  死 140 ≈ 44%）→ `compact()`：`files_merged == 0`、`kRatio`、`vector_nodes_dropped == 140`、节点 320 → 180、`vec.vec` 缩小、`.d` 链坍缩、向量组件总字节缩小；12 个
+  查询的 top-10 key 集合（ef 2000）与回收前逐个相同，重开后节点数仍 180、top-k 相同；阈值 0.5 / 1 / 跳过位不动，0.4 重建；`kAll` 时回报 `kMerge` 不重复；IVF /
+  DiskANN 同一构造 `kRatio`、320 → 180、top-k 与重开一致；2 写者（覆盖写 / 删，dim 16）+ 2 向量查询线程与 ≥ 4 次 compact（阈值 0）重叠后每个 key 最终版本
+  自检索 top-1 是自己、已删的取不到、`live_nodes` = 存活 key 数，静止后一次 compact 清光死节点，重开一致。C `test_compact_vectors`：KEEP_ACTIVE 使 ② 无可并文件，
+  阈值 0.5 / SKIP_VECTORS 不动、只认得到 `segment_dead_ratio` 的旧选项前缀取缺省 0.2 照样重建、旧回报前缀不被写、`bitcask_vector_stats` 前后与重开一致。
+- 发现：dim 很小时（16）图邻接（每节点 ~33 个 u32）压过向量 payload，加上 `vec.ckpt.prev` 留着上一代图，重建当次向量组件**总字节可能不降反升**（实测 dim 16：
+  54.9 KB → 64.1 KB），`vec.vec` 本身照样缩小；dim ≥ 100 时总字节当次即降。已写进 `merge-policy-zh.md` §1.3。
+- ABI：C API 只追加（`bitcask_vector_stats` / `_init`、`bitcask_vector_stats_t`、宏 `BITCASK_COMPACT_SKIP_VECTORS` / `BITCASK_COMPACT_VECTOR_REBUILD_*`；两个 S88 新结构
+  末尾追加字段）；C++ 新增 `VectorStats` / `vec::VectorNodeStats` / 常量 / 模板助手 / 非虚成员函数，无数据成员、无虚函数变化。盘上格式不变。
+- 验证：`build-gcc-release` 全量零告警，`ctest -j6` **1079 / 1079 通过**（+7 = `s88_vector_reclaim_test`；2 个 Disabled RSS 探针未跑）；C `test_compact` / `test_compact_vectors` 过；
+  `build-asan`（`detect_leaks=1`）：s88_vector_reclaim / s88_compact / vector_plugin / ivf_plugin / diskann_plugin / vector_key_persist / merge_concurrent_writer /
+  checkpoint_recovery 共 45 例 + C API smoke 全绿无报告；`build-tsan`（`cmake/tsan.supp`）：s88_vector_reclaim（`--gtest_repeat=2`）/ s88_compact / vector_plugin /
+  ivf_plugin / diskann_plugin / C API smoke 无报告。
+- 遗留：merge-only 旁车不碰向量（与段回收一致；向量索引归写者）；`kMerge` 路径的 `vector_nodes_dropped` 是 merge 前一刻的快照（并发删写时近似）；`.prev`
+  一代滞后是 checkpoint 的崩溃回退设计，没为 compact 特殊处理；HNSW 重建在独占闭包里跑，期间本库写入的应用暂停（与 merge 收尾的重建同代价，大图要放在空闲时调）。
+
+---
+
 ## 🟢 S87 · 库内读路径的 fd 原子带 CLOEXEC：std::ifstream 退场、io 打开漏 kCloseOnExec 补齐（2026-12-16 立项、同日完成，随 15.1.2 发版）
 
 > 来源：下游反馈 [`feedbacks/2026-12-16-transient-read-opens-missing-cloexec.md`](feedbacks/2026-12-16-transient-read-opens-missing-cloexec.md)

@@ -162,6 +162,8 @@ public:
     // 观测（测试用）。
     [[nodiscard]] std::size_t sealed_size() const;
     [[nodiscard]] std::size_t window_size() const;
+    // S88：封口段 + 内存窗口的条目数与其中存活的（非虚；任意线程可调，并发写入时近似）。
+    [[nodiscard]] VectorNodeStats node_stats() const;
 
 protected:
     // ---- 纯虚 hook：派生类按引擎语义实现 ----
@@ -411,6 +413,8 @@ SealedSegmentVectorPlugin<SealedT>::search(std::span<const float> query,
     return hits;
 }
 
+// 清死延迟到下一次 base：save_component_base 只枚举活条目（封口段 + 窗口）重建封口段。宿主在
+// rebuild 之后紧跟成对保存（merge 收尾 / S88 compact 都在同一独占上下文里先 rebuild 再 flush）。
 template <typename SealedT>
 void SealedSegmentVectorPlugin<SealedT>::rebuild() {
     dirty_.store(true, std::memory_order_relaxed);
@@ -438,6 +442,29 @@ template <typename SealedT>
 std::size_t SealedSegmentVectorPlugin<SealedT>::window_size() const {
     auto w = window_.load(std::memory_order_acquire);
     return w ? w->size() : 0;
+}
+
+template <typename SealedT>
+VectorNodeStats SealedSegmentVectorPlugin<SealedT>::node_stats() const {
+    VectorNodeStats st;
+    // 发布序「先 sealed 后 window」：先取 window 再取 sealed，换代瞬间最多重复数一次（近似值可接受）。
+    auto w   = window_.load(std::memory_order_acquire);
+    auto seg = sealed_.load(std::memory_order_acquire);
+    if (seg && seg->opened()) {
+        const std::uint64_t n = seg->size();
+        st.total_nodes += n;
+        st.live_nodes += count_live_ords(docs_, n, [&seg](std::uint64_t i) {
+            return seg->record_at(i).ord;
+        });
+    }
+    if (w) {
+        const auto n = static_cast<std::uint32_t>(w->size());
+        st.total_nodes += n;
+        st.live_nodes += count_live_ords(docs_, n, [&w](std::uint64_t id) {
+            return w->node_ord(static_cast<std::uint32_t>(id));
+        });
+    }
+    return st;
 }
 
 template <typename SealedT>

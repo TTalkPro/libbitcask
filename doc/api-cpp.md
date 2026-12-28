@@ -1044,6 +1044,67 @@ merge(std::vector<std::string> files = {}, std::uint64_t now_sec = 0);
 - **锁要求**：caller 须保证同一 dirname 上同时仅一次 merge 在跑。
 - `now_sec`：TTL 判定时刻（`0` = 不判 TTL）。
 
+#### `Cask::compact`（S88）
+
+```cpp
+struct CompactOptions {
+    enum class FileSelection : std::uint8_t { kPolicy = 0, kAll = 1 };
+    FileSelection files = FileSelection::kPolicy;  // kPolicy = needs_merge 同一策略；kAll = 全部已封口文件
+    bool   seal_active = true;                     // 先封口 active（写锁不放）
+    bool   reclaim_segments = true;                // 检索库回收 bm25 段
+    double segment_dead_ratio = text::kDefaultSegmentReclaimDeadRatio;  // 0.2，[0, 1]
+    bool   reclaim_vectors = true;                 // 检索库带向量：按死节点占比重建向量索引
+    double vector_dead_ratio = vec::kDefaultVectorReclaimDeadRatio;     // 0.2，[0, 1]
+};
+// CompactReport 的向量字段（检索库带向量；否则 0 / kNone）
+enum class CompactReport::VectorRebuild : std::uint8_t { kNone = 0, kMerge = 1, kRatio = 2 };
+VectorRebuild vector_rebuild;
+std::uint64_t vector_nodes_before, vector_live_before, vector_nodes_after, vector_live_after;
+std::uint64_t vector_nodes_dropped, vector_bytes_before, vector_bytes_after;
+[[nodiscard]] std::expected<CompactReport, CaskFault> compact(const CompactOptions& co = {});
+```
+
+一次调用的压缩：封口 active → 选文件并 merge → 检索库在维护线程独占执行 `TextPlugin::reclaim_segments`
+（死文档占比 ≥ 阈值的段每 `merge_fan_in` 个一组重写、全死段摘除），同一独占闭包内成对保存 checkpoint（段清单提交、
+被回收段文件删除；纯 KV 只落 keydir 快照）→ 当场删除退休 data 文件。`CompactReport` 给前后 data / 段 / 目录字节、
+`files_merged` / `files_removed`、`segments_reclaimed` / `segments_written` / `segment_docs_dropped`、`merge`（`MergeStats`）。
+- **向量回收**：同一独占闭包里（段回收之后、成对保存之前），死节点占比 ≥ `vector_dead_ratio`（且至少一个死）⇒
+  `VectorEnginePlugin::rebuild()`（HNSW `clone_live` 换图；IVF / DiskANN 置 rebase、同一次保存只收活条目重建封口段），
+  同一次保存走 base、盘上向量文件缩小。第 ② 步已 merge 过 ⇒ merge 收尾本就重建，不重复（`vector_rebuild = kMerge`）；
+  自己重建 ⇒ `kRatio`，`vector_nodes_dropped` 是重建那一刻的死节点数。`reclaim_vectors = false` 跳过。详见
+  [`merge-policy-zh.md`](merge-policy-zh.md) §1.3、[`hnsw-lifecycle-zh.md`](hnsw-lifecycle-zh.md) §2.4.1。
+- **KV `merge()` 不碰 bm25 段**；段回收只在 checkpoint 静止点（live ≤ 1/2、每次一组、要有写入）与这里发生，详见
+  [`merge-policy-zh.md`](merge-policy-zh.md) §1.2。
+- `segment_dead_ratio` / `vector_dead_ratio` 越界 / NaN ⇒ `kInvalidOption`；只读 ⇒ `kReadOnly`；独占段超时 ⇒ `kIo`（已完成的 merge 不回滚）。
+- merge-only 旁车：只做选文件 merge + 删退休文件（不碰段 / 向量）。
+- 线程安全：与并发 put/remove/get/检索安全；**锁要求**同 `merge()`（compact 算一次 merge）。
+
+#### `Cask::segment_stats`（S88）
+
+```cpp
+[[nodiscard]] std::expected<std::vector<text::SegmentStat>, CaskFault> segment_stats();
+// SegmentStat{seg_id, doc_count, live_docs, bytes}
+```
+
+已封口 bm25 段逐段统计（building 段不在内）。无检索索引 ⇒ `kNoIndex`。线程安全：是。
+
+#### `Cask::vector_stats`（S88）
+
+```cpp
+struct VectorStats {
+    meta::VectorEngine engine;
+    std::uint16_t dim;
+    std::uint64_t total_nodes;  // 索引条目（HNSW 图节点；IVF / DiskANN 封口段记录 + 窗口节点），含软删死节点
+    std::uint64_t live_nodes;   // 其中仍存活的
+    std::uint64_t bytes;        // 库目录下本引擎组件文件（base + .prev + .d 链 + 侧车）的盘上字节
+};
+[[nodiscard]] std::expected<VectorStats, CaskFault> vector_stats();
+```
+
+无检索索引 ⇒ `kNoIndex`；检索库没配向量 ⇒ `kInvalidOption`；已关 ⇒ `kClosed`；只读句柄可用。线程安全：是（并发写入
+时是某一刻的近似值）；代价 O(条目数)。各引擎以非虚 `node_stats()`（`vec::VectorNodeStats`）提供计数，宿主按
+`meta.vector_engine` 分发——`VectorEnginePlugin` 未加虚函数。
+
 ### 5.8 迭代
 
 #### `Cask::make_iter`
@@ -2819,7 +2880,8 @@ auto c = bitcask::Cask::open(dir, opts, &registry);
 
 ### 11.2 merge 调度
 
-库内**不做周期策略**——`merge()` 由 caller 按业务低峰/写入量自行调度（`Cask::checkpoint` 同理）。用 `needs_merge()` 拿判据与候选文件列表；同一目录同时只能有一次 merge 在跑（caller 保证）。策略阈值见 [`merge-policy-zh.md`](merge-policy-zh.md)。
+库内**不做周期策略**——`merge()` 由 caller 按业务低峰/写入量自行调度（`Cask::checkpoint` 同理）。只想「把空间收回来」就调
+`Cask::compact()`（S88）：封口 active、merge、段回收、checkpoint、删退休文件一步做完。用 `needs_merge()` 拿判据与候选文件列表；同一目录同时只能有一次 merge 在跑（caller 保证）。策略阈值见 [`merge-policy-zh.md`](merge-policy-zh.md)。
 
 > **空间回收时序（B4）**：merge 的输入文件先**退休**（留在原路径，消除在途读者的 ENOENT 窗口），到下一个落点（下次 `merge()` 开始 / `checkpoint()` 入口 / `close()`）才真正删除——merge 返回后磁盘占用**延后一拍**下降。崩溃残留的退休文件无害且会被后续 merge 自愈收编。
 

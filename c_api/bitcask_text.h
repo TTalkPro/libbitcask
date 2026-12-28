@@ -390,7 +390,7 @@ typedef struct {
  *   - 删除 / 覆盖只翻段内存活位，**N、Σdl、df 都是段级统计、按段收敛**（Lucene 式近似，
  *     打分同样用它们）：某段文档全死 ⇒ 该段立即退出，三者立即扣掉它；否则该段的数不动——
  *     正在写的 building 段到 checkpoint 封口（只写活文档）时归正，已封口的段到段合并（checkpoint
- *     时死文档占比 ≥ 1/2 的段被重写）时归正。所以 merge 前三者都可能高估（df 含已删文档）。
+ *     时死文档占比 ≥ 1/2 的段被重写；bitcask_compact 按其阈值重写）时归正。所以 merge 前三者都可能高估（df 含已删文档）。
  *   - 持续写入期间两次调用之间数字会变；段内计数是无锁原子，并发写入下同一次调用的 N 与 df
  *     不保证互相对齐（打分也一样）。
  *   - 检索的查询缓存命中时，回的分来自算它时的那套统计（缓存按改动的词失效，封口 / 段合并
@@ -405,6 +405,34 @@ BITCASK_API bitcask_error_t bitcask_term_stats(bitcask_t* cask, const char* fiel
 
 /* 释放 bitcask_term_stats 的结果。NULL 安全。 */
 BITCASK_API void bitcask_term_stats_free(bitcask_term_stats_t* stats);
+
+/* S88：bm25 段统计（反馈 2026-12-28 no-auto-compaction）。一个已封口段一项，按段清单序（≈ 年龄序）；
+ * 尚未封口的 building 段（内存里，下次 checkpoint 才落盘）不在内。 */
+typedef struct {
+    uint64_t  seg_id;
+    uint64_t  doc_count;   /* 段内文档槽位（含已删、已被覆盖写的旧版本） */
+    uint64_t  live_docs;   /* 其中仍有效的；doc_count - live_docs = 死文档（posting 仍占盘，段回收才清） */
+    uint64_t  bytes;       /* 段文件 + live 旁车的盘上字节 */
+} bitcask_segment_stat_t;
+
+typedef struct {
+    size_t                  struct_size;  /* = sizeof(bitcask_segment_stats_t)，库填 */
+    bitcask_segment_stat_t* segments;     /* count 项；count == 0 时为 NULL */
+    size_t                  count;
+    uint64_t                total_docs;   /* 各项合计 */
+    uint64_t                live_docs;
+    uint64_t                bytes;
+} bitcask_segment_stats_t;
+
+/* 取段统计。out：成功时 *out 指向新建结果，用完调 bitcask_segment_stats_free。
+ * 返回：非检索库 ⇒ BITCASK_ERR_NO_INDEX；已关 ⇒ BITCASK_ERR_CLOSED；cask / out 为空 ⇒
+ * BITCASK_ERR_INVALID_OPTION。线程安全：是（并发写入时是某一刻的近似值）。 */
+BITCASK_API bitcask_error_t bitcask_segment_stats(bitcask_t* cask,
+                                                  bitcask_segment_stats_t** out,
+                                                  bitcask_fault_t* fault);
+
+/* 释放 bitcask_segment_stats 的结果。NULL 安全。 */
+BITCASK_API void bitcask_segment_stats_free(bitcask_segment_stats_t* stats);
 
 #ifdef __cplusplus
 } // extern "C"

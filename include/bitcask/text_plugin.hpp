@@ -89,6 +89,26 @@ struct TermStats {
     std::vector<std::uint64_t> df;                // 与输入 terms 同序（倒排列长，含未合并掉的已删）
 };
 
+// S88：段统计（Cask::segment_stats / C bitcask_segment_stats）。一个已封口段一行，按段清单序（≈ 年龄序）；
+// 尚未封口的 building 段（内存里、下次 checkpoint 才落盘）不在内。
+struct SegmentStat {
+    std::uint64_t seg_id    = 0;
+    std::uint64_t doc_count = 0;  // 段内文档槽位（含已删、已被覆盖写的旧版本）
+    std::uint64_t live_docs = 0;  // 其中仍有效的；doc_count − live_docs = 死文档（posting 仍占盘，段回收才清）
+    std::uint64_t bytes     = 0;  // 段文件 + live 旁车（`.live`）的盘上字节；stat 失败的部分记 0
+};
+
+// S88：一次段回收（TextPlugin::reclaim_segments）的结果。
+struct SegmentReclaimStats {
+    std::uint64_t segments_reclaimed = 0;  // 被回收的输入段数（并进新段的 + 全死整段丢弃的）
+    std::uint64_t segments_written   = 0;  // 新写出的合并段数
+    std::uint64_t docs_dropped       = 0;  // 物理清掉的死文档槽位数
+};
+
+// S88：Cask::compact 段回收的缺省死文档阈值——段内死文档占比 ≥ 此值即重写该段（与 merge 收尾
+// 死 posting 压实的 0.2 同值）。checkpoint 静止点的自动段回收仍是 live ≤ 1/2，不受影响。
+inline constexpr double kDefaultSegmentReclaimDeadRatio = 0.2;
+
 class TextPlugin final : public plugin::CaskPlugin {
 public:
     // 构造 analyzer（可能因无效配置失败，caller 须查 has_analyzer()）。
@@ -366,6 +386,16 @@ public:
     [[nodiscard]] const search::SegmentSet* segment_set() const {
         return segment_set_.get();
     }
+    // S88：逐段统计（已封口段；building 段不在内）。线程安全：段清单在 shared 锁下取快照，
+    // live 计数是原子读——可与写入 / 查询 / 段回收并发（并发时是某一刻的近似值）。
+    [[nodiscard]] std::vector<SegmentStat> segment_stats() const;
+    // S88：按死文档占比回收已封口段（Cask::compact 调）。① 全死段整段摘除；② 死文档占比
+    // ≥ min_dead_ratio（且至少一篇死）的段按 merge_fan_in 个一组（0 ⇒ 8）重写成新段，循环到没有
+    // 够格的段——新段不含死文档，不会再被选中。换入与 maybe_merge_segments 同一路径（登记输出 →
+    // key 定位重指 → 摘除输入），清单与输入文件的删除随下一次 checkpoint（save_component_base）提交。
+    // 契约：独占维护上下文（宿主 run_serialized / run_exclusive：本库应用暂停，无并发写 / 删）——
+    // 与 flush 同一静止点保证；查询并发安全（输入段由 pin 续命）。
+    SegmentReclaimStats reclaim_segments(double min_dead_ratio);
     // S40 内省:key 定位条目数 / 墓碑背衬串数(后者应恒等于存活墓碑数)。
     struct KeyLocationStats {
         std::size_t entries = 0;
@@ -585,6 +615,11 @@ private:
     // merge_fan_in)。契约:reducer 上下文 + builder 已排干(与
     // flush_building 同点)——合并期间无并发写/删,查询经 pin 并发安全。
     void maybe_merge_segments();
+    // S88：把 inputs 合成一个新段并换入（maybe_merge_segments / reclaim_segments 共用）。
+    // 失败 ⇒ 输入原样保留、返回 false。契约同 maybe_merge_segments。
+    bool merge_segment_group(
+        const std::vector<std::shared_ptr<const search::SealedSegment>>& inputs,
+        const std::vector<std::uint64_t>& input_ids);
 
     // S27-3 步骤 5:building_ 原子 shared_ptr——封口切换(reducer store)与
     // 查询读(load)并发;查询经 pin 钉住段对象跨越切换/drop。

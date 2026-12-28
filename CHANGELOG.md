@@ -5,13 +5,69 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`15.1.2`**；库 `SOVERSION` = **`15`**（= major）；
+`bitcask_version_*` = **`15.2.0`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
 `field.schema` = **FSCH v1**。
 **盘上格式破坏不驱动 major**（3.1.0 / 5.1.0 两次先例）——major 只在 ABI 破坏时 bump
 （4.0.0 / 5.0.0 / 6.0.0 / 7.0.0 / 8.0.0 / 9.0.0 皆是）。
+
+---
+
+## [15.2.0] - 2026-12-28（S88：一次调用的压缩 `compact` + 可配阈值的 bm25 段回收 + 向量死节点回收 + 段 / 向量统计）
+
+> **版本语义**：MINOR **15.2.0**。C API **只追加**（`bitcask_compact` / `bitcask_compact_options_init` /
+> `bitcask_compact_report_init` / `bitcask_segment_stats` / `bitcask_segment_stats_free`，新结构 `bitcask_compact_options_t` /
+> `bitcask_compact_report_t` / `bitcask_segment_stat(s)_t`、新宏 `BITCASK_COMPACT_*`；向量一侧 `bitcask_vector_stats` /
+> `bitcask_vector_stats_init`、`bitcask_vector_stats_t`，两个 S88 新结构末尾追加向量字段——同属本版新结构），既有符号与结构零增删改。
+> C++ 只新增：结构 `CompactOptions` / `CompactReport` / `text::SegmentStat` / `text::SegmentReclaimStats`、常量
+> `text::kDefaultSegmentReclaimDeadRatio`、`Cask` / `TextPlugin` 的非虚成员函数、`SegmentSet::snapshot_entries`（inline）；
+> 向量一侧 `VectorStats` / `vec::VectorNodeStats` / `vec::kDefaultVectorReclaimDeadRatio` / `vec::count_live_ords`（模板）、
+> `Cask::vector_stats` 与 `VectorPlugin` / `SealedSegmentVectorPlugin` 的非虚 `node_stats()`（`VectorEnginePlugin` 不加虚函数）；
+> **无数据成员增删、无虚函数变化** ⇒ 类布局不变，`SOVERSION` 保持 15。盘上格式不变。既有行为缺省不变
+> （checkpoint 静止点的段合并判据仍是 live ≤ 1/2、每次一组；`merge()` 不变）。
+
+### Added
+
+- **一次调用的压缩 `Cask::compact(const CompactOptions&)` / C `bitcask_compact`**（S88，🟠；反馈 [`2026-12-28-no-auto-compaction-truth-store-grows-segments-reclaim-gated`](feedbacks/2026-12-28-no-auto-compaction-truth-store-grows-segments-reclaim-gated.md)，锦书）：
+  库不自动 merge，下游得自己编排 `close_write_file` → `needs_merge` → `merge` → `checkpoint`，漏一步就不回收（锦书真相库盘上 142 MiB、活数据 22.9 MiB）。
+  `compact` 一步做完：封口 active（同步落盘后换下，**写锁不放**）→ 选文件（缺省与 `needs_merge` 同一策略；`kAll` / `BITCASK_COMPACT_ALL_FILES` = 全部已封口文件）并 merge →
+  检索库在维护线程独占执行段回收、**同一独占闭包**内成对保存 checkpoint（段清单提交、被回收段文件删除；纯 KV 只落 keydir 快照）→ **当场删除退休 data 文件**。
+  回报前后 data / 段 / 目录字节、并了几个文件、删了几个退休文件、回收 / 新写了几个段、清掉多少死文档。merge-only 旁车只做选文件 merge + 删退休文件。
+- **可配阈值的 bm25 段回收 `TextPlugin::reclaim_segments`**（S88）：段内死文档占比 ≥ `segment_dead_ratio`（缺省 **0.2**，[0, 1]；1 = 只摘全死段）的段
+  每 `merge_fan_in` 个一组重写、循环到没有够格段，全死段直接摘除。由 `compact` 调，**不依赖写入**——此前段回收只在 checkpoint 静止点、单段 live ≤ 1/2、
+  每次至多一组时发生，不写的库永不回收（锦书检索库死 43% 的段一个月没动）。换入路径与 `maybe_merge_segments` 共用（提出 `merge_segment_group`）。
+- **段统计 `Cask::segment_stats()` / C `bitcask_segment_stats`**（S88）：已封口 bm25 段逐段的 `doc_count` / `live_docs` / 盘上字节（段文件 + live 旁车）。
+- **compact 的向量死节点回收**（S88）：此前向量索引的死节点（已删 / 被覆盖写的旧版本）只在 KV merge 提交时随 `on_merge_commit` 重建清掉，
+  compact 第 ② 步的 KV 策略选不中文件就不 merge、向量就不重建，HNSW 的 base 又原样序列化整张图——`vec.vec` / `vec.qc8` / `vec.ckpt` 一直按全部节点计。
+  现在第 ② 步没 merge 时，compact 在 checkpoint 的同一独占闭包里（段回收之后、成对保存之前）按死节点占比（`CompactOptions::vector_dead_ratio` /
+  C `vector_dead_ratio`，缺省 **0.2**，[0, 1]，且至少一个死节点）调 `VectorEnginePlugin::rebuild()`——HNSW `clone_live` 换图；IVF / DiskANN 置 rebase、
+  同一次保存只收活条目重建封口段——随后同一次保存走 base，盘上向量文件缩小。第 ② 步已 merge 过 ⇒ merge 收尾本就重建，不重复（回报 `kMerge`）。
+  `reclaim_vectors = false` / `BITCASK_COMPACT_SKIP_VECTORS` 跳过；merge-only 旁车不碰向量。回报新增 `vector_rebuild`（NONE / MERGE / RATIO）、前后节点 /
+  存活 / 字节、`vector_nodes_dropped`。
+- **向量统计 `Cask::vector_stats()` / C `bitcask_vector_stats`**（S88）：引擎、维度、总条目（含软删死节点）、存活条目、本引擎组件文件的盘上字节
+  （base + `.prev` + `.d` 链 + 侧车）。无检索索引 ⇒ `kNoIndex`；没配向量 ⇒ `kInvalidOption`；只读句柄可用。
+
+### Changed
+
+- `Cask::checkpoint()` 主体提出为私有 `checkpoint_locked(in_exclusive)`（compact 借它在保存前于同一独占闭包里跑段回收）；`checkpoint()` 行为不变。
+
+### 文档
+
+- `doc/merge-policy-zh.md` §1.1 / §1.2：`compact` 的步骤；**KV merge 不碰 bm25 段**；两处段回收（checkpoint 静止点 / compact）的判据、频度与触发条件。
+- `doc/api-c.md` §12.5d `bitcask_compact`、§13.14b `bitcask_segment_stats`、§15 所有权表；`bitcask_term_stats` 的口径注补「`bitcask_compact` 按其阈值重写」。
+- 向量回收：`doc/merge-policy-zh.md` §1.3（新：各引擎「重建」的含义、两处重建的判据 / 触发、安全点、`.prev` 的一代滞后）、
+  `doc/hnsw-lifecycle-zh.md` §2.4.1（新）、`doc/api-c.md` §12.5d / §14.8 `bitcask_vector_stats`（新）、`doc/api-cpp.md` §5.7。
+
+### 验证
+
+- GCC Release（LTO + `-Werror`）全量构建零告警；`ctest -j6` **1072 / 1072** 通过（+7：`tests/s88_compact_test.cpp`；2 例 RSS 探针按设计 disabled）；C `test_compact` 通过。
+- ASan / UBSan：改动相关 13 个测试可执行 135 例 + C API smoke 全过，无报告；TSan（项目 supp）：`s88_compact`（并发写 / 查 + ≥ 8 次 compact，重复 3 轮）、
+  merge_concurrent_writer / checkpoint_recovery / text_plugin / C API smoke 无报告。
+- 向量回收追加后：GCC Release（LTO + `-Werror`）全量零告警，`ctest -j6` **1079 / 1079**（+7：`tests/s88_vector_reclaim_test.cpp`）；C `test_compact_vectors` 通过；
+  ASan：s88_vector_reclaim / s88_compact / vector_plugin / ivf_plugin / diskann_plugin / vector_key_persist / merge_concurrent_writer / checkpoint_recovery 45 例 + C smoke 无报告；
+  TSan（项目 supp）：s88_vector_reclaim（重复 2 轮）/ s88_compact / vector_plugin / ivf_plugin / diskann_plugin / C smoke 无报告。
 
 ---
 
@@ -3060,6 +3116,7 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
+[15.2.0]: https://github.com/davidalphafox/libbitcask/compare/15.1.2...15.2.0
 [15.1.2]: https://github.com/davidalphafox/libbitcask/compare/15.1.1...15.1.2
 [15.1.1]: https://github.com/davidalphafox/libbitcask/compare/15.1.0...15.1.1
 [15.1.0]: https://github.com/davidalphafox/libbitcask/compare/15.0.0...15.1.0

@@ -1844,20 +1844,27 @@ void TextPlugin::maybe_merge_segments() {
         inputs.push_back(segs[i]);
         input_ids.push_back(entries[i].seg_id);
     }
+    (void)merge_segment_group(inputs, input_ids);
+}
 
+// S88:段组合并 + 换入(原 maybe_merge_segments 尾部原样提出,reclaim_segments 共用)。
+bool TextPlugin::merge_segment_group(
+    const std::vector<std::shared_ptr<const search::SealedSegment>>& inputs,
+    const std::vector<std::uint64_t>& input_ids) {
+    if (!segment_set_ || inputs.empty()) return false;
     const auto [new_id, fname] = segment_set_->reserve_seg_file();
     const std::string path =
         bitcask::detail::to_utf8(bitcask::detail::from_utf8(segment_set_->dir()) / bitcask::detail::from_utf8(fname));
     search::MergeResult mr;
     if (!search::merge_segments_v2(path, new_id, inputs, mr)) {
-        return;  // 合并失败:输入原样保留(输出残留 tmp 已由 writer 清理)
+        return false;  // 合并失败:输入原样保留(输出残留 tmp 已由 writer 清理)
     }
     std::shared_ptr<search::SealedSegment> merged =
         search::SealedSegment::open_v2(path);
     if (!merged) {
         std::error_code ec;
         std::filesystem::remove(bitcask::detail::from_utf8(path), ec);
-        return;
+        return false;
     }
 
     // 换入:登记输出 → key 定位重指 → 摘除输入。
@@ -1885,6 +1892,103 @@ void TextPlugin::maybe_merge_segments() {
     // S81:统计重定基准(N / Σdl / df 变了,影响所有缓存条目的分;选择性失效碰不到)⇒ 整缓存失效。
     // 放在新视图可见之后:进行中的查询拿旧统计算出的结果因失效代号前进(S45-6)不会写回。
     cache_.invalidate();
+    return true;
+}
+
+// S88(反馈 2026-12-28 no-auto-compaction):Cask::compact 的段回收。与 checkpoint 静止点的
+// maybe_merge_segments 的区别:① 判据是「死文档占比 ≥ min_dead_ratio」(可配,compact 缺省 0.2),
+// 不是写死的 live ≤ 1/2;② 一次做完所有够格的段(每组至多 fan_in 个),不是每次一组;③ 不做
+// 同层收敛(那是段数治理,与回收死文档无关)。全死段直接摘除(posting 全量回收)。
+// 调用契约:独占维护上下文(见声明)——宿主在 run_exclusive 闭包里调,随后同一闭包做成对保存,
+// 清单提交与输入段文件删除随该次 save_component_base。
+SegmentReclaimStats TextPlugin::reclaim_segments(double min_dead_ratio) {
+    SegmentReclaimStats st;
+    if (!segment_set_) return st;
+    const std::size_t fan_in = config_.merge_fan_in == 0 ? 8 : config_.merge_fan_in;
+
+    // ① 全死段:整段摘除(compact() 的同一处理;这里单独做是因为 compact() 还会压实
+    // building 段并置 rebase,与段回收无关)。
+    {
+        std::vector<std::uint64_t> dead_ids;
+        std::uint64_t dead_docs = 0;
+        const auto segs = segment_set_->segments_view();  // 独占上下文安全
+        const auto entries = segment_set_->entries_view();
+        for (std::size_t i = 0; i < segs.size(); ++i) {
+            const auto dc = segs[i]->doc_count();
+            if (dc > 0 && segs[i]->live_doc_count() == 0) {
+                dead_ids.push_back(entries[i].seg_id);
+                dead_docs += dc;
+            }
+        }
+        for (auto id : dead_ids) {
+            if (segment_set_->drop_pending(id)) ++st.segments_reclaimed;
+        }
+        if (!dead_ids.empty()) {
+            st.docs_dropped += dead_docs;
+            seg_dirty_.store(true, std::memory_order_relaxed);
+            cache_.invalidate();  // 同 merge_segment_group:段集统计变了
+        }
+    }
+
+    // ② 死文档占比够格的段:按清单序每 fan_in 个一组重写。输出段不含死文档 ⇒ 每轮至少
+    // 少一个够格段,循环必然终止;合并失败即停(输入原样保留,下次再试)。
+    for (;;) {
+        const auto segs = segment_set_->segments_view();
+        const auto entries = segment_set_->entries_view();
+        std::vector<std::shared_ptr<const search::SealedSegment>> inputs;
+        std::vector<std::uint64_t> ids;
+        std::uint64_t dead_docs = 0;
+        for (std::size_t i = 0; i < segs.size() && inputs.size() < fan_in; ++i) {
+            const auto dc = segs[i]->doc_count();
+            const auto live = segs[i]->live_doc_count();
+            if (dc == 0 || live >= dc) continue;
+            const auto dead = dc - live;
+            if (static_cast<double>(dead) <
+                min_dead_ratio * static_cast<double>(dc)) {
+                continue;
+            }
+            inputs.push_back(segs[i]);
+            ids.push_back(entries[i].seg_id);
+            dead_docs += dead;
+        }
+        if (inputs.empty()) break;
+        if (!merge_segment_group(inputs, ids)) {
+            if (host_) {
+                host_->log(plugin::LogLevel::kWarn,
+                           "bm25: segment reclaim merge failed (inputs kept; "
+                           "will retry at the next compact)");
+            }
+            break;
+        }
+        st.segments_reclaimed += inputs.size();
+        ++st.segments_written;
+        st.docs_dropped += dead_docs;
+    }
+    return st;
+}
+
+std::vector<SegmentStat> TextPlugin::segment_stats() const {
+    std::vector<SegmentStat> out;
+    if (!segment_set_) return out;
+    const auto snap = segment_set_->snapshot_entries();
+    out.reserve(snap.size());
+    const std::filesystem::path dir = bitcask::detail::from_utf8(segment_set_->dir());
+    for (const auto& [e, seg] : snap) {
+        SegmentStat s;
+        s.seg_id = e.seg_id;
+        s.doc_count = seg->doc_count();
+        s.live_docs = seg->live_doc_count();
+        const std::filesystem::path seg_path = dir / bitcask::detail::from_utf8(e.filename);
+        std::filesystem::path live_path = seg_path;
+        live_path += ".live";
+        std::error_code ec;
+        const auto main_sz = std::filesystem::file_size(seg_path, ec);
+        if (!ec) s.bytes += main_sz;
+        const auto live_sz = std::filesystem::file_size(live_path, ec);
+        if (!ec) s.bytes += live_sz;
+        out.push_back(s);
+    }
+    return out;
 }
 
 // ---- S18-6：CaskPlugin flush/open 实装 ----

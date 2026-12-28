@@ -88,6 +88,33 @@ BITCASK_API bitcask_error_t bitcask_search_hybrid_filtered(
     const bitcask_meta_filter_t* filter,
     bitcask_search_result_t** out, bitcask_fault_t* fault);
 
+/* ===========================================================================
+ *  S88：向量索引统计（对应 C++ Cask::vector_stats）
+ * ========================================================================= */
+
+/* 调用方分配，先 bitcask_vector_stats_init（填 struct_size）；库只写 struct_size 覆盖到的前缀
+ * （以后尾部追加字段不破 ABI）。 */
+typedef struct {
+    size_t                  struct_size;
+    bitcask_vector_engine_t engine;
+    uint32_t                dim;
+    /* 索引条目（HNSW = 图节点；IVF / DiskANN = 封口段记录 + 内存窗口节点），含软删死节点——删除 /
+     * 覆盖写只在 docmap 里标死，条目与盘上字节要等重建（merge 收尾 / bitcask_compact）才清。 */
+    uint64_t                total_nodes;
+    uint64_t                live_nodes;
+    /* 库目录下本引擎组件文件的盘上字节（base + .prev + delta 链 + 侧车）；没 checkpoint 过 ⇒ 0。 */
+    uint64_t                bytes;
+} bitcask_vector_stats_t;
+
+BITCASK_API void bitcask_vector_stats_init(bitcask_vector_stats_t* stats);
+
+/* 取向量索引统计。stats 须先 init；struct_size 不足首个字段 ⇒ BITCASK_ERR_INVALID_OPTION。
+ * 返回：非检索库 ⇒ BITCASK_ERR_NO_INDEX；检索库但没配向量 ⇒ BITCASK_ERR_INVALID_OPTION；已关 ⇒
+ * BITCASK_ERR_CLOSED。只读句柄可用。线程安全：是（并发写入时是某一刻的近似值）；代价 O(条目数)。 */
+BITCASK_API bitcask_error_t bitcask_vector_stats(bitcask_t* cask,
+                                                 bitcask_vector_stats_t* stats,
+                                                 bitcask_fault_t* fault);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

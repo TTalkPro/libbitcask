@@ -6,7 +6,7 @@ C API 是 C++ `bitcask::Cask` 的薄 `extern "C"` 包装，编译产物：
 
 | 产物 | 说明 |
 |------|------|
-| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.1.2`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.1.2)` 单一真源派生）|
+| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.2.0`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.2.0)` 单一真源派生）|
 | `libbitcask.a` | 合并全部静态归档的单一 `.a`（定义 `BITCASK_STATIC_LIB` 去掉导出修饰）|
 
 符号导出由 `BITCASK_API` 宏控制（`bitcask_kv.h` §符号导出宏），Windows 下退化为 `__declspec(dllimport/dllexport)`，其它平台默认 `__attribute__((visibility("default")))`。
@@ -130,7 +130,7 @@ cl /DBITCASK_STATIC_LIB app.c /I<c_api 头目录> bitcask_static.lib   :: 静态
 
 ## 3. 版本信息
 
-版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.1.2)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
+版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.2.0)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
 
 ```c
 BITCASK_API int          bitcask_version_major(void);
@@ -140,8 +140,8 @@ BITCASK_API const char*  bitcask_version_string(void);   // "major.minor.patch"�
 ```
 
 - `bitcask_version_string()` 返回的是库内静态字符串（指向 `BITCASK_VERSION_STRING` 宏展开的字符串字面量），**不需要 free**。
-- 运行时返回值与 `libbitcask.so.15.1.2` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
-- 15.1.2 是 **patch**：无 ABI 破坏（C API 零增删改，类布局与盘上格式不变），SOVERSION 保持 15。
+- 运行时返回值与 `libbitcask.so.15.2.0` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
+- 15.2.0 是 **MINOR**：无 ABI 破坏（C API 只追加，既有符号与结构零增删改；类布局与盘上格式不变），SOVERSION 保持 15。
 - 15.1.0 是 **minor**：无 ABI 破坏（C++ 侧新增的 `FileLock::acquire_published` / `io::rename_no_replace` 不导出，
   类布局不变；C ABI 零增删改），SOVERSION 保持 15。
 - 15.0.0 的 major bump 由 **C++ 公共头 ABI 变化**驱动（`bm25::TermIndex` 加纯虚函数 `term_postings`，vtable 变）；
@@ -1673,6 +1673,72 @@ C API 只能靠 `bitcask_close`（多一次重开）或下一次 merge 才回收
 - 线程安全：是（内部 `ckpt_mu_` 串行；与 put/get 并发安全；与 merge 收尾并发时最后写者赢，
   建议与 merge 同一运维线程串行调度）。
 
+### 12.5d `bitcask_compact`（S88：一次调用的压缩）
+
+```c
+#define BITCASK_COMPACT_ALL_FILES     0x1u  /* 并全部已封口 data 文件（缺省：按 merge 策略选） */
+#define BITCASK_COMPACT_KEEP_ACTIVE   0x2u  /* 不封口 active 文件 */
+#define BITCASK_COMPACT_SKIP_SEGMENTS 0x4u  /* 检索库不回收 bm25 段 */
+#define BITCASK_COMPACT_SKIP_VECTORS  0x8u  /* 检索库不按死节点占比重建向量索引 */
+
+typedef struct {
+    size_t    struct_size;          /* bitcask_compact_options_init 填 */
+    uint32_t  flags;                /* BITCASK_COMPACT_*，缺省 0 */
+    double    segment_dead_ratio;   /* 段回收阈值，缺省 0.2，取值 [0, 1] */
+    double    vector_dead_ratio;    /* 向量重建阈值（死节点占比），缺省 0.2，取值 [0, 1] */
+} bitcask_compact_options_t;
+
+/* bitcask_compact_report_t 末尾的向量字段（检索库带向量；否则恒 0） */
+    int       vector_rebuild;       /* BITCASK_COMPACT_VECTOR_REBUILD_NONE / _MERGE / _RATIO */
+    uint64_t  vector_nodes_before, vector_live_before, vector_nodes_after, vector_live_after;
+    uint64_t  vector_nodes_dropped; /* 重建清掉的死节点数 */
+    uint64_t  vector_bytes_before, vector_bytes_after;
+
+BITCASK_API void bitcask_compact_options_init(bitcask_compact_options_t* opts);
+BITCASK_API void bitcask_compact_report_init(bitcask_compact_report_t* report);
+BITCASK_API bitcask_error_t bitcask_compact(bitcask_t* cask,
+                                            const bitcask_compact_options_t* opts,   /* NULL = 缺省 */
+                                            bitcask_compact_report_t* report,        /* 可 NULL */
+                                            bitcask_fault_t* fault);
+```
+
+对应 C++ `Cask::compact(const CompactOptions&)`。**库不会自动压缩**（见 `doc/merge-policy-zh.md` §1）；以前要回收空间，
+下游得自己编排 `bitcask_close_write_file` → `bitcask_needs_merge` → `bitcask_merge` → `bitcask_checkpoint`，漏一步就不回收
+（active 文件从不进候选；退休文件要到 checkpoint / 下次 merge / 关库才删）。`bitcask_compact` 一次做完：
+
+1. **封口 active**（同步落盘后换下；**写锁不放**，下次写入建新 active）——`BITCASK_COMPACT_KEEP_ACTIVE` 关掉；
+2. **选文件并 merge**：缺省与 `bitcask_needs_merge` 同一策略（打开时的 `bitcask_merge_policy_t`），策略说不需要就不并；
+   `BITCASK_COMPACT_ALL_FILES` 并全部已封口文件；
+3. **检索库回收 bm25 段**：在维护线程独占执行（本库暂停应用，与 checkpoint 封口同一静止点），死文档占比
+   ≥ `segment_dead_ratio`（且至少一篇死）的段每 `merge_fan_in` 个一组重写成新段，全死段直接摘除；随后**同一个独占闭包**
+   成对保存 checkpoint——段清单提交，被回收段的文件随之删除。纯 KV 库这一步只落 keydir 快照；
+   **向量**（检索库带向量、第 2 步没 merge 过时）：同一个独占闭包里，死节点（已删 / 被覆盖写的旧版本）占比
+   ≥ `vector_dead_ratio`（且至少一个死）⇒ 重建向量索引（HNSW 结构化拷贝存活节点换图；IVF / DiskANN 只收活条目重建
+   封口段），同一次保存写 base，盘上向量文件缩小。第 2 步已 merge 过 ⇒ merge 收尾本就重建，不重复
+   （`vector_rebuild = BITCASK_COMPACT_VECTOR_REBUILD_MERGE`）；`BITCASK_COMPACT_SKIP_VECTORS` 关掉这一步；
+4. **当场删除退休 data 文件**（含此前 merge 留下的）。
+
+回报 `bitcask_compact_report_t`（调用方分配，先 `bitcask_compact_report_init`）：前后 data 文件数 / 字节、库目录总字节、
+并了几个文件、删了几个退休文件、merge 保留记录数 / 输出字节、是否封口了 active；检索库另有前后段数 / 段字节、回收段数、
+新写段数、清掉的死文档槽位数；带向量的另有 `vector_rebuild`（NONE / MERGE / RATIO）、前后向量节点数与存活数、清掉的
+死节点数（RATIO = 重建那一刻精确值；MERGE = merge 前一刻的快照，并发删写时近似）、前后向量组件字节。字节都是盘上实测
+（向量字节含 `.prev`——上一代 base 要到下一次 base 才轮转掉，见 `doc/merge-policy-zh.md` §1.3）。库只写
+`report->struct_size` 覆盖到的前缀；`opts->struct_size` 没覆盖到 `vector_dead_ratio` 的旧调用方取缺省 0.2。
+
+- **KV merge 不碰 bm25 段**：`bitcask_merge` / `bitcask_merge_files` 只重写 data 文件（及 merge 收尾的死 posting 压实——
+  mmap 段不可原地压实，对封口段是空操作；全死段会被摘除）。死文档的 posting 只在两处物理回收：
+  ① checkpoint 静止点（`bitcask_checkpoint`、自动 checkpoint、merge 收尾、`bitcask_close`）的自动段合并——判据**写死**为
+  单段 `live ≤ doc_count / 2`、**每次至多一组**，没有写入就不会有 checkpoint 去触发它；② `bitcask_compact`（阈值可配，
+  一次做完全部够格段，不写的库也能回收）。段的现状用 `bitcask_segment_stats`（§13.14b）看。
+- 参数：`opts->struct_size` 不足 `flags` 末尾（没经 init）、未知 flag 位、`segment_dead_ratio` / `vector_dead_ratio` 越界 / NaN、
+  `report->struct_size` 不足首个字段 ⇒ `BITCASK_ERR_INVALID_OPTION`，不碰盘。
+- 只读句柄 ⇒ `BITCASK_ERR_READ_ONLY`；已关 ⇒ `BITCASK_ERR_CLOSED`；独占段超时（30 s）⇒ `BITCASK_ERR_IO`（已完成的 merge 不回滚）。
+  merge-only 旁车只做第 2、4 步（不封口、不碰段 / 向量、不写 checkpoint——检索索引归写者）。
+- 线程安全：与并发 put / delete / get / 检索安全（段换入与向量重建时本库暂停应用，查询经 pin / 图快照并发）。**锁要求**：compact 算一次
+  merge——同一目录同时只许一次 merge / compact（含 merge-only 旁车）。
+- 退休文件当场删除后，持旧定位的在途 get 走既有的重查重试（同 `bitcask_checkpoint` 入口排水的处境），迭代器 pin 了 fd。
+- 阻塞：merge + 段重写 + 向量重建 + checkpoint 的总时长；建议放在应用启动加载 / 空闲时调。
+
 ### 12.6 `bitcask_is_empty` / `bitcask_is_frozen`
 
 ```c
@@ -2080,6 +2146,34 @@ BITCASK_API void bitcask_term_stats_free(bitcask_term_stats_t* stats);
 
 ---
 
+### 13.14b `bitcask_segment_stats`（S88：bm25 段统计）
+
+```c
+typedef struct {
+    uint64_t  seg_id;
+    uint64_t  doc_count;   /* 段内文档槽位（含已删、被覆盖写的旧版本） */
+    uint64_t  live_docs;   /* 仍有效的 */
+    uint64_t  bytes;       /* 段文件 + live 旁车的盘上字节 */
+} bitcask_segment_stat_t;
+
+typedef struct {
+    size_t                  struct_size;  /* 库填 */
+    bitcask_segment_stat_t* segments;     /* count 项；count == 0 时 NULL */
+    size_t                  count;
+    uint64_t                total_docs, live_docs, bytes;  /* 合计 */
+} bitcask_segment_stats_t;
+
+BITCASK_API bitcask_error_t bitcask_segment_stats(bitcask_t* cask,
+                                                  bitcask_segment_stats_t** out,
+                                                  bitcask_fault_t* fault);
+BITCASK_API void bitcask_segment_stats_free(bitcask_segment_stats_t* stats);
+```
+
+已封口 bm25 段逐段的文档数 / 存活数 / 盘上字节（对应 C++ `Cask::segment_stats()`），按段清单序（≈ 年龄序）。
+尚未封口的 building 段（内存里，下次 checkpoint 才落盘）不在内。`doc_count - live_docs` 就是该段的死文档——它们的
+posting 仍占盘，到段回收（checkpoint 静止点 `live ≤ 1/2`，或 `bitcask_compact` 按阈值）才清。
+非检索库 ⇒ `BITCASK_ERR_NO_INDEX`；已关 ⇒ `BITCASK_ERR_CLOSED`。线程安全：是（并发写入时是某一刻的近似值）。
+
 ## 14. 向量检索（HNSW / IVF-RaBitQ / DiskANN）与 RRF 混合检索
 
 > 向量引擎由 `bitcask_options_t::vector_engine` 建库时选定（见 [§6.5](#65-bitcask_options_t打开选项)），持久化进 `bitcask.meta`。`HNSW`（默认，内存图）/ `IVFRQ`（IVF 磁盘段，10M-100M 推荐）/ `DISKANN`（Vamana 图，实验性）。以下接口对三引擎统一——查询参数 `ef` 在 IVF 引擎下按 `nprobe` 解释。
@@ -2178,6 +2272,34 @@ BITCASK_API bitcask_error_t bitcask_search_hybrid_filtered(
 
 ---
 
+### 14.8 `bitcask_vector_stats`（S88：向量索引统计）
+
+```c
+typedef struct {
+    size_t                  struct_size;  /* bitcask_vector_stats_init 填 */
+    bitcask_vector_engine_t engine;
+    uint32_t                dim;
+    uint64_t                total_nodes;  /* 索引条目，含软删死节点 */
+    uint64_t                live_nodes;   /* 其中仍存活的 */
+    uint64_t                bytes;        /* 本引擎组件文件的盘上字节 */
+} bitcask_vector_stats_t;
+
+BITCASK_API void bitcask_vector_stats_init(bitcask_vector_stats_t* stats);
+BITCASK_API bitcask_error_t bitcask_vector_stats(bitcask_t* cask,
+                                                 bitcask_vector_stats_t* stats,
+                                                 bitcask_fault_t* fault);
+```
+
+对应 C++ `Cask::vector_stats()`。条目：HNSW = 图节点；IVF / DiskANN = 封口段记录 + 内存窗口节点。删除 / 覆盖写只在
+docmap 里标死，`total_nodes - live_nodes` 就是还占内存与盘的死节点——到重建（merge 收尾，或 `bitcask_compact` 按
+`vector_dead_ratio`，§12.5d）才清。`bytes` = 库目录下本引擎组件文件之和：HNSW `vec.ckpt` / `.prev` / `.d<seq>` /
+`vec.vec` / `vec.qc8`，IVF `ivf.*`（含 `ivf.biv`），DiskANN `diskann.*`（含 `diskann.bda`）；还没 checkpoint 过 ⇒ 0。
+- 调用方分配、先 init；库只写 `struct_size` 覆盖到的前缀（以后尾部追加字段不破 ABI）。`struct_size` 不足 `engine`
+  末尾 ⇒ `BITCASK_ERR_INVALID_OPTION`。
+- 非检索库 ⇒ `BITCASK_ERR_NO_INDEX`；检索库但没配向量 ⇒ `BITCASK_ERR_INVALID_OPTION`；已关 ⇒ `BITCASK_ERR_CLOSED`。
+  只读句柄可用。
+- 线程安全：是（索引快照 + 批量 is_live；并发写入时是某一刻的近似值）。代价 O(条目数)，别放进热路径。
+
 ## 15. 内存管理：ownership 配对
 
 **FFI 头号事故来源**就是误配 `*_free`（泄漏 / double-free）。下表精确列出每个返回堆内存的函数 + 对应释放函数。所有 `*_free` 函数的语义均经 `c_api/*.cpp` 实现逐条核对（实现仅调用 `std::free`，与 C `free()` 等价）。
@@ -2191,6 +2313,7 @@ BITCASK_API bitcask_error_t bitcask_search_hybrid_filtered(
 | `bitcask_search_text_highlight` → `bitcask_search_result_ex_t*` | `bitcask_search_result_ex_free` | 逐 hit `free(key)` + 逐片段 `free(text)` + `free(highlights)`，再 `free(hits)`、`free(result)` | **不可**用 `bitcask_search_result_free` 释放（结构不同）|
 | `bitcask_analyze` → `bitcask_analyze_result_t*` | `bitcask_analyze_result_free` | 逐 token `free(term)`，再 `free(tokens)`、`free(normalized)`、`free(result)` | S80；接受 `NULL` |
 | `bitcask_term_stats` → `bitcask_term_stats_t*` | `bitcask_term_stats_free` | `free(df)`，再 `free(stats)` | S80；接受 `NULL` |
+| `bitcask_segment_stats` → `bitcask_segment_stats_t*` | `bitcask_segment_stats_free` | `free(segments)`，再 `free(stats)` | S88；接受 `NULL` |
 | `bitcask_meta_encode` → `bitcask_slice_t.data` | `bitcask_meta_blob_free` | `free(blob->data)` 并清零（幂等，接受 `NULL`）| `n == 0` 时返回空 blob，无需 free |
 | `bitcask_search_*_batch` → `bitcask_search_result_t**` | `bitcask_search_result_batch_free` | 逐元素调 `bitcask_search_result_free`（`NULL` no-op），最后 `free(results)` | 适用于 `search_text_batch / _vector_batch / _hybrid_batch` |
 | `bitcask_needs_merge` → `bitcask_needs_merge_t.files` | `bitcask_needs_merge_free` | 依次 `free(files[i])`，再 `free(files)`，最后置 `files = NULL`、`files_count = 0` | 即使 `needs == 0` 也调用以保证幂等（`files` 可能为 NULL → no-op）|
@@ -2208,6 +2331,7 @@ BITCASK_API bitcask_error_t bitcask_search_hybrid_filtered(
 | `bitcask_version_string()` | 库内 `BITCASK_VERSION_STRING` 字符串字面量（静态生命周期）|
 | `bitcask_options_init()` | 写入调用方栈/堆上的 `bitcask_options_t`，不分配 |
 | `bitcask_status()` / `bitcask_status_ex()` | 写入调用方栈/堆上的结构，无堆分配 |
+| `bitcask_compact()` 的 `report` / `bitcask_compact_options_init()` / `bitcask_compact_report_init()` | 写入调用方提供的结构，无堆分配（S88）|
 | `bitcask_iter_next()` / `_next_batch()` 的 `entry` | 由调用方提供，库写入字段；`key/value` 数据才是堆 |
 | `bitcask_range_options_init()` / `bitcask_range_iter_next()` 的 `entry` | 同上：结构由调用方提供，只有 `key/value` 数据在堆上 |
 | `bitcask_fault_t::detail` | 结构内嵌 512B 数组，随实例生命周期 |

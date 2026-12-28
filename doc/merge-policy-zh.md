@@ -7,17 +7,79 @@
 ## 1. 概述
 
 bitcask 的 merge **不会自动触发**——没有后台定时器，没有写入量阈值自动启动。
-调用方必须显式调用 `Cask::needs_merge()` 检查，再调 `Cask::merge()` 执行。
+调用方必须显式调用 `Cask::needs_merge()` 检查，再调 `Cask::merge()` 执行；
+或者一次调用 `Cask::compact()`（C `bitcask_compact`，S88，见 §1.1）。
 策略模块本身是**纯函数**：根据 `KeyDir::info()` 的 fstats 快照与可调参数
 算出一个 `Decision`，由 caller 喂给 `Merger` 真正干活。
 
-merge 是物理回收 HNSW 死节点（已 delete 文档向量）的唯一时机。delete 时
-向量节点留在 HNSW 图中，对应 ord 在 `Index` 里被标记为死，搜索通过
-`is_live` 软过滤；merge 时 `VectorPlugin::rebuild` 重建无死节点图。
+delete / 覆盖写时向量节点留在 HNSW 图中，对应 ord 在 `Index` 里被标记为死，搜索通过
+`is_live` 软过滤；物理回收只在重建时发生：merge 提交时 `VectorPlugin::rebuild` 重建无死节点图，
+或 S88 起 `Cask::compact` 按死节点占比自己重建（不依赖 KV 策略选中文件，见 §1.3）。
 
 策略实现是 legacy `bitcask:run_merge_triggers/2` + `summarize/2` 的纯函数
 移植。两段式决策（先 trigger 后选文件）与 legacy 一致——Riak 等下游有
 运维脚本依赖具体触发行为，**不要破坏**。
+
+### 1.1 一次调用的压缩：`Cask::compact`（S88）
+
+只调 `merge()` 不等于空间回来了（反馈 2026-12-28 no-auto-compaction：锦书真相库盘上 142 MiB、活数据 22.9 MiB）：
+
+- **active 文件从不进候选**——不先 `close_write_file`，刚覆盖写出的死数据要等 active 自然写满才可能被并；小库
+  永远只有一个 active 文件 ⇒ `needs_merge` 永远答「不需要」。
+- **merge 输入是「退休」而非当场删除**（B4 延迟删除队列）——文件到下一次 checkpoint 入口 / 下一次 merge / close
+  才删。只 merge 不 checkpoint 的长驻进程，盘上要到关库才降下来。
+- **KV merge 不碰 bm25 段**——见 §1.2。
+
+`Cask::compact(const CompactOptions&)` 把这些收成一步：封口 active（写锁不放）→ 选文件（`kPolicy` = 本文档的
+策略，同 `needs_merge`；`kAll` = 全部已封口文件）并 merge → 检索库在维护线程独占执行段回收并**在同一个独占闭包里**
+成对保存 checkpoint（段清单提交、被回收段文件删除；纯 KV 库只落 keydir 快照）→ 当场删除退休 data 文件。回报
+`CompactReport`（前后 data / 段 / 向量 / 目录字节、并了几个文件、删了几个退休文件、回收了几个段、向量是否重建
+及清掉的死节点数）。同一个独占闭包里还按死节点占比重建向量索引（§1.3）。并发契约同 `merge()`：
+与读写并发安全，同一目录同时只许一次 merge / compact（含 merge-only 旁车）。merge-only 旁车只做选文件 merge +
+删退休文件。
+
+### 1.2 bm25 段回收：什么时候发生
+
+段文件是 mmap、一次写成不改；删除 / 覆盖只翻段内 live 位，死文档的 posting 一直占盘，**只有重写段**才物理回收。
+KV `merge()` 重写的是 data 文件，不重写段（merge 收尾的死 posting 压实对 mmap 段是空操作，只摘全死段）。段重写只在两处：
+
+| 场合 | 判据 | 每次做多少 | 触发条件 |
+|------|------|-----------|---------|
+| checkpoint 静止点（`TextPlugin::maybe_merge_segments`：手动 / 自动 checkpoint、merge 收尾、close） | 单段 `live ≤ doc_count / 2`（写死）；否则同层段数 ≥ `merge_fan_in` 的同层收敛 | 至多一组（`merge_fan_in` 个） | 本库有写入使 bm25 脏（不写的库，flush 是空操作） |
+| `Cask::compact`（`TextPlugin::reclaim_segments`） | 段内死文档占比 ≥ `CompactOptions::segment_dead_ratio`（缺省 **0.2**，[0, 1] 可配；1 = 只摘全死段） | 全部够格段（每组 `merge_fan_in` 个，循环到没有） | 调用即做，不需要写入 |
+
+两处走同一条换入路径（登记输出段 → key 定位重指 → 摘除输入段），都在「本库暂停应用」的独占维护上下文里执行
+（checkpoint 的 flush 本身就在这里；compact 借 checkpoint 的同一个独占闭包），所以无并发写 / 删、无死位补拷窗口；
+查询并发安全（输入段由 pin 续命）。清单随该次 checkpoint 提交，被回收段的文件随之删除。
+逐段现状：`Cask::segment_stats()` / C `bitcask_segment_stats`（每段 `doc_count` / `live_docs` / 盘上字节）。
+
+### 1.3 向量死节点回收：什么时候发生
+
+向量索引里，删除 / 覆盖写只在 docmap 里把旧 ord 标死（检索经 `is_live` 软过滤），条目与盘上字节都还在，
+**只有重建**才物理回收。各引擎「重建」的含义：
+
+| 引擎 | `VectorEnginePlugin::rebuild()` | 盘上什么时候缩小 |
+|------|------|------|
+| HNSW（`VectorPlugin`） | `HnswIndex::clone_live` 结构化拷贝存活节点 + 原子换图；活集 payload 直接流式写新 `vec.vec` / `vec.qc8`；置自身 rebase | 紧跟的成对保存走 base：新图写 `vec.ckpt`、`.d` 链坍缩 |
+| IVF（`IvfPlugin`）/ DiskANN（`DiskannPlugin`） | 只置 rebase（`SealedSegmentVectorPlugin::rebuild`） | 紧跟的成对保存走 base：`save_component_base` 只枚举活条目（封口段 + 内存窗口）重建封口段 `ivf.biv` / `diskann.bda`、窗口清空 |
+
+IVF / DiskANN 的**任何一次 base**（close、链长 / `rebase_min_docs` 门、merge 收尾）本来就只收活条目，所以死条目
+最多存活到下一次 base；HNSW 的 base 则原样序列化整张图（含死节点），不重建就一直在。重建发生在两处：
+
+| 场合 | 判据 | 触发条件 |
+|------|------|---------|
+| KV merge 提交（`on_merge_commit` → `run_serialized(rebuild)`） | 无（merge 即重建） | KV 策略选中文件并 merge |
+| `Cask::compact`（S88） | 死节点占比 ≥ `CompactOptions::vector_dead_ratio`（缺省 **0.2**，[0, 1]；且至少一个死节点；1 = 只在全死时） | 调用即判；**本次第 ② 步已 merge 过 ⇒ 不再按阈值重复**（回报 `kMerge`） |
+
+compact 的重建与 bm25 段回收放在同一个 checkpoint 独占闭包里、成对保存之前：维护线程独占（本库暂停应用 ⇒ 无并发
+insert，单写者成立；与 merge 收尾 `run_serialized` 的重建同等或更强的串行保证），查询经图 / 段快照并发；随后同一次
+保存里插件自身的 rebase 标志让向量组件走 base。merge-only 旁车不碰向量（与段回收一致）。`CompactOptions::reclaim_vectors
+= false`（C `BITCASK_COMPACT_SKIP_VECTORS`）关掉这一步；merge 收尾的重建不受影响。
+
+盘上字节口径：`Cask::vector_stats()` / C `bitcask_vector_stats` 与回报里的 `vector_bytes_*` 都是库目录下本引擎组件
+文件之和——base ckpt + **`.prev`（上一代 base，崩溃回退用）** + `.d` 链 + 侧车。`.prev` 意味着重建后第一次 base
+还留着旧图（HNSW 的 `vec.ckpt.prev`），下一次 base 才轮转掉；向量维度很小（几十维以下）时图邻接（每节点 ~2M 个 u32）
+压过向量本身，重建当次的总字节可能不降反升，维度到 100 以上时向量 payload 占主导、重建当次即明显缩小。
 
 ## 2. 两段式决策
 
@@ -298,6 +360,8 @@ struct Reason {
 | `src/merge/merge_policy.cpp` | `summarize` / `decide` / `per_file_reasons` / `cap_size` 实现 |
 | `include/bitcask/merger.hpp` + `src/merge/merger.cpp` | `Merger` / `MergeRunner`（真正 fold + 重写） |
 | `src/cask/cask.cpp` | `Cask::needs_merge`（caller 责任实现）+ `Cask::merge`（V4 Pipeline Contract） |
+| `src/cask/cask.cpp` `Cask::compact` / `src/search/text_plugin.cpp` `TextPlugin::reclaim_segments` | S88 一次调用的压缩 + 可配阈值的段回收（§1.1 / §1.2） |
+| `src/search/vector_plugin.cpp` `VectorPlugin::rebuild` / `include/bitcask/detail/sealed_segment_vector_plugin.hpp` | 向量重建（HNSW clone_live；IVF / DiskANN 置 rebase 由 base 只收活条目）；S88 compact 按死节点占比调用（§1.3） |
 | `include/bitcask/keydir.hpp` | `KeyDir::info()` 拿 fstats 快照 |
 | `doc/hnsw-lifecycle-zh.md` | HNSW 图完整生命周期（merge 中 `VectorPlugin::rebuild` 物理清死） |
 | `doc/recovery-unified-checkpoint-design-zh.md` | 恢复 / checkpoint 设计（merge 末尾 paired save 流程） |

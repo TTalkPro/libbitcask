@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 #include "bitcask/detail/path_utf8.hpp"
 
@@ -290,6 +291,17 @@ public:
         std::shared_lock lk(list_mu_);
         return std::vector<std::shared_ptr<const SealedSegment>>(
             segments_.begin(), segments_.end());
+    }
+    // S88:清单条目 + 段对象的成对快照(shared 锁下拷贝;段统计用,任意线程可调)。
+    [[nodiscard]] std::vector<std::pair<Entry, std::shared_ptr<const SealedSegment>>>
+    snapshot_entries() const {
+        std::shared_lock lk(list_mu_);
+        std::vector<std::pair<Entry, std::shared_ptr<const SealedSegment>>> out;
+        out.reserve(entries_.size());
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            out.emplace_back(entries_[i], segments_[i]);
+        }
+        return out;
     }
     // 清单条目视图(与 segments_view 平行;key_to_location_ 重建需 seg_id)。
     [[nodiscard]] std::span<const Entry> entries_view() const { return entries_; }

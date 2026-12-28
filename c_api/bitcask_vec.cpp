@@ -3,6 +3,9 @@
 // internal.h::finish_single 物化结果/翻译错误。
 #include "internal.h"
 
+#include <cstddef>  // offsetof
+#include <cstdio>   // snprintf
+
 using namespace bitcask::capi;
 
 namespace meta = bitcask::meta;
@@ -166,6 +169,52 @@ BITCASK_API bitcask_error_t bitcask_search_hybrid_filtered(
     return finish_single(
         as_cpp_cask(cask)->search_hybrid(text_sv, vec_span, k, pf.get()), out,
         fault);
+    });
+}
+
+// S88：向量索引统计。
+BITCASK_API void bitcask_vector_stats_init(bitcask_vector_stats_t* stats) {
+    if (!stats) return;
+    std::memset(stats, 0, sizeof(*stats));
+    stats->struct_size = sizeof(bitcask_vector_stats_t);
+}
+
+BITCASK_API bitcask_error_t bitcask_vector_stats(bitcask_t* cask,
+                                                 bitcask_vector_stats_t* stats,
+                                                 bitcask_fault_t* fault) {
+    return guarded(fault, [&]() -> bitcask_error_t {
+    if (!cask || !stats) return BITCASK_ERR_INVALID_OPTION;
+    constexpr std::size_t kNeed =
+        offsetof(bitcask_vector_stats_t, engine) + sizeof(stats->engine);
+    if (stats->struct_size < kNeed) {
+        if (fault) {
+            fault->code = BITCASK_ERR_INVALID_OPTION;
+            fault->errnum = 0;
+            snprintf(fault->detail, BITCASK_DETAIL_MAX,
+                     "vector_stats: struct_size too small (call bitcask_vector_stats_init first)");
+        }
+        return BITCASK_ERR_INVALID_OPTION;
+    }
+    auto res = as_cpp_cask(cask)->vector_stats();
+    if (!res) {
+        to_c_error(res.error(), fault);
+        return to_c_error_kind(res.error().kind);
+    }
+    bitcask_vector_stats_t r;
+    std::memset(&r, 0, sizeof(r));
+    r.engine      = static_cast<bitcask_vector_engine_t>(res->engine);
+    r.dim         = res->dim;
+    r.total_nodes = res->total_nodes;
+    r.live_nodes  = res->live_nodes;
+    r.bytes       = res->bytes;
+    // 只写调用方认得的前缀（struct_size 本身不动）。
+    const std::size_t n = std::min(stats->struct_size, sizeof(r));
+    constexpr std::size_t kHead = sizeof(r.struct_size);
+    if (n > kHead) {
+        std::memcpy(reinterpret_cast<char*>(stats) + kHead,
+                    reinterpret_cast<const char*>(&r) + kHead, n - kHead);
+    }
+    return BITCASK_OK;
     });
 }
 

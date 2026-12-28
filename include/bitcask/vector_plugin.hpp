@@ -129,6 +129,9 @@ public:
 
     // 图节点数（含软删死节点；观测用）。无图 = 0。
     [[nodiscard]] std::size_t size() const override;
+    // S88：图节点数 + 其中存活的（批量 is_live）。非虚；任意线程可调（图快照 + 原子节点计数，
+    // 并发写入时是某一刻的近似值）。无图 = 全零。
+    [[nodiscard]] VectorNodeStats node_stats() const;
 
     // 图句柄（legacy 统一 ckpt 容器路径用；P5 随 legacy 收编后删除）。
     [[nodiscard]] std::shared_ptr<HnswIndex> graph() const {

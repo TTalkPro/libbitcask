@@ -3648,6 +3648,13 @@ std::expected<void, CaskFault> Cask::checkpoint() {
                                      "checkpoint: read-only cask"));
     }
     std::lock_guard<std::mutex> lk(ckpt_mu_);
+    return checkpoint_locked({});
+}
+
+// S88：checkpoint 主体（原 checkpoint() 持 ckpt_mu_ 之后的部分原样提出）。in_exclusive 在成对
+// 保存的同一独占闭包里先跑——compact 的段回收借此拿到与 flush 同一静止点（本库应用暂停）。
+std::expected<void, CaskFault> Cask::checkpoint_locked(
+    const std::function<void()>& in_exclusive) {
     if (!text_) {
         // 纯 KV 库：keydir 快照即全部（调用线程直写；并发调用由 ckpt_mu_ 串行）。
         write_authority_snapshot();
@@ -3664,7 +3671,8 @@ std::expected<void, CaskFault> Cask::checkpoint() {
         }
         auto wms0 = collect_snapshot_watermarks();
         const int r = run_exclusive_and_wait(
-            [this, search_ckpt, wms = std::move(wms0)] {
+            [this, search_ckpt, wms = std::move(wms0), in_exclusive] {
+                if (in_exclusive) in_exclusive();
                 const std::uint64_t wm = index_coverage();  // 暂停时刻前缀
                 if (!save_search_ckpt_paired(search_ckpt, wm, wms, {})) {
                     return false;
@@ -3684,6 +3692,7 @@ std::expected<void, CaskFault> Cask::checkpoint() {
         return {};
     }
     // 池已停 / 无索引池（理论不可达）：此刻无并发应用，调用线程直跑。
+    if (in_exclusive) in_exclusive();
     auto wms0 = collect_snapshot_watermarks();
     const std::uint64_t wm = index_coverage();
     if (!save_search_ckpt_paired(search_ckpt, wm, wms0, {})) {
@@ -3693,6 +3702,295 @@ std::expected<void, CaskFault> Cask::checkpoint() {
     // P5-MEM-2: 同步路径同样推进水位（防冗余自动 ckpt）。
     last_ckpt_ord_.store(wm, std::memory_order_relaxed);
     return {};
+}
+
+namespace {
+// S88：库目录体量（compact 回报）。data = 顶层 `*.bitcask.data`；total = 递归全部普通文件。
+struct DirBytes {
+    std::uint64_t data_files = 0;
+    std::uint64_t data_bytes = 0;
+    std::uint64_t total_bytes = 0;
+};
+DirBytes measure_dir(const std::string& dirname) {
+    DirBytes d;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto root = bitcask::detail::from_utf8(dirname);
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec) || fec) continue;
+        const auto sz = it->file_size(fec);
+        if (fec) continue;  // 并发删除：跳过
+        d.total_bytes += sz;
+        if (it.depth() == 0 &&
+            fileops::parse_data_tstamp(bitcask::detail::to_utf8(it->path()))) {
+            ++d.data_files;
+            d.data_bytes += sz;
+        }
+    }
+    return d;
+}
+
+// S88：向量引擎组件文件的名字前缀（库目录顶层）。HNSW：vec.ckpt[.prev|.dN] + vec.vec / vec.qc8；
+// IVF：ivf.ckpt… + ivf.biv；DiskANN：diskann.ckpt… + diskann.bda（见各插件 comp_path / 侧车扩展名）。
+const char* vector_file_prefix(meta::VectorEngine e) {
+    switch (e) {
+        case meta::VectorEngine::kIvfRq:   return "ivf.";
+        case meta::VectorEngine::kDiskann: return "diskann.";
+        case meta::VectorEngine::kHnsw:    break;
+    }
+    return "vec.";
+}
+
+std::uint64_t measure_vector_files(const std::string& dirname, meta::VectorEngine e) {
+    namespace fs = std::filesystem;
+    const std::string prefix = vector_file_prefix(e);
+    std::uint64_t total = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(bitcask::detail::from_utf8(dirname), ec), end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec) || fec) continue;
+        if (!bitcask::detail::to_utf8(it->path().filename()).starts_with(prefix)) continue;
+        const auto sz = it->file_size(fec);
+        if (!fec) total += sz;  // 并发删除（.prev 轮转 / 链坍缩）：跳过
+    }
+    return total;
+}
+
+// S88：按引擎分发到具体类型的非虚 node_stats（VectorEnginePlugin 不加虚函数；工厂同一分发）。
+vec::VectorNodeStats vector_node_stats(meta::VectorEngine e,
+                                       const vec::VectorEnginePlugin& p) {
+    switch (e) {
+        case meta::VectorEngine::kIvfRq:
+            return static_cast<const vec::IvfPlugin&>(p).node_stats();
+        case meta::VectorEngine::kDiskann:
+            return static_cast<const vec::DiskannPlugin&>(p).node_stats();
+        case meta::VectorEngine::kHnsw:
+            break;
+    }
+    return static_cast<const vec::VectorPlugin&>(p).node_stats();
+}
+
+// S88：compact 的向量回收结果（独占闭包可能在超时之后才跑——写进共享块，不引用 compact 栈帧）。
+struct VectorReclaimResult {
+    bool          rebuilt = false;
+    std::uint64_t dropped = 0;
+};
+}  // namespace
+
+std::expected<VectorStats, CaskFault> Cask::vector_stats() {
+    if (is_closed()) return std::unexpected(err(CaskError::kClosed, "cask is closed"));
+    if (!text_ || !vec_plugin_) {
+        return std::unexpected(err(CaskError::kNoIndex,
+                                   "vector_stats: cask has no search index"));
+    }
+    if (!vec_plugin_->enabled()) {
+        return std::unexpected(err(CaskError::kInvalidOption,
+                                   "vector_stats: collection has no vector config"));
+    }
+    VectorStats st;
+    st.engine = meta_config_.vector_engine;
+    st.dim = vec_plugin_->dim();
+    const auto ns = vector_node_stats(st.engine, *vec_plugin_);
+    st.total_nodes = ns.total_nodes;
+    st.live_nodes = ns.live_nodes;
+    st.bytes = measure_vector_files(dirname_, st.engine);
+    return st;
+}
+
+std::expected<std::vector<text::SegmentStat>, CaskFault> Cask::segment_stats() {
+    if (is_closed()) return std::unexpected(err(CaskError::kClosed, "cask is closed"));
+    if (!text_) {
+        return std::unexpected(err(CaskError::kNoIndex,
+                                   "segment_stats: cask has no search index"));
+    }
+    return text_->segment_stats();
+}
+
+// S88：一次调用的压缩（语义 / 并发契约见 cask.hpp 声明）。
+std::expected<CompactReport, CaskFault> Cask::compact(const CompactOptions& co) {
+    WriteOpGate gate(this);  // close() 等本调用完成（同 checkpoint）
+    if (is_closed()) return std::unexpected(err(CaskError::kClosed, "cask is closed"));
+    if (!opts_.read_write && !opts_.merge_only) {  // merge_only 旁车可 merge（read_write 可能为假）
+        return std::unexpected(err(CaskError::kReadOnly, "compact: read-only cask"));
+    }
+    if (!(co.segment_dead_ratio >= 0.0 && co.segment_dead_ratio <= 1.0)) {  // 含 NaN
+        return std::unexpected(err(CaskError::kInvalidOption,
+            "compact: segment_dead_ratio must be within [0, 1]"));
+    }
+    if (!(co.vector_dead_ratio >= 0.0 && co.vector_dead_ratio <= 1.0)) {  // 含 NaN
+        return std::unexpected(err(CaskError::kInvalidOption,
+            "compact: vector_dead_ratio must be within [0, 1]"));
+    }
+    if (co.files != CompactOptions::FileSelection::kPolicy &&
+        co.files != CompactOptions::FileSelection::kAll) {
+        return std::unexpected(err(CaskError::kInvalidOption,
+            "compact: unknown file selection"));
+    }
+    const bool own_search = text_ && !opts_.merge_only;
+    // S88 向量回收：检索库带向量、非旁车（旁车不碰向量，与段回收一致）。
+    const bool own_vectors = own_search && vec_plugin_ && vec_plugin_->enabled();
+    const meta::VectorEngine vengine = meta_config_.vector_engine;
+
+    CompactReport rep;
+    const auto sum_vectors = [&](std::uint64_t& nodes, std::uint64_t& live,
+                                 std::uint64_t& bytes) {
+        if (!own_vectors) return;
+        const auto ns = vector_node_stats(vengine, *vec_plugin_);
+        nodes = ns.total_nodes;
+        live = ns.live_nodes;
+        bytes = measure_vector_files(dirname_, vengine);
+    };
+    const auto sum_segments = [&](std::uint64_t& n, std::uint64_t& bytes) {
+        n = 0;
+        bytes = 0;
+        if (!own_search) return;
+        for (const auto& st : text_->segment_stats()) {
+            ++n;
+            bytes += st.bytes;
+        }
+    };
+    {
+        const auto d = measure_dir(dirname_);
+        rep.data_files_before = d.data_files;
+        rep.data_bytes_before = d.data_bytes;
+        rep.total_bytes_before = d.total_bytes;
+        sum_segments(rep.segments_before, rep.segment_bytes_before);
+        sum_vectors(rep.vector_nodes_before, rep.vector_live_before, rep.vector_bytes_before);
+    }
+
+    // ① 封口 active：同 close_write_file 的落盘与换下，但**不放写锁**（compact 之后别的进程不该
+    // 趁机拿到写者身份）。下次写入 ensure_active_writer 见 active_data_ 空、锁仍在 ⇒ 直接建新文件。
+    if (co.seal_active && !opts_.merge_only) {
+        std::lock_guard<std::mutex> wlk(write_mu_);
+        if (is_closed()) return std::unexpected(err(CaskError::kClosed, "cask is closed"));
+        if (active_data_ && active_data_->size() > 0) {
+            if (auto r = maybe_group_commit(/*force*/ true); !r) {
+                return std::unexpected(r.error());
+            }
+            if (!opts_.o_sync) {
+                if (auto sr = active_data_->sync(); !sr) {
+                    return std::unexpected(io_fault(sr.error().errnum,
+                                                    std::string(active_data_->path())));
+                }
+            }
+            {
+                std::unique_lock lk(read_cache_mu_);
+                active_data_.reset();  // 在途读者持 shared_ptr，旧对象由引用计数续命
+            }
+            active_file_id_ = 0;
+            rep.active_sealed = true;
+        }
+    }
+
+    // ② 选文件 + merge。
+    std::vector<std::string> files;
+    if (co.files == CompactOptions::FileSelection::kAll) {
+        // 与 needs_merge 同源、同一排除规则（active / merge_only 旁车排除 live writer 的文件）。
+        auto fst = authority_->fstats();
+        if (fst.empty()) fst = authority_->state().manifest_fstats();
+        const std::uint32_t exclude_id =
+            opts_.merge_only ? merger_writer_active_id_
+                             : active_file_id_.load(std::memory_order_relaxed);
+        for (const auto& f : fst) {
+            if (opts_.merge_only) {
+                if (exclude_id != 0 && f.file_id >= exclude_id) continue;
+            } else if (exclude_id != 0 && f.file_id == exclude_id) {
+                continue;
+            }
+            files.push_back(merge::summarize(dirname_, f).filename);
+        }
+    } else {
+        auto n = needs_merge();
+        if (n.needs) files = std::move(n.files);
+    }
+    bool merged = false;
+    if (!files.empty()) {
+        rep.files_merged = files.size();
+        // merge 收尾的向量重建（on_merge_commit）清掉的就是此刻的死节点——merge 前取一次快照记账。
+        vec::VectorNodeStats pre_merge{};
+        if (own_vectors) pre_merge = vector_node_stats(vengine, *vec_plugin_);
+        auto mr = merge(files);
+        if (!mr) return std::unexpected(mr.error());
+        rep.merge = std::move(*mr);
+        merged = true;
+        if (own_vectors) {
+            // 检索库的 merge 把向量插件登记为参与者，提交即投递重建（run_serialized，FIFO 先于下方
+            // 独占闭包）——这里不再按阈值重复重建。
+            rep.vector_rebuild = CompactReport::VectorRebuild::kMerge;
+            rep.vector_nodes_dropped = pre_merge.total_nodes - pre_merge.live_nodes;
+        }
+    }
+
+    // ③ 段回收 + checkpoint（merge_only 旁车不写 checkpoint，见 S58）。
+    if (!opts_.merge_only) {
+        if (is_closed()) return std::unexpected(err(CaskError::kClosed, "cask is closed"));
+        std::lock_guard<std::mutex> lk(ckpt_mu_);
+        auto seg = std::make_shared<text::SegmentReclaimStats>();
+        auto vrc = std::make_shared<VectorReclaimResult>();
+        const bool do_segments = own_search && co.reclaim_segments;
+        const bool do_vectors = own_vectors && co.reclaim_vectors && !merged;
+        std::function<void()> reclaim;
+        if (do_segments || do_vectors) {
+            // 独占闭包可能在超时之后才跑——结果写进共享块，不引用本栈帧。
+            // 向量重建与 merge 收尾的重建同一安全点：维护线程独占（本库暂停应用 ⇒ 无并发 insert，
+            // 单写者成立），查询经图 / 段快照并发；随后同一闭包的成对保存里，插件自身 rebase 标志
+            // （rebuild 置位）让向量组件走 base——HNSW 写新图，IVF / DiskANN 只收活条目重建封口段。
+            reclaim = [this, seg, vrc, do_segments, do_vectors, vengine,
+                       sthr = co.segment_dead_ratio, vthr = co.vector_dead_ratio] {
+                if (do_segments) *seg = text_->reclaim_segments(sthr);
+                if (do_vectors) {
+                    const auto ns = vector_node_stats(vengine, *vec_plugin_);
+                    const std::uint64_t dead = ns.total_nodes - ns.live_nodes;
+                    if (dead > 0 &&
+                        static_cast<double>(dead) >=
+                            vthr * static_cast<double>(ns.total_nodes)) {
+                        vec_plugin_->rebuild();
+                        vrc->rebuilt = true;
+                        vrc->dropped = dead;
+                    }
+                }
+            };
+        }
+        auto cr = checkpoint_locked(reclaim);
+        if (!cr) return std::unexpected(cr.error());
+        rep.segments_reclaimed = seg->segments_reclaimed;
+        rep.segments_written = seg->segments_written;
+        rep.segment_docs_dropped = seg->docs_dropped;
+        if (vrc->rebuilt) {
+            rep.vector_rebuild = CompactReport::VectorRebuild::kRatio;
+            rep.vector_nodes_dropped = vrc->dropped;
+        }
+    }
+
+    // ④ 退休 data 文件当场删除。与 checkpoint() 入口的排水同一处境：merge 已把定位全部搬走并
+    // 提交，持旧定位的在途 get 经 S13-F5 重查重试，迭代器 pin 了 fd。
+    {
+        std::size_t queued = 0;
+        {
+            std::lock_guard<std::mutex> rl(retired_mu_);
+            queued = retired_files_.size();
+        }
+        drain_retired_files();
+        std::size_t left = 0;
+        {
+            std::lock_guard<std::mutex> rl(retired_mu_);
+            left = retired_files_.size();
+        }
+        rep.files_removed = queued > left ? queued - left : 0;
+    }
+
+    {
+        const auto d = measure_dir(dirname_);
+        rep.data_files_after = d.data_files;
+        rep.data_bytes_after = d.data_bytes;
+        rep.total_bytes_after = d.total_bytes;
+        sum_segments(rep.segments_after, rep.segment_bytes_after);
+        sum_vectors(rep.vector_nodes_after, rep.vector_live_after, rep.vector_bytes_after);
+    }
+    return rep;
 }
 
 // S14-1：自动 checkpoint 的提交点。写路径释放 write_mu_ 后调用（WriteOpGate

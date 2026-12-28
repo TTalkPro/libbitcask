@@ -891,6 +891,28 @@ target_link_libraries(bitcask_s86_search_k_bounds_test PRIVATE
 )
 gtest_discover_tests(bitcask_s86_search_k_bounds_test ${_bitcask_test_props})
 
+# S88：一次调用的压缩 Cask::compact——纯 KV 覆盖写回到接近活数据、退休文件当场删；检索库死文档段在不写的情况下
+# 回收、检索结果不变；段回收阈值可配；段统计；merge_only 旁车；与并发写者 / 查询同时跑（TSan）。
+add_executable(bitcask_s88_compact_test s88_compact_test.cpp)
+target_link_libraries(bitcask_s88_compact_test PRIVATE
+    GTest::gtest_main
+    bitcask_cask
+    bitcask_warnings
+    bitcask_sanitizers
+)
+gtest_discover_tests(bitcask_s88_compact_test ${_bitcask_test_props})
+
+# S88：compact 的向量回收——KV 策略选不中文件时按死节点占比重建向量索引（HNSW / IVF / DiskANN），盘上向量文件
+# 缩小、top-k 不变、重开一致；阈值 / 跳过位；merge 已重建不重复；向量统计；与并发写者 / 向量查询同时跑（TSan）。
+add_executable(bitcask_s88_vector_reclaim_test s88_vector_reclaim_test.cpp)
+target_link_libraries(bitcask_s88_vector_reclaim_test PRIVATE
+    GTest::gtest_main
+    bitcask_cask
+    bitcask_warnings
+    bitcask_sanitizers
+)
+gtest_discover_tests(bitcask_s88_vector_reclaim_test ${_bitcask_test_props})
+
 # S17-1：index.manifest 格式测试——header-only（只需 gtest + zlib via codec）。
 add_executable(bitcask_index_manifest_test index_manifest_test.cpp)
 target_link_libraries(bitcask_index_manifest_test PRIVATE

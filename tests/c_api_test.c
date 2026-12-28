@@ -1,6 +1,8 @@
 #include "bitcask_c.h"
 #include <assert.h>
 #include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -63,6 +65,9 @@ static const char* const kAllTestDirs[] = {
     TDIR("s80"),
     TDIR("vhbatch"),
     TDIR("kbounds"),
+    TDIR("compactkv"),
+    TDIR("compactidx"),
+    TDIR("compactvec"),
 };
 
 static void cleanup_all_test_dirs(void) {
@@ -3339,6 +3344,383 @@ static int test_search_k_bounds(void) {
 }
 #undef KB_CHECK
 
+#define CP_CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "FAIL test_compact: line %d: %s\n", __LINE__, #cond); \
+    if (cask) bitcask_close(cask); return 1; } } while (0)
+
+/* S88（feedbacks/2026-12-28-no-auto-compaction-truth-store-grows-segments-reclaim-gated.md）：
+ * bitcask_compact 一次调用回收——纯 KV 覆盖写后回到接近活数据大小、退休文件当场删；检索库
+ * 死文档段在无后续写入时被回收、检索结果不变；阈值可配；段统计；选项 / 回报的 struct_size 纪律。
+ * ⚠ 调用 ⛔ 写进 assert（Release 带 NDEBUG 会整个编掉）。 */
+static size_t cp_hits(bitcask_t* cask, const char* q, const char* want_key) {
+    bitcask_search_result_t* r = NULL;
+    bitcask_fault_t f;
+    if (bitcask_search_text(cask, q, 1000, &r, &f) != BITCASK_OK || !r) return (size_t)-1;
+    size_t n = r->count;
+    if (want_key) {
+        int found = 0;
+        for (size_t i = 0; i < r->count; i++) {
+            if (strcmp(r->hits[i].key, want_key) == 0) found = 1;
+        }
+        if (!found) n = (size_t)-2;
+    }
+    bitcask_search_result_free(r);
+    return n;
+}
+
+static int test_compact(void) {
+    bitcask_t* cask = NULL;
+    bitcask_fault_t fault;
+    bitcask_options_t opts;
+
+    /* 选项 / 回报 init */
+    bitcask_compact_options_t co;
+    bitcask_compact_options_init(&co);
+    CP_CHECK(co.struct_size == sizeof(bitcask_compact_options_t));
+    CP_CHECK(co.flags == 0);
+    CP_CHECK(co.segment_dead_ratio > 0.19 && co.segment_dead_ratio < 0.21);
+    bitcask_compact_report_t rep;
+    bitcask_compact_report_init(&rep);
+    CP_CHECK(rep.struct_size == sizeof(bitcask_compact_report_t));
+
+    /* ---- 纯 KV：同一批 key 覆盖写 10 轮 ---- */
+    const char* kvdir = TDIR("compactkv");
+    rmrf(kvdir);
+    bitcask_options_init(&opts);
+    opts.read_write = 1;
+    opts.max_file_size = 64 * 1024;
+    CP_CHECK(bitcask_open(kvdir, &opts, &cask, &fault) == BITCASK_OK);
+    char val[400];
+    for (int rev = 0; rev < 10; rev++) {
+        memset(val, 'a' + rev, sizeof val);
+        for (int i = 0; i < 200; i++) {
+            char key[16];
+            snprintf(key, sizeof key, "k%03d", i);
+            CP_CHECK(bitcask_put(cask, (bitcask_slice_t){key, strlen(key)},
+                                 (bitcask_slice_t){val, sizeof val}, 0, &fault) == BITCASK_OK);
+        }
+    }
+    /* 未经 init 的选项 / 未知位 / 越界阈值 ⇒ INVALID_OPTION，不碰盘 */
+    bitcask_compact_options_t bad = co;
+    bad.struct_size = 0;
+    CP_CHECK(bitcask_compact(cask, &bad, NULL, &fault) == BITCASK_ERR_INVALID_OPTION);
+    bad = co;
+    bad.flags = 0x80u;
+    CP_CHECK(bitcask_compact(cask, &bad, NULL, &fault) == BITCASK_ERR_INVALID_OPTION);
+    bad = co;
+    bad.segment_dead_ratio = 1.5;
+    CP_CHECK(bitcask_compact(cask, &bad, NULL, &fault) == BITCASK_ERR_INVALID_OPTION);
+    bitcask_compact_report_t badrep;
+    memset(&badrep, 0, sizeof badrep);
+    CP_CHECK(bitcask_compact(cask, NULL, &badrep, &fault) == BITCASK_ERR_INVALID_OPTION);
+
+    bitcask_compact_report_init(&rep);
+    CP_CHECK(bitcask_compact(cask, NULL, &rep, &fault) == BITCASK_OK);
+    CP_CHECK(rep.active_sealed == 1);
+    CP_CHECK(rep.files_merged >= 2);
+    CP_CHECK(rep.files_removed == rep.files_merged);
+    CP_CHECK(rep.data_bytes_before > 600000);            /* ≈ 200 × 400 × 10 */
+    CP_CHECK(rep.data_bytes_after < 200 * 400 * 2);        /* 回到接近活数据（≈ 80 KB 加记录头） */
+    CP_CHECK(rep.data_files_after < rep.data_files_before);
+    CP_CHECK(rep.merge_records_kept == 200);
+    CP_CHECK(rep.segments_before == 0 && rep.segments_after == 0);
+    for (int i = 0; i < 200; i += 37) {
+        char key[16];
+        snprintf(key, sizeof key, "k%03d", i);
+        bitcask_get_result_t* g = NULL;
+        CP_CHECK(bitcask_get(cask, (bitcask_slice_t){key, strlen(key)}, &g, &fault) == BITCASK_OK);
+        const int ok = g->value.size == sizeof val && ((const char*)g->value.data)[0] == 'a' + 9;
+        bitcask_get_result_free(g);
+        CP_CHECK(ok);
+    }
+    /* 段统计：纯 KV ⇒ NO_INDEX */
+    bitcask_segment_stats_t* ss = NULL;
+    CP_CHECK(bitcask_segment_stats(cask, &ss, &fault) == BITCASK_ERR_NO_INDEX);
+    CP_CHECK(ss == NULL);
+    /* 前缀回报：只认得到 data_files_before 的旧调用方 ⇒ 之后的字段不被写 */
+    {
+        bitcask_compact_report_t small;
+        memset(&small, 0xAB, sizeof small);
+        small.struct_size = offsetof(bitcask_compact_report_t, data_files_before) + sizeof(uint64_t);
+        CP_CHECK(bitcask_compact(cask, NULL, &small, &fault) == BITCASK_OK);
+        CP_CHECK(small.data_files_after == 0xABABABABABABABABULL);
+    }
+    bitcask_close(cask);
+    cask = NULL;
+
+    /* ---- 检索库：死 45% 的段，checkpoint 不回收；compact 在不写的情况下回收 ---- */
+    const char* idxdir = TDIR("compactidx");
+    rmrf(idxdir);
+    bitcask_options_init(&opts);
+    opts.read_write = 1;
+    opts.enable_search = 1;
+    opts.analyzer_type = BITCASK_ANALYZER_WHITESPACE;
+    CP_CHECK(bitcask_open(idxdir, &opts, &cask, &fault) == BITCASK_OK);
+    for (int i = 0; i < 100; i++) {
+        char key[16], text[64];
+        snprintf(key, sizeof key, "d%03d", i);
+        snprintf(text, sizeof text, "alpha common t%03d", i);
+        bitcask_doc_input_t doc;
+        memset(&doc, 0, sizeof doc);
+        doc.text = (bitcask_slice_t){text, strlen(text)};
+        CP_CHECK(bitcask_put_doc(cask, (bitcask_slice_t){key, strlen(key)}, &doc, 0, &fault) == BITCASK_OK);
+    }
+    CP_CHECK(bitcask_checkpoint(cask, &fault) == BITCASK_OK);
+    for (int i = 0; i < 40; i++) {   /* 覆盖写 40 篇 */
+        char key[16], text[64];
+        snprintf(key, sizeof key, "d%03d", i);
+        snprintf(text, sizeof text, "beta common t%03d", i);
+        bitcask_doc_input_t doc;
+        memset(&doc, 0, sizeof doc);
+        doc.text = (bitcask_slice_t){text, strlen(text)};
+        CP_CHECK(bitcask_put_doc(cask, (bitcask_slice_t){key, strlen(key)}, &doc, 0, &fault) == BITCASK_OK);
+    }
+    for (int i = 40; i < 45; i++) {  /* 删 5 篇 */
+        char key[16];
+        snprintf(key, sizeof key, "d%03d", i);
+        CP_CHECK(bitcask_delete(cask, (bitcask_slice_t){key, strlen(key)}, 0, &fault) == BITCASK_OK);
+    }
+    CP_CHECK(bitcask_checkpoint(cask, &fault) == BITCASK_OK);
+    bitcask_close(cask);
+    cask = NULL;
+    CP_CHECK(bitcask_open(idxdir, &opts, &cask, &fault) == BITCASK_OK);  /* 之后不再写 */
+
+    CP_CHECK(bitcask_segment_stats(cask, &ss, &fault) == BITCASK_OK);
+    CP_CHECK(ss->struct_size == sizeof(bitcask_segment_stats_t));
+    CP_CHECK(ss->count >= 2);
+    CP_CHECK(ss->total_docs == 140 && ss->live_docs == 95);
+    {
+        uint64_t sum_bytes = 0;
+        int has_45 = 0;
+        for (size_t i = 0; i < ss->count; i++) {
+            sum_bytes += ss->segments[i].bytes;
+            CP_CHECK(ss->segments[i].bytes > 0);
+            if (ss->segments[i].doc_count == 100 && ss->segments[i].live_docs == 55) has_45 = 1;
+        }
+        CP_CHECK(sum_bytes == ss->bytes);
+        CP_CHECK(has_45);
+    }
+    bitcask_segment_stats_free(ss);
+    ss = NULL;
+
+    CP_CHECK(cp_hits(cask, "alpha", "d050") == 55);
+    CP_CHECK(cp_hits(cask, "beta", "d010") == 40);
+    CP_CHECK(cp_hits(cask, "common", NULL) == 95);
+    CP_CHECK(cp_hits(cask, "t042", NULL) == 0);
+
+    /* 阈值 0.5：死 45% 的段不够格 */
+    bitcask_compact_options_init(&co);
+    co.segment_dead_ratio = 0.5;
+    bitcask_compact_report_init(&rep);
+    CP_CHECK(bitcask_compact(cask, &co, &rep, &fault) == BITCASK_OK);
+    CP_CHECK(rep.segments_reclaimed == 0);
+    CP_CHECK(rep.segment_docs_dropped == 0);
+    /* 缺省 0.2：回收 */
+    bitcask_compact_report_init(&rep);
+    CP_CHECK(bitcask_compact(cask, NULL, &rep, &fault) == BITCASK_OK);
+    CP_CHECK(rep.segments_reclaimed >= 1);
+    CP_CHECK(rep.segments_written >= 1);
+    CP_CHECK(rep.segment_docs_dropped == 45);
+    CP_CHECK(rep.segment_bytes_after < rep.segment_bytes_before);
+    CP_CHECK(bitcask_segment_stats(cask, &ss, &fault) == BITCASK_OK);
+    CP_CHECK(ss->total_docs == 95 && ss->live_docs == 95);
+    CP_CHECK(ss->count == rep.segments_after);
+    bitcask_segment_stats_free(ss);
+    ss = NULL;
+    CP_CHECK(cp_hits(cask, "alpha", "d050") == 55);
+    CP_CHECK(cp_hits(cask, "beta", "d010") == 40);
+    CP_CHECK(cp_hits(cask, "common", NULL) == 95);
+    CP_CHECK(cp_hits(cask, "t042", NULL) == 0);
+    /* 回收后覆盖写 / 删除仍定位到新段 */
+    {
+        const char* text = "gamma common t050";
+        bitcask_doc_input_t doc;
+        memset(&doc, 0, sizeof doc);
+        doc.text = (bitcask_slice_t){text, strlen(text)};
+        CP_CHECK(bitcask_put_doc(cask, (bitcask_slice_t){"d050", 4}, &doc, 0, &fault) == BITCASK_OK);
+        CP_CHECK(bitcask_delete(cask, (bitcask_slice_t){"d051", 4}, 0, &fault) == BITCASK_OK);
+    }
+    CP_CHECK(cp_hits(cask, "alpha", NULL) == 53);
+    CP_CHECK(cp_hits(cask, "gamma", "d050") == 1);
+    CP_CHECK(cp_hits(cask, "t051", NULL) == 0);
+    bitcask_close(cask);
+    cask = NULL;
+    CP_CHECK(bitcask_open(idxdir, &opts, &cask, &fault) == BITCASK_OK);
+    CP_CHECK(cp_hits(cask, "alpha", NULL) == 53);
+    CP_CHECK(cp_hits(cask, "gamma", "d050") == 1);
+    CP_CHECK(cp_hits(cask, "common", NULL) == 94);
+    bitcask_close(cask);
+    cask = NULL;
+
+    printf("PASS test_compact\n");
+    return 0;
+}
+
+#define CV_CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "FAIL test_compact_vectors: line %d: %s\n", __LINE__, #cond); \
+    if (cask) bitcask_close(cask); return 1; } } while (0)
+
+/* S88 向量回收：KV 侧没有可并的文件（全部写在 active 里、KEEP_ACTIVE 不封口）时，死节点 ≈ 44% 的
+ * HNSW 库 bitcask_compact 仍重建向量索引；阈值 / 跳过位；bitcask_vector_stats；回报前缀纪律。 */
+static void cv_vec(int i, int rev, float* out) {
+    uint32_t s = 2654435761u * (uint32_t)(i + 1) + 40503u * (uint32_t)(rev + 7);
+    for (int j = 0; j < 8; j++) {
+        s = s * 1664525u + 1013904223u;
+        out[j] = (float)((s >> 8) & 0xFFFF) / 65535.0f - 0.5f;
+    }
+}
+
+static int cv_put(bitcask_t* cask, int i, int rev) {
+    char key[16];
+    float v[8];
+    snprintf(key, sizeof key, "v%03d", i);
+    cv_vec(i, rev, v);
+    bitcask_doc_input_t doc;
+    memset(&doc, 0, sizeof doc);
+    doc.text = (bitcask_slice_t){"common", 6};
+    doc.vector = v;
+    doc.vector_len = 8;
+    bitcask_fault_t f;
+    return bitcask_put_doc(cask, (bitcask_slice_t){key, strlen(key)}, &doc, 0, &f) == BITCASK_OK;
+}
+
+/* 自检索 top-1 的 key 是否为 want（want == NULL：只要求不是 not_key）。 */
+static int cv_top1(bitcask_t* cask, int i, int rev, const char* want, const char* not_key) {
+    float v[8];
+    cv_vec(i, rev, v);
+    bitcask_search_result_t* r = NULL;
+    bitcask_fault_t f;
+    if (bitcask_search_vector(cask, v, 8, 1, 1000, &r, &f) != BITCASK_OK || !r) return 0;
+    int ok = r->count == 1;
+    if (ok && want) ok = strcmp(r->hits[0].key, want) == 0;
+    if (ok && not_key) ok = strcmp(r->hits[0].key, not_key) != 0;
+    bitcask_search_result_free(r);
+    return ok;
+}
+
+static int test_compact_vectors(void) {
+    bitcask_t* cask = NULL;
+    bitcask_fault_t fault;
+    bitcask_options_t opts;
+
+    bitcask_compact_options_t co;
+    bitcask_compact_options_init(&co);
+    CV_CHECK(co.vector_dead_ratio > 0.19 && co.vector_dead_ratio < 0.21);
+    bitcask_vector_stats_t vs;
+    bitcask_vector_stats_init(&vs);
+    CV_CHECK(vs.struct_size == sizeof(bitcask_vector_stats_t));
+
+    const char* dir = TDIR("compactvec");
+    rmrf(dir);
+    bitcask_options_init(&opts);
+    opts.read_write = 1;
+    opts.enable_search = 1;
+    opts.analyzer_type = BITCASK_ANALYZER_WHITESPACE;
+    opts.vector_dim = 8;
+    opts.vector_metric = BITCASK_VECTOR_METRIC_L2;
+    CV_CHECK(bitcask_open(dir, &opts, &cask, &fault) == BITCASK_OK);
+    for (int i = 0; i < 200; i++) CV_CHECK(cv_put(cask, i, 0));
+    CV_CHECK(bitcask_checkpoint(cask, &fault) == BITCASK_OK);
+    for (int i = 0; i < 120; i++) CV_CHECK(cv_put(cask, i, 1));   /* 覆盖写 120 */
+    for (int i = 120; i < 140; i++) {                              /* 删 20 */
+        char key[16];
+        snprintf(key, sizeof key, "v%03d", i);
+        CV_CHECK(bitcask_delete(cask, (bitcask_slice_t){key, strlen(key)}, 0, &fault) == BITCASK_OK);
+    }
+    CV_CHECK(bitcask_checkpoint(cask, &fault) == BITCASK_OK);
+
+    bitcask_vector_stats_init(&vs);
+    CV_CHECK(bitcask_vector_stats(cask, &vs, &fault) == BITCASK_OK);
+    CV_CHECK(vs.engine == BITCASK_VECTOR_ENGINE_HNSW && vs.dim == 8);
+    CV_CHECK(vs.total_nodes == 320 && vs.live_nodes == 180);
+    CV_CHECK(vs.bytes > 0);
+    /* 未经 init ⇒ INVALID_OPTION */
+    {
+        bitcask_vector_stats_t raw;
+        memset(&raw, 0, sizeof raw);
+        CV_CHECK(bitcask_vector_stats(cask, &raw, &fault) == BITCASK_ERR_INVALID_OPTION);
+    }
+
+    /* 越界阈值 / 阈值 0.5 / 跳过位：都不动 */
+    bitcask_compact_options_t bad = co;
+    bad.vector_dead_ratio = -1.0;
+    CV_CHECK(bitcask_compact(cask, &bad, NULL, &fault) == BITCASK_ERR_INVALID_OPTION);
+    bitcask_compact_report_t rep;
+    bitcask_compact_options_init(&co);
+    co.flags = BITCASK_COMPACT_KEEP_ACTIVE;
+    co.vector_dead_ratio = 0.5;
+    bitcask_compact_report_init(&rep);
+    CV_CHECK(bitcask_compact(cask, &co, &rep, &fault) == BITCASK_OK);
+    CV_CHECK(rep.files_merged == 0);
+    CV_CHECK(rep.vector_rebuild == BITCASK_COMPACT_VECTOR_REBUILD_NONE);
+    CV_CHECK(rep.vector_nodes_after == 320);
+    co.flags = BITCASK_COMPACT_KEEP_ACTIVE | BITCASK_COMPACT_SKIP_VECTORS;
+    co.vector_dead_ratio = 0.0;
+    bitcask_compact_report_init(&rep);
+    CV_CHECK(bitcask_compact(cask, &co, &rep, &fault) == BITCASK_OK);
+    CV_CHECK(rep.vector_rebuild == BITCASK_COMPACT_VECTOR_REBUILD_NONE);
+    CV_CHECK(rep.vector_nodes_dropped == 0);
+    /* 只认得到 total_bytes_after 的旧调用方：向量字段不被写 */
+    {
+        bitcask_compact_report_t small;
+        memset(&small, 0xAB, sizeof small);
+        small.struct_size = offsetof(bitcask_compact_report_t, total_bytes_after) + sizeof(uint64_t);
+        co.flags = BITCASK_COMPACT_KEEP_ACTIVE | BITCASK_COMPACT_SKIP_VECTORS;
+        CV_CHECK(bitcask_compact(cask, &co, &small, &fault) == BITCASK_OK);
+        CV_CHECK(small.vector_nodes_before == 0xABABABABABABABABULL);
+    }
+    /* 前面几次 compact 都落了 checkpoint（.prev 轮转），盘上字节以此刻为准 */
+    bitcask_vector_stats_init(&vs);
+    CV_CHECK(bitcask_vector_stats(cask, &vs, &fault) == BITCASK_OK);
+    CV_CHECK(vs.total_nodes == 320);
+    const uint64_t bytes0 = vs.bytes;
+    /* 只认得到 segment_dead_ratio 的旧调用方：vector_dead_ratio 取缺省 0.2 ⇒ 死 44% 重建 */
+    bitcask_compact_options_init(&co);
+    co.flags = BITCASK_COMPACT_KEEP_ACTIVE;
+    co.vector_dead_ratio = 0.99;  /* 不在前缀里，应被忽略 */
+    co.struct_size = offsetof(bitcask_compact_options_t, segment_dead_ratio) + sizeof(double);
+    bitcask_compact_report_init(&rep);
+    CV_CHECK(bitcask_compact(cask, &co, &rep, &fault) == BITCASK_OK);
+    CV_CHECK(rep.files_merged == 0);
+    CV_CHECK(rep.vector_rebuild == BITCASK_COMPACT_VECTOR_REBUILD_RATIO);
+    CV_CHECK(rep.vector_nodes_before == 320 && rep.vector_live_before == 180);
+    CV_CHECK(rep.vector_nodes_dropped == 140);
+    CV_CHECK(rep.vector_nodes_after == 180 && rep.vector_live_after == 180);
+    CV_CHECK(rep.vector_bytes_before == bytes0);
+    CV_CHECK(rep.vector_bytes_after < rep.vector_bytes_before);
+    bitcask_vector_stats_init(&vs);
+    CV_CHECK(bitcask_vector_stats(cask, &vs, &fault) == BITCASK_OK);
+    CV_CHECK(vs.total_nodes == 180 && vs.live_nodes == 180);
+    CV_CHECK(vs.bytes == rep.vector_bytes_after);
+    CV_CHECK(cv_top1(cask, 7, 1, "v007", NULL));
+    CV_CHECK(cv_top1(cask, 150, 0, "v150", NULL));
+    CV_CHECK(cv_top1(cask, 130, 0, NULL, "v130"));
+    bitcask_close(cask);
+    cask = NULL;
+
+    CV_CHECK(bitcask_open(dir, &opts, &cask, &fault) == BITCASK_OK);
+    bitcask_vector_stats_init(&vs);
+    CV_CHECK(bitcask_vector_stats(cask, &vs, &fault) == BITCASK_OK);
+    CV_CHECK(vs.total_nodes == 180 && vs.live_nodes == 180);
+    CV_CHECK(cv_top1(cask, 7, 1, "v007", NULL));
+    CV_CHECK(cv_top1(cask, 199, 0, "v199", NULL));
+    CV_CHECK(cv_top1(cask, 130, 0, NULL, "v130"));
+    bitcask_close(cask);
+    cask = NULL;
+
+    /* 纯 KV ⇒ NO_INDEX */
+    bitcask_options_init(&opts);
+    opts.read_write = 1;
+    CV_CHECK(bitcask_open(TDIR("compactkv"), &opts, &cask, &fault) == BITCASK_OK);
+    bitcask_vector_stats_init(&vs);
+    CV_CHECK(bitcask_vector_stats(cask, &vs, &fault) == BITCASK_ERR_NO_INDEX);
+    bitcask_close(cask);
+    cask = NULL;
+
+    printf("PASS test_compact_vectors\n");
+    return 0;
+}
+
 int main(void) {
     // 各用例使用固定 /tmp 路径且原先不清理——跨运行/跨二进制版本累积的
     // checkpoint 残留会污染 reopen（尤以向量批量用例敏感，陈旧 vec.ckpt →
@@ -3376,6 +3758,8 @@ int main(void) {
     failures += test_merge_policy_files_checkpoint();
     failures += test_analyze_term_stats();
     failures += test_search_k_bounds();
+    failures += test_compact();
+    failures += test_compact_vectors();
 
     if (failures == 0) {
         printf("\n=== All C API tests passed ===\n");

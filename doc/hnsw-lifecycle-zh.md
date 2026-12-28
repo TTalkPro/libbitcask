@@ -23,7 +23,7 @@ HNSW 多层图在 `VectorPlugin` 这一层经历三个生命周期阶段，对�
 
 1. **live（增量构建）**：`on_put` → `HnswIndex::insert` 逐点加入；`search` 多读者并发。
 2. **sealed（持久化收尾）**：`close` 或 `flush` 触发 `save_component_base` 或 `save_component_delta` 落盘；此期间图对象本身仍可读，挂起新一轮写入或交付 `merge`。
-3. **rebuild（全量重建）**：`on_merge_commit` 触发 `run_serialized` 投递 `VectorPlugin::rebuild` → `HnswIndex::clone_live` 做结构化活子图拷贝，原子换指针。
+3. **rebuild（全量重建）**：`on_merge_commit` 触发 `run_serialized` 投递 `VectorPlugin::rebuild` → `HnswIndex::clone_live` 做结构化活子图拷贝，原子换指针。S88 起 `Cask::compact` 也会在死节点占比达阈值时调用同一个 `rebuild`（不依赖 KV merge，见 §2.4.1）。
 
 持久化与恢复走 `vec.ckpt`（头段嵌入 BVH2 v3）+ `.vec` payload（f32 字节流）+ `.qc8` payload（int8 码字）三件套；增量更新经 `.d<seq>` 链文件累积。
 
@@ -153,6 +153,33 @@ void VectorPlugin::rebuild() {
 
 **关键**：`clone_live` 是结构化活子图拷贝（详见 §3.3），不是从零重插。原子 `release` 换指针后旧图由在途读者 `shared_ptr` 续命，无锁回收。返回后查询即走新图（live 节点无死）。
 
+### 2.4.1 compact 按死节点占比重建（S88）
+
+只靠 merge 重建有个缺口：`Cask::compact` 第 ② 步按 KV 文件碎片策略选文件，选不中就不 merge、图就不重建——哪怕
+图里死节点过半（典型：向量小、正文大的文档被覆盖写，KV 死字节占比低于策略阈值）。HNSW 的 base 原样序列化整张图
+（含死节点），所以不重建，`vec.vec` / `vec.qc8` / `vec.ckpt` 永远按全部节点计。
+
+S88 的 compact 在 checkpoint 的独占闭包里、成对保存**之前**判一次：
+
+```
+ns = VectorPlugin::node_stats()            // 图节点数 + 批量 is_live 数存活
+dead = ns.total_nodes - ns.live_nodes
+if (dead > 0 && dead >= vector_dead_ratio × total)   // 缺省 0.2，[0, 1]
+    vec_plugin_->rebuild()                  // clone_live + 原子换图 + 置 rebase_needed_
+→ save_search_ckpt_paired(...)              // 同一闭包：flush 见 rebase_needed_ ⇒ save_component_base
+```
+
+- **安全点**：独占闭包跑在维护线程上，本库暂停应用（无并发 insert，单写者成立）——与 merge 收尾的 `run_serialized`
+  同等或更强；查询照常经 `hnsw_` 快照读旧图，换指针后走新图。
+- **落盘**：同一次保存走 base（`rebase_needed_` 由 rebuild 置位、flush 成功后清），新图写 `vec.ckpt`、`.d` 链坍缩；
+  `vec.vec` / `vec.qc8` 已在 `clone_live` 里按活集流式写出。旧 base 轮转为 `vec.ckpt.prev`（下一次 base 才换掉）。
+- **不重复**：本次 compact 第 ② 步已经 merge 过（`on_merge_commit` 已投递重建，FIFO 先于该闭包）⇒ 不再判阈值，
+  回报 `CompactReport::VectorRebuild::kMerge`；自己重建的回报 `kRatio`，`vector_nodes_dropped` 是重建那一刻的死节点数。
+- **跳过**：`CompactOptions::reclaim_vectors = false` / C `BITCASK_COMPACT_SKIP_VECTORS`。merge-only 旁车不碰向量。
+- **观测**：`Cask::vector_stats()` / C `bitcask_vector_stats`——总节点、存活节点、盘上字节（`vec.*` 全部文件）。
+- IVF / DiskANN 走同一入口：它们的 `rebuild` 只置 rebase，同一次保存的 base 只收活条目重建封口段（见
+  `merge-policy-zh.md` §1.3）。
+
 ### 2.5 状态汇总
 
 | 状态 | `hnsw_` 句柄 | 写入 | 查询 | 落盘时机 |
@@ -160,7 +187,7 @@ void VectorPlugin::rebuild() {
 | 未初始化 | `nullptr`（`dim=0` 时构造） | ❌ | ❌ | n/a |
 | live | `shared_ptr<HnswIndex>` 指向当前图 | `on_put` 触发 insert | `search` 走图 | 增量为 delta；水位达上限或 rebase 触发 base |
 | sealed | 同上，挂起新一轮写 | ❌（上层调度暂停） | ✅（旧图仍可读） | flush 已落 base/delta |
-| rebuild | 旧图指针持有中 + 新图构造中 | ❌（reducer 单写者） | ✅（旧图） | rebuild 内部不写盘；结束后下次 flush 走 base |
+| rebuild | 旧图指针持有中 + 新图构造中 | ❌（reducer 单写者 / compact 的独占闭包） | ✅（旧图） | rebuild 内部只流式写活集 `.vec` / `.qc8`；merge 收尾与 compact 都紧跟成对保存走 base |
 
 ## 3. 重建路径：`clone_live` 的 COW 语义
 
@@ -393,6 +420,7 @@ V7 不再用 per-index 的 `hnsw_covers_next_ord()` 成对门，改为 `vec.ckpt
 | Delta 日志序列化 | `VectorPlugin::serialize_delta_log` / `VectorPlugin::apply_delta_log` | `src/search/vector_plugin.cpp` |
 | 加载 + 链重放 | `VectorPlugin::load_component` | `src/search/vector_plugin.cpp` |
 | Merge 重建 | `VectorPlugin::on_merge_commit` / `VectorPlugin::rebuild` | `src/search/vector_plugin.cpp` |
+| compact 按死节点占比重建（S88） | `Cask::compact`（checkpoint 独占闭包）/ `VectorPlugin::node_stats` / `Cask::vector_stats` | `src/cask/cask.cpp` / `src/search/vector_plugin.cpp` |
 | 结构化活子图拷贝 | `HnswIndex::clone_live` | `src/vector/hnsw.cpp` |
 | 链文件清理 | `sc::remove_chain_files` / `sc::walk_chain` | `src/search`（S20-2 R8/R2） |
 | 链状态 | `VectorPlugin::chain_`（`ChainState`，定义于 `component_ckpt.hpp`） | `include/bitcask/vector_plugin.hpp` |

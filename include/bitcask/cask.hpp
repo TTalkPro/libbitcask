@@ -400,6 +400,84 @@ struct StatusInfo {
     // InvertedIndex 维护原子计数器后再暴露。
 };
 
+// S88（反馈 2026-12-28 no-auto-compaction）：Cask::compact 的选项与回报。
+// 新结构、纯追加；既有结构布局不动。
+struct CompactOptions {
+    enum class FileSelection : std::uint8_t {
+        kPolicy = 0,  // 与 needs_merge 同一策略（CaskOptions::policy）选文件；策略说不需要 ⇒ 不并 data 文件
+        kAll    = 1,  // 全部已封口 data 文件（重写一遍，不管碎片率）
+    };
+    FileSelection files = FileSelection::kPolicy;
+    // 先把 active 文件封口（同步落盘、换下；写锁不放，下次写入建新 active）——active 从不进
+    // merge 候选，不封口的话刚写的死数据要等它自然写满才回收。merge_only 旁车没有 active，忽略。
+    bool   seal_active = true;
+    // 检索库：按死文档占比回收 bm25 段（TextPlugin::reclaim_segments）。纯 KV 库 / merge_only 旁车忽略。
+    bool   reclaim_segments = true;
+    // 段内死文档占比 ≥ 此值（且至少一篇死）即重写该段。取值 [0, 1]：0 = 有死文档就重写，
+    // 1 = 只摘全死段。越界 / NaN ⇒ kInvalidOption（不碰盘）。
+    double segment_dead_ratio = text::kDefaultSegmentReclaimDeadRatio;
+    // 检索库带向量：按死节点占比重建向量索引（VectorEnginePlugin::rebuild——HNSW clone_live 换图；
+    // IVF / DiskANN 下一次 base 只收活条目）。第 ② 步已 merge 过（merge 收尾本就重建）⇒ 不再重复。
+    // 纯 KV 库 / 无向量配置 / merge_only 旁车忽略。
+    bool   reclaim_vectors = true;
+    // 死节点占比 ≥ 此值（且至少一个死节点）即重建。取值 [0, 1]：0 = 有死节点就重建，1 = 只在全死
+    // 时重建。越界 / NaN ⇒ kInvalidOption（不碰盘）。
+    double vector_dead_ratio = vec::kDefaultVectorReclaimDeadRatio;
+};
+
+struct CompactReport {
+    // data 文件（库目录下 `*.bitcask.data`，含尚未删除的退休文件）。
+    std::uint64_t data_files_before = 0;
+    std::uint64_t data_files_after  = 0;
+    std::uint64_t data_bytes_before = 0;
+    std::uint64_t data_bytes_after  = 0;
+    std::uint64_t files_merged  = 0;  // 进 merge 的输入文件数
+    std::uint64_t files_removed = 0;  // 本次当场删除的退休 data 文件数（含此前 merge 留下的）
+    bool          active_sealed = false;
+    // bm25 段（已登记的段文件 + live 旁车；纯 KV 库恒 0）。
+    std::uint64_t segments_before = 0;
+    std::uint64_t segments_after  = 0;
+    std::uint64_t segment_bytes_before = 0;
+    std::uint64_t segment_bytes_after  = 0;
+    std::uint64_t segments_reclaimed   = 0;  // 被回收的输入段数（重写的 + 全死摘除的）
+    std::uint64_t segments_written     = 0;  // 新写出的合并段数
+    std::uint64_t segment_docs_dropped = 0;  // 物理清掉的死文档槽位数
+    // 向量索引（检索库带向量时；否则恒 0 / kNone）。节点 = 索引条目（含软删死节点）；before 取
+    // compact 开始时、after 取结束时（并发写入时各是那一刻的值）。字节 = 盘上向量组件文件。
+    enum class VectorRebuild : std::uint8_t {
+        kNone  = 0,  // 本次没重建
+        kMerge = 1,  // 第 ② 步 merge 收尾重建（on_merge_commit）——不再按阈值重复
+        kRatio = 2,  // 第 ② 步没 merge，死节点占比达 vector_dead_ratio ⇒ compact 自己重建
+    };
+    VectorRebuild vector_rebuild = VectorRebuild::kNone;
+    std::uint64_t vector_nodes_before = 0;
+    std::uint64_t vector_live_before  = 0;
+    std::uint64_t vector_nodes_after  = 0;
+    std::uint64_t vector_live_after   = 0;
+    // 重建清掉的死节点数：kRatio = 独占闭包里重建那一刻的死节点数（精确）；kMerge = merge 前一刻的
+    // 死节点数（并发删 / 覆盖写时为近似）；kNone = 0。
+    std::uint64_t vector_nodes_dropped = 0;
+    std::uint64_t vector_bytes_before  = 0;
+    std::uint64_t vector_bytes_after   = 0;
+    // 库目录（递归）全部普通文件的字节数——下游打日志看「压了多少」用这一对。
+    std::uint64_t total_bytes_before = 0;
+    std::uint64_t total_bytes_after  = 0;
+    merge::MergeStats merge;  // 本次 merge 的明细（没并文件 ⇒ 全零）
+};
+
+// S88：向量索引统计（Cask::vector_stats）。
+struct VectorStats {
+    meta::VectorEngine engine = meta::VectorEngine::kHnsw;
+    std::uint16_t dim = 0;
+    // 索引条目（HNSW = 图节点；IVF / DiskANN = 封口段记录 + 内存窗口节点），含软删死节点——
+    // 删除 / 覆盖写只在 docmap 里标死，条目与盘上字节要等重建（merge 收尾 / compact）才清。
+    std::uint64_t total_nodes = 0;
+    std::uint64_t live_nodes  = 0;
+    // 库目录下本引擎组件文件的盘上字节：base ckpt + `.prev` + delta 链 + 侧车（HNSW `vec.vec` /
+    // `vec.qc8`；IVF `ivf.biv`；DiskANN `diskann.bda`）。还没 checkpoint 过 ⇒ 0。
+    std::uint64_t bytes = 0;
+};
+
 class Cask;
 
 // --- fold 迭代器 -------------------------------------------------------------
@@ -1365,6 +1443,35 @@ public:
     // 只读 / merge_only 句柄返回 kReadOnly。
     [[nodiscard]] std::expected<void, CaskFault> checkpoint();
 
+    // S88（反馈 2026-12-28 no-auto-compaction）：一次调用的压缩——把下游原先要自己编排的
+    // close_write_file → needs_merge → merge → checkpoint 收成一步，并当场回收：
+    //   ① 封口 active（CompactOptions::seal_active；写锁不放）；
+    //   ② 选文件（kPolicy = needs_merge 同一策略；kAll = 全部已封口文件）并 merge；
+    //   ③ 检索库：独占维护上下文里按死文档占比回收 bm25 段（reclaim_segments）、按死节点占比
+    //      重建向量索引（reclaim_vectors；② 已 merge 过则不重复——merge 收尾本就重建），同一闭包内
+    //      成对保存 checkpoint——段清单提交、被回收段的文件随之删除、向量组件走 base（盘上缩小）；
+    //      纯 KV 库只落 keydir 快照；
+    //   ④ 删除退休 data 文件（不等下一次 checkpoint / merge / close）。
+    // KV merge 本身不碰 bm25 段；段回收只在这里（任意阈值）与 checkpoint 静止点（live ≤ 1/2、
+    // 每次至多一组）发生。没有写入的库同样能回收。
+    // 线程安全：与并发 put/remove/get/检索安全——段换入与向量重建在维护线程独占执行（本库暂停应用，
+    // 与 flush 同一静止点保证），查询经 pin / 图快照并发；merge 的并发契约同 merge()。
+    // 锁要求：**compact 算一次 merge**——同一目录同时只许一次 merge / compact（含 merge_only 旁车）。
+    // merge_only 旁车：只做 ②④（不封口、不碰段 / 向量、不写 checkpoint）。只读句柄 ⇒ kReadOnly。
+    // 阻塞：merge + 段重写 + 向量重建 + checkpoint 的总时长；独占段各有 30 s 上界，超时 ⇒ kIo（merge 已完成的部分不回滚）。
+    [[nodiscard]] std::expected<CompactReport, CaskFault>
+    compact(const CompactOptions& co = {});
+
+    // S88：逐段统计（已封口的 bm25 段；building 段不在内）。无检索索引 ⇒ kNoIndex；已关闭 ⇒ kClosed。
+    // 线程安全：是（段清单快照 + 原子 live 计数；并发写入时是某一刻的近似值）。
+    [[nodiscard]] std::expected<std::vector<text::SegmentStat>, CaskFault>
+    segment_stats();
+
+    // S88：向量索引统计（总条目 / 存活条目 / 盘上字节）。无检索索引 ⇒ kNoIndex；检索库但没配向量
+    // ⇒ kInvalidOption（同 search_vector）；已关闭 ⇒ kClosed。只读句柄可用。
+    // 线程安全：是（索引快照 + 批量 is_live；并发写入时是某一刻的近似值）。代价 O(条目数)。
+    [[nodiscard]] std::expected<VectorStats, CaskFault> vector_stats();
+
     // 线程安全: 是；不需任何锁。返回的 CaskIter 自身非线程安全。
     [[nodiscard]] std::unique_ptr<CaskIter> make_iter() {
         return std::make_unique<CaskIter>(this);
@@ -1467,6 +1574,10 @@ private:
     // 写路径释放 write_mu_ 后调用（WriteOpGate 持有中 → close 竞态安全）：
     // 消费 pending 标记，增量达阈值则 fire-and-forget 提交 ckpt RunFn。
     void maybe_submit_auto_checkpoint();
+    // S88：checkpoint() 的主体（不含入口的 drain / 只读检查 / WriteOpGate）。in_exclusive 非空时
+    // 在成对保存的同一个独占闭包里、保存之前执行（compact 的段回收）。前置：持 ckpt_mu_。
+    std::expected<void, CaskFault> checkpoint_locked(
+        const std::function<void()>& in_exclusive);
 
     // IndexPool 分发闭包的命名方法（原 register_lib 内联 lambda 体提取）。
     // lambda 退化为薄捕获委托——逻辑可独立测试，消除契约测试里的闭包复刻。

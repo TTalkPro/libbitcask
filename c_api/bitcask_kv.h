@@ -1365,6 +1365,97 @@ BITCASK_API bitcask_error_t bitcask_merge_files(bitcask_t* cask,
 BITCASK_API bitcask_error_t bitcask_checkpoint(bitcask_t* cask,
                                                  bitcask_fault_t* fault);
 
+/* ===========================================================================
+ *  S88：一次调用的压缩（反馈 2026-12-28 no-auto-compaction；对应 C++ Cask::compact）
+ * ========================================================================= */
+
+/* 选项位（bitcask_compact_options_t::flags）。未知位 ⇒ BITCASK_ERR_INVALID_OPTION。 */
+#define BITCASK_COMPACT_ALL_FILES     0x1u  /* 并全部已封口 data 文件（缺省：按打开时的 merge 策略选，同 bitcask_needs_merge） */
+#define BITCASK_COMPACT_KEEP_ACTIVE   0x2u  /* 不封口 active 文件（缺省封口：active 从不进 merge 候选） */
+#define BITCASK_COMPACT_SKIP_SEGMENTS 0x4u  /* 检索库不回收 bm25 段（缺省回收） */
+#define BITCASK_COMPACT_SKIP_VECTORS  0x8u  /* 检索库不按死节点占比重建向量索引（缺省重建；merge 收尾的重建不受影响） */
+
+/* 与 bitcask_open_tuning_t 同一条纪律：struct_size 由 init 填，库按 struct_size 只读调用方认得的
+ * 前缀，其余取缺省。**务必先 init 再改字段**。 */
+typedef struct {
+    size_t    struct_size;
+    uint32_t  flags;               /* BITCASK_COMPACT_*，缺省 0 */
+    /* 段内死文档占比 ≥ 此值（且至少一篇死）即重写该段，缺省 0.2。取值 [0, 1]：0 = 有死文档就重写，
+       1 = 只摘全死段；越界 / NaN ⇒ BITCASK_ERR_INVALID_OPTION（不碰盘）。
+       checkpoint 静止点的自动段回收（死 ≥ 1/2、每次至多一组）不受此值影响。 */
+    double    segment_dead_ratio;
+    /* 向量索引死节点（已删 / 被覆盖写的旧版本）占比 ≥ 此值（且至少一个死）即重建，缺省 0.2。取值
+       [0, 1]：0 = 有死节点就重建，1 = 只在全死时重建；越界 / NaN ⇒ BITCASK_ERR_INVALID_OPTION。
+       本次已 merge 过文件（merge 收尾本就重建）⇒ 不重复。HNSW / IVF / DiskANN 三引擎都生效。 */
+    double    vector_dead_ratio;
+} bitcask_compact_options_t;
+
+BITCASK_API void bitcask_compact_options_init(bitcask_compact_options_t* opts);
+
+/* 压缩回报。调用方分配，先 bitcask_compact_report_init（填 struct_size）；库只写 struct_size
+ * 覆盖到的前缀（以后尾部追加字段不破 ABI）。字节数都是盘上实测。 */
+typedef struct {
+    size_t    struct_size;
+    /* data 文件（库目录下 *.bitcask.data，含尚未删除的退休文件） */
+    uint64_t  data_files_before;
+    uint64_t  data_files_after;
+    uint64_t  data_bytes_before;
+    uint64_t  data_bytes_after;
+    uint64_t  files_merged;        /* 进 merge 的输入文件数 */
+    uint64_t  files_removed;       /* 本次当场删除的退休 data 文件数（含此前 merge 留下的） */
+    uint64_t  merge_records_kept;  /* merge 复制到输出的活记录数 */
+    uint64_t  merge_bytes_written; /* merge 输出字节 */
+    int       active_sealed;       /* 本次封口了 active 文件 ⇒ 1 */
+    /* bm25 段（已登记段文件 + live 旁车；纯 KV 库恒 0） */
+    uint64_t  segments_before;
+    uint64_t  segments_after;
+    uint64_t  segment_bytes_before;
+    uint64_t  segment_bytes_after;
+    uint64_t  segments_reclaimed;  /* 被回收的输入段数（重写的 + 全死摘除的） */
+    uint64_t  segments_written;    /* 新写出的合并段数 */
+    uint64_t  segment_docs_dropped;/* 物理清掉的死文档槽位数 */
+    /* 库目录（递归）全部普通文件 */
+    uint64_t  total_bytes_before;
+    uint64_t  total_bytes_after;
+    /* 向量索引（检索库带向量；否则恒 0）。节点 = 索引条目，含软删死节点；before / after 是 compact
+       开始 / 结束时的值。bytes = 库目录下本引擎组件文件（base + .prev + delta 链 + 侧车）。 */
+    int       vector_rebuild;      /* BITCASK_COMPACT_VECTOR_REBUILD_*：本次是否重建、由谁触发 */
+    uint64_t  vector_nodes_before;
+    uint64_t  vector_live_before;
+    uint64_t  vector_nodes_after;
+    uint64_t  vector_live_after;
+    uint64_t  vector_nodes_dropped;/* 重建清掉的死节点数（MERGE 路径取 merge 前一刻，并发写时近似） */
+    uint64_t  vector_bytes_before;
+    uint64_t  vector_bytes_after;
+} bitcask_compact_report_t;
+
+/* bitcask_compact_report_t::vector_rebuild 取值。 */
+#define BITCASK_COMPACT_VECTOR_REBUILD_NONE  0  /* 没重建 */
+#define BITCASK_COMPACT_VECTOR_REBUILD_MERGE 1  /* 本次 merge 收尾重建（不再按阈值重复） */
+#define BITCASK_COMPACT_VECTOR_REBUILD_RATIO 2  /* 没 merge，死节点占比达 vector_dead_ratio ⇒ 重建 */
+
+BITCASK_API void bitcask_compact_report_init(bitcask_compact_report_t* report);
+
+/* 一次调用做完：封口 active（写锁不放）→ 选文件 merge → 检索库在独占维护上下文里按死文档占比
+ * 回收 bm25 段、按死节点占比重建向量索引（没 merge 过时；merge 收尾本就重建），并在同一处成对保存
+ * checkpoint（段清单提交、被回收段的文件删除、向量组件写 base ⇒ 盘上缩小）→ 当场删除退休
+ * data 文件（不等下一次 checkpoint / merge / close）。等价于下游以前自己编排的
+ * close_write_file → needs_merge → merge → checkpoint，外加段回收。**KV merge（bitcask_merge）
+ * 本身不碰 bm25 段**；段回收只在这里（阈值可配）与 checkpoint 静止点（死 ≥ 1/2、每次一组）发生，
+ * 不写的库也能经这里回收。
+ *   opts   : NULL = 缺省（按策略选文件、封口 active、回收段与向量、两阈值 0.2）；struct_size 不足首个
+ *            字段 ⇒ BITCASK_ERR_INVALID_OPTION。
+ *   report : 可 NULL；非 NULL 时 struct_size 不足首个字段 ⇒ BITCASK_ERR_INVALID_OPTION。
+ * 返回：只读句柄 ⇒ BITCASK_ERR_READ_ONLY；已关 ⇒ BITCASK_ERR_CLOSED；独占段超时（30 s）⇒
+ * BITCASK_ERR_IO（已完成的 merge 不回滚）。merge_only 旁车只做「选文件 merge + 删退休文件」（不碰段 / 向量）。
+ * 线程安全：与并发 put / remove / get / 检索安全（段换入与向量重建在本库应用暂停时进行，查询经
+ * pin / 图快照并发）。
+ * 锁要求：compact 算一次 merge——同一目录同时只许一次 merge / compact（含 merge_only 旁车）。 */
+BITCASK_API bitcask_error_t bitcask_compact(bitcask_t* cask,
+                                            const bitcask_compact_options_t* opts,
+                                            bitcask_compact_report_t* report,
+                                            bitcask_fault_t* fault);
+
 // 是否空（写过 key 后即使删光也返回 0）。
 BITCASK_API int bitcask_is_empty(bitcask_t* cask);
 
