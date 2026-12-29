@@ -1,6 +1,6 @@
 # S90 · oneTBB 来源可选 + TBB 所有权约定（与宿主共用一份 TBB）
 
-> 状态：设计稿（2026-12-29），未编码。基线 15.3.0（a09c149）。建议版本语义 **MINOR**（缺省行为不变，C API 只追加）。
+> 状态：已实现，随 **15.4.0** 发版（2026-12-29，283c16a）。基线 15.3.0（a09c149）。建议版本语义 **MINOR**（缺省行为不变，C API 只追加）。
 > 来源：Keelson 计划 P-23e（`keelson/designs/native-runtime.md` §6、【问 3】，`tasks/P-23.md` 第 9 条）——Keelson 把 oneTBB 收进
 > 共享运行时包 `runtime`（`libtbb.so.12` / `tbb12.dll` / `libtbb.12.dylib` + `libkrt`，钉 2022.1.0），imaging / doc / media 已在 Linux 迁完；
 > 2026-12-28 仓主定案 bitcask **也迁、放最后**，改动在 libbitcask 仓里做、仓主发版后 Keelson 挪子模块指针。

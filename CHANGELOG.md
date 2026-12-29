@@ -5,7 +5,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`15.3.0`**；库 `SOVERSION` = **`15`**（= major）；
+`bitcask_version_*` = **`15.4.0`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
@@ -15,10 +15,10 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ---
 
-## [Unreleased]（S90：oneTBB 来源可选 + TBB 所有权约定）
+## [15.4.0] - 2026-12-29（S90：oneTBB 来源可选 + TBB 所有权约定；S91：macOS（Apple 芯片）适配）
 
-> **版本语义（建议）**：MINOR。C API 只**追加**（新函数 / 新结构体 / 新枚举 / 错误码 19），既有函数签名与缺省行为不变
-> （不调新接口 = `BITCASK_TBB_OWNER_LIBRARY` = S90 之前逐字相同）；C++ 侧 `thread_limits.hpp` 只追加声明；盘上格式不变。
+> **版本语义**：MINOR **15.4.0**。C API 只**追加**（新函数 / 新结构体 / 新枚举 / 错误码 19），既有函数签名与缺省行为不变
+> （不调新接口 = `BITCASK_TBB_OWNER_LIBRARY` = S90 之前逐字相同）；C++ 侧 `thread_limits.hpp` 只追加声明；盘上格式不变 ⇒ `SOVERSION` 保持 **15**。
 > 打包层面的变化见下「变更」——Windows 发行件不再带 `tbb12.dll`。设计：`designs/tbb-provider-design-zh.md`。
 
 ### 新增

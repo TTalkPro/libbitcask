@@ -10,7 +10,7 @@
 
 ---
 
-## 🟢 S91 · macOS（Apple 芯片）适配（2026-12-29，编码完成，版本未定（建议 MINOR））
+## 🟢 S91 · macOS（Apple 芯片）适配（2026-12-29，编码完成，随 15.4.0 发版）
 
 > 验证机：Apple M4 / macOS 26.6.2 / AppleClang 21（libc++），`ssh mac`，树在 `~/workspace/libbitcask`。基线 = 15.3.0 + S90 工作区。
 > 此前文档写着 macOS 可构建，实际没有真机验过：链接选项 `-z,relro` 与 `fdatasync` 两处就编不过。
@@ -35,7 +35,7 @@
 
 ---
 
-## 🟢 S90 · oneTBB 来源可选 + TBB 所有权约定（与宿主共用一份 TBB）（2026-12-29 立项；2026-12-28 编码完成，未提交，待仓主发版）
+## 🟢 S90 · oneTBB 来源可选 + TBB 所有权约定（与宿主共用一份 TBB）（2026-12-29 立项、编码完成，随 15.4.0 发版）
 
 > 来源：Keelson P-23e（`keelson/designs/native-runtime.md` §6【问 3】，2026-12-28 仓主定案 bitcask 也迁到共享运行时包的 oneTBB、放最后，
 > 改动在本仓做、仓主发版）。用户要求：在 Keelson 里与其他引擎共用一份 oneTBB，同时仍能自带 oneTBB 或用系统的 oneTBB。
