@@ -10,6 +10,62 @@
 
 ---
 
+## 🟢 S89 · arm64 移植 + ARM SIMD（NEON / CRC32 / SDOT）（2026-12-27 立项，编码完成，随 15.3.0 发版）
+
+> 来源：用户要求给 libbitcask 做 arm64 移植，验证机 = OpenBSD 7.8 arm64（192.168.3.2，树莓派 4，Cortex-A72 = ARMv8.0，
+> 有 CRC32 扩展、**无 PMULL / dotprod**；clang 19.1.7；oneTBB 用系统包 `doas pkg_add tbb`）；随后要求「支持 ARM 版本的 SIMD 指令」。
+> 设计：[`designs/arm64-simd-design-zh.md`](designs/arm64-simd-design-zh.md)。
+> 起点：源码已有 `BITCASK_X86_64` 门（x86 内核 TU / cpu_features / hw_crc32 派发都已包住），非 x86 落 scalar——差的是构建与 ARM 内核。
+> 工作面：`CMakeLists.txt`、`include/bitcask/detail/{cpu_features,cpu_relax}.hpp`、`include/bitcask/{hw_crc32,bm25_kernels}.hpp`、
+> `include/bitcask/detail/int8_kernels.hpp`、`src/simd/{cpu_features,crc32_armv8}.cpp`、`src/vector/{hnsw,hnsw_kernels_neon,int8_kernels_neon,int8_kernels_dotprod}.cpp`、
+> `src/vector/hnsw_kernels.hpp`、`src/search/{vector_plugin,vector_plugin_kernels_neon}.cpp`、`src/search/vector_plugin_kernels.hpp`、
+> `src/bm25/bm25_kernels_neon.cpp`、`src/cask/cask.cpp`；测试 `tests/{cpu_features,hw_crc32,simd_kernels,hnsw}_test.cpp`、`tests/CMakeLists.txt`。
+
+**设计取舍**（详见设计稿）：
+- **两处构建阻断（S89-A）**：① `bitcask_simd_tu()` 无条件加 x86 `-m` 选项 ⇒ 改按目标架构分档（`BITCASK_TARGET_X86_64 / _AARCH64` 由
+  `check_cxx_source_compiles` 判定，不信 `CMAKE_SYSTEM_PROCESSOR`）；② clang + AArch64 + PCH 报 `__builtin_va_list` 二义（6 个 TU）⇒
+  非 x86 的 clang 上 `BITCASK_PCH` 缺省 OFF（仍可手动开）。
+- **档位**：`IsaTier` 追加 `kNeon = 6` / `kDotprod = 7`（只追加，x86 档位数值不变）；每架构一条阶梯，`BITCASK_SIMD_MAX` 只认本机阶梯的名字。
+  CRC32 不进阶梯（与 x86 的 pclmul 同理是独立特性），`scalar` 一并关掉。
+- **探测**：Linux `getauxval(AT_HWCAP)`、OpenBSD / FreeBSD `elf_aux_info`、Apple `sysctlbyname`、Windows `IsProcessorFeaturePresent`。
+- **SDOT 不进缺省派发**：手边没有 v8.2+ 真机，`dot_dotprod` 写好、有直接对拍测试（无 dotprod 时 SKIP），真机绿过再进 `pick_int8_dot_kernel`。
+- **数值口径**：整数域内核（int8 / CRC32）与 scalar / zlib 逐位相同；浮点 BM25 不用 FMA、与 AVX2 同序；点积 / L2 求和顺序与 scalar 不同（同 AVX2）。
+
+| 项 | 状态 |
+|---|---|
+| S89-A 构建：`bitcask_simd_tu` 按目标架构分档（ARM 档 `neon` / `crc` / `dotprod`）；非 x86 clang PCH 缺省 OFF | ✅（OpenBSD arm64 全量编译通过，零告警，约 70 分钟） |
+| S89-1 探测：`BITCASK_AARCH64`、`IsaTier::kNeon / kDotprod`、`Features::neon / crc32 / dotprod`、`have_neon / have_arm_crc32 / have_dotprod`；按架构的档名表与 `BITCASK_SIMD_MAX` 夹逼；`cpu_features_test` 按架构拆 | ✅ 编码 |
+| S89-2 `detail/cpu_relax.hpp`：`cpu_relax()`（x86 `pause` / ARM `yield`）、`prefetch_t0()`；hnsw.cpp / cask.cpp 去掉直接 include immintrin | ✅ 编码 |
+| S89-3 CRC32：`crc32_armv8.cpp`（`__crc32d` 主循环 + w/h/b 尾）；`crc32_update` 在 AArch64 有 CRC32 时任意长度走它；顺手修原有的非 x86 三个 unused-variable（WERROR 构建编不过）；新测 `hw_crc32_test`（每条硬件路径对拍 zlib） | ✅ 编码 |
+| S89-4 HNSW `dot_neon / l2_neon`（4 路累加）+ 向量归一化 `sum_sq_neon`（真 double 累加）/ `scale_neon`；新测 `simd_kernels_test` | ✅ 编码 |
+| S89-5 BM25 `bm25_score_neon`（两组 4 宽交错、无 FMA） | ✅ 编码 |
+| S89-6 int8 `dot_neon`（vmull_s8 + vpadalq_s16，进缺省派发）、`dot_dotprod`（SDOT，**不进派发**）；`hnsw_test` 加 `ArmDotprodMatchesScalarExactly` | ✅ 编码 |
+| S89-7 intersect（Inoue）NEON 原型：比 scalar 快 ≥ 15% 才留 | ❌ 不进库（见下「S89-7 实测」） |
+| S89-8 回归：.13 回同步 S89-9/10/11 后 gcc-release（`-Werror`）全量 1086/1086、ASan+UBSan 相关 292/292；OpenBSD arm64 修 S89-9/10/11 后 ctest 缺省 / scalar 各 1088/1088；FreeBSD 15.1 amd64（.14，clang 19，`-Werror`，系统 onetbb 2023 / ICU 76）全量编译 0 警告，S89 相关 ctest 193/193（avx2 档，0 跳过） | ✅ |
+| S89-9 OpenBSD：mmap 与 pwrite 不一致 ⇒ HNSW qc8（及 .vec）增量追加后重载读到旧页（`HnswQc8Append.MmapLoadHotInsertAppendReload`）。用户定方案 ①：`hnsw.cpp` `kPayloadAppendInPlace`（OpenBSD = false）⇒ .vec / .qc8 恒 tmp + rename 全量重写；断言「走了追加」的 4 个用例经 `test::kPayloadAppendsInPlace` 在 OpenBSD 上改断言「换了新文件」。普查：活跃 data 文件增长映射只在 Linux / FreeBSD 开、DiskANN / IVF / HNSW 全量都是 tmp + rename ⇒ 其余路径无此问题 | ✅ 编码 |
+| S89-10 OpenBSD：`thread_pool_test` 的 `count_os_threads()` 无实现（无 /proc）⇒ `IndexPoolMultiLib.ThreadCountIndependentOfLibCount` 恒红。三份测试各写各的线程计数收拢成 `tests/support/thread_count.hpp`（Linux / Windows 带重试 / FreeBSD ki_numthreads / OpenBSD `KERN_PROC_SHOW_THREADS` 数 p_tid ≠ −1）；`thread_limits_test` / `c_api_shutdown_test` 的数量断言此前在 BSD 上恒跳过，现在真跑 | ✅ 编码 |
+| S89-11 OpenBSD：`S85WriterLockRace.ConcurrentReclaimOfStaleLockIsSingleWriter` 满载下残留墓碑。插桩坐实：**OpenBSD rename(2) 同源并发非原子**——后到方报 ENOENT 但目标名已建（一轮 40 次失败里 1 次）。修：`try_remove_stale_lock` rename 失败后删掉本次唯一墓碑名（只可能是自己建出的多余硬链接，各平台安全） | ✅ 编码 |
+| S89-12 文档与发版：设计稿 `designs/arm64-simd-design-zh.md`；`doc/build-zh.md` 增 AArch64 构建一节（依赖 / 分档选项 / PCH 缺省 OFF / `BITCASK_SIMD_MAX` 两条梯子）；`doc/api-c.md` §3 版本信息、`doc/api-cpp.md` ABI 注记、`doc/README.md` 索引、`README.md` 版本行与 arm64 说明；`project(libbitcask VERSION 15.3.0)` 单一真源，CHANGELOG 出 `[15.3.0]` | ✅ |
+
+**S89-7 实测**（树莓派 4 / A72，clang -O2，原型 = 会话 scratchpad `intersect_proto.cpp`，未进仓库）：
+NEON Inoue（B = 4，两个 uint64x2）比现有分支版 scalar 快 21～27%（0.73～0.79×），但**比无分支 scalar 慢 1.4～1.7×**；
+1:10 偏斜集合（库在 32× 以上才切 galloping）NEON 反而比分支版 scalar 慢 1.76×。u64 一个寄存器只有两道、A72 上 `vceqq_u64` 组合开销抵掉了块过滤收益。
+⇒ NEON 版不留。无分支 scalar 在均衡集合上比分支版快 1.7～2.3×、1:10 偏斜慢 1.3×，若要用需按 na/nb 比例分流——另开项，不在 S89。
+
+**S89-9 根因（已用探针坐实）**：OpenBSD 没有统一缓冲缓存。旧对象对 .qc8 持有 MAP_SHARED 只读映射（页已驻留），
+`try_append_qc_payload` 另开 fd `pwrite` 追加 + 改头后，**新 open + mmap 看到的仍是旧页**（头是旧值、追加区全 0），`pread` 能看到新内容；
+对旧映射 `msync(MS_INVALIDATE)` 后一致。Linux 无此问题。scalar 档同样失败 ⇒ 与 S89 内核无关，是 OpenBSD 移植问题。
+候选修法：① OpenBSD 上 .vec / .qc8 不走增量追加，恒走 tmp + rename 全量重写（新 inode，无旧页；最稳，代价是保存变慢）；
+② 追加后对本对象持有的映射 `msync(MS_INVALIDATE)`（只覆盖本进程持有映射的情形）。还需普查其他「已映射文件再被 pwrite」的路径。
+
+**遗留 / 备注**：
+- x86 的 `sum_sq_avx2 / _avx512` 实为 float 累加、最后才转 double，与 vector_plugin.cpp 写明的「double 累加」契约不符（S37 以前就如此；
+  `simd_kernels_test` 对 x86 档按 float 误差尺度放行）。是否改成真 double 另议——改了会让 cosine 归一化结果末位变化。
+- CI 没有 ARM runner（`.github/workflows/ci.yml` 只跑 x86 的 scalar / sse42 / avx2）；GitHub 有 `ubuntu-24.04-arm` 托管机，可加一列。
+- `dot_dotprod` 进派发的前提：在 v8.2+ 机器（Graviton2+、Apple M 系、A76+）上 `bitcask_hnsw_test --gtest_filter=Int8Kernel.*` 绿。
+
+---
+
 ## 🟢 S88 · 一次调用的压缩 compact + 可配阈值的 bm25 段回收 + 段统计（2026-12-27 立项、同日编码完成，随 15.2.0 发版）
 
 > 来源：下游反馈 [`feedbacks/2026-12-28-no-auto-compaction-truth-store-grows-segments-reclaim-gated.md`](feedbacks/2026-12-28-no-auto-compaction-truth-store-grows-segments-reclaim-gated.md)

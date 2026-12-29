@@ -14,6 +14,18 @@
 #  endif
 #endif
 
+// S89：AArch64 的可选扩展从内核给的 HWCAP 读（用户态读不了 ID_AA64ISAR0_EL1；Linux 虽然
+// 会陷入模拟，BSD 不一定）。四家接口各不相同，位值在 Linux / FreeBSD / OpenBSD 上一致。
+#if BITCASK_AARCH64
+#  if defined(_MSC_VER)
+#    include <windows.h>        // IsProcessorFeaturePresent
+#  elif defined(__APPLE__)
+#    include <sys/sysctl.h>     // sysctlbyname
+#  else
+#    include <sys/auxv.h>       // getauxval（Linux）/ elf_aux_info（FreeBSD、OpenBSD）
+#  endif
+#endif
+
 namespace bitcask::simd {
 
 namespace {
@@ -66,20 +78,61 @@ constexpr std::uint64_t kXcr0Zmm  = 0xE6;  // bits 1|2|5|6|7
 
 #endif  // BITCASK_X86_64
 
+#if BITCASK_AARCH64 && !defined(_MSC_VER) && !defined(__APPLE__)
+// HWCAP 位（AT_HWCAP）。Linux <asm/hwcap.h>、FreeBSD / OpenBSD <machine/elf.h> 都是这两个值，
+// 自己写死免得依赖各家头文件是否带宏（OpenBSD 7.8 的 <arm64/elf.h> 已核对）。
+constexpr unsigned long kHwcapCrc32   = 1ul << 7;
+constexpr unsigned long kHwcapAsimdDp = 1ul << 20;
+
+unsigned long read_hwcap() noexcept {
+#  if defined(__linux__)
+    return getauxval(AT_HWCAP);
+#  else
+    unsigned long v = 0;
+    if (elf_aux_info(AT_HWCAP, &v, static_cast<int>(sizeof v)) != 0) return 0;
+    return v;
+#  endif
+}
+#endif
+
+#if BITCASK_AARCH64 && defined(__APPLE__)
+bool sysctl_flag(const char* name) noexcept {
+    int v = 0;
+    std::size_t len = sizeof v;
+    return sysctlbyname(name, &v, &len, nullptr, 0) == 0 && v != 0;
+}
+#endif
+
 // --- BITCASK_SIMD_MAX 解析 ------------------------------------------------
+
+// S89：每个名字标明属于哪条梯子。parse_tier 只认 scalar 与本架构那条梯子上的名字。
+enum class Ladder : unsigned { kAny, kX86, kArm };
 
 struct TierName {
     std::string_view name;
     IsaTier tier;
+    Ladder ladder;
 };
 constexpr TierName kTierNames[] = {
-    {"scalar",      IsaTier::kScalar},
-    {"sse42",       IsaTier::kSse42},
-    {"avx2",        IsaTier::kAvx2},
-    {"avxvnni",     IsaTier::kAvxVnni},
-    {"avx512",      IsaTier::kAvx512},
-    {"avx512vnni",  IsaTier::kAvx512Vnni},
+    {"scalar",      IsaTier::kScalar,     Ladder::kAny},
+    {"sse42",       IsaTier::kSse42,      Ladder::kX86},
+    {"avx2",        IsaTier::kAvx2,       Ladder::kX86},
+    {"avxvnni",     IsaTier::kAvxVnni,    Ladder::kX86},
+    {"avx512",      IsaTier::kAvx512,     Ladder::kX86},
+    {"avx512vnni",  IsaTier::kAvx512Vnni, Ladder::kX86},
+    {"neon",        IsaTier::kNeon,       Ladder::kArm},
+    {"dotprod",     IsaTier::kDotprod,    Ladder::kArm},
 };
+
+#if BITCASK_AARCH64
+constexpr Ladder kHostLadder = Ladder::kArm;
+constexpr IsaTier kTopTier = IsaTier::kDotprod;
+constexpr const char* kTierChoices = "scalar|neon|dotprod";
+#else
+constexpr Ladder kHostLadder = Ladder::kX86;
+constexpr IsaTier kTopTier = IsaTier::kAvx512Vnni;
+constexpr const char* kTierChoices = "scalar|sse42|avx2|avxvnni|avx512|avx512vnni";
+#endif
 
 // 读环境变量的钳制上限。未设 → 不钳（返回最高档）。
 //
@@ -88,12 +141,10 @@ constexpr TierName kTierNames[] = {
 // 在测低档——即「测了个寂寞还报绿」。宁可让它红。
 IsaTier read_clamp() noexcept {
     const char* env = std::getenv("BITCASK_SIMD_MAX");
-    if (env == nullptr || env[0] == '\0') return IsaTier::kAvx512Vnni;
+    if (env == nullptr || env[0] == '\0') return kTopTier;
     IsaTier t{};
     if (testing::parse_tier(env, &t)) return t;
-    std::fprintf(stderr,
-                 "BITCASK_SIMD_MAX='%s' 无法识别。可选："
-                 "scalar|sse42|avx2|avxvnni|avx512|avx512vnni\n", env);
+    std::fprintf(stderr, "BITCASK_SIMD_MAX='%s' 无法识别。可选：%s\n", env, kTierChoices);
     std::abort();
 }
 
@@ -112,6 +163,10 @@ Features probe_and_clamp() noexcept {
     if (lt(IsaTier::kAvxVnni)) f.avx_vnni = false;
     if (lt(IsaTier::kAvx2)) f.avx2 = f.fma = false;
     if (lt(IsaTier::kSse42)) f.sse42 = f.pclmul = false;
+    // S89：ARM 梯子。cap 只可能是 kScalar / kNeon / kDotprod（parse_tier 按架构挡掉了
+    // 别的名字），所以同一套「数值小于」在这条梯子上也是对的。
+    if (lt(IsaTier::kDotprod)) f.dotprod = false;
+    if (lt(IsaTier::kNeon)) f.neon = f.crc32 = f.dotprod = false;
     return f;
 }
 
@@ -121,7 +176,7 @@ namespace testing {
 
 bool parse_tier(std::string_view name, IsaTier* out) noexcept {
     for (const auto& e : kTierNames) {
-        if (e.name == name) {
+        if (e.name == name && (e.ladder == Ladder::kAny || e.ladder == kHostLadder)) {
             *out = e.tier;
             return true;
         }
@@ -186,6 +241,22 @@ Features probe_raw() noexcept {
         }
     }
 #endif
+#if BITCASK_AARCH64
+    f.neon = true;  // AArch64 基线
+#  if defined(_MSC_VER)
+    f.crc32   = IsProcessorFeaturePresent(PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE) != 0;
+#    if defined(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE)  // 老 SDK 没有这个宏
+    f.dotprod = IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0;
+#    endif
+#  elif defined(__APPLE__)
+    f.crc32   = sysctl_flag("hw.optional.armv8_crc32");
+    f.dotprod = sysctl_flag("hw.optional.arm.FEAT_DotProd");
+#  else
+    const unsigned long hw = read_hwcap();
+    f.crc32   = (hw & kHwcapCrc32) != 0;
+    f.dotprod = (hw & kHwcapAsimdDp) != 0;
+#  endif
+#endif
     return f;
 }
 
@@ -208,6 +279,8 @@ IsaTier active_tier() noexcept {
     if (f.avx_vnni) return IsaTier::kAvxVnni;
     if (f.avx2 && f.fma) return IsaTier::kAvx2;
     if (f.sse42 && f.pclmul) return IsaTier::kSse42;
+    if (f.neon && f.dotprod) return IsaTier::kDotprod;
+    if (f.neon) return IsaTier::kNeon;
     return IsaTier::kScalar;
 }
 

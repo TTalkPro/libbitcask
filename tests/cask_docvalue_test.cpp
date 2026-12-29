@@ -4581,9 +4581,13 @@ TEST_F(CaskDocValueTest, CheckpointVecPayloadAppends) {
     const auto vsz3 = bitcask::test::file_size_of(vec_path);
     ASSERT_TRUE(vid3.has_value());
     ASSERT_TRUE(vsz3.has_value());
-    EXPECT_EQ(*vid1, *vid3) << "close 的 base 保存应追加 .vec 而非重写";
-    EXPECT_EQ(static_cast<std::size_t>(*vsz3 - *vsz1),
-              40u * kDim * sizeof(float));
+    if constexpr (bitcask::test::kPayloadAppendsInPlace) {
+        EXPECT_EQ(*vid1, *vid3) << "close 的 base 保存应追加 .vec 而非重写";
+        EXPECT_EQ(static_cast<std::size_t>(*vsz3 - *vsz1),
+                  40u * kDim * sizeof(float));
+    } else {  // S89-9：OpenBSD 恒全量重写
+        EXPECT_NE(*vid1, *vid3) << "OpenBSD 上 close 的 base 保存应换新 .vec";
+    }
     EXPECT_FALSE(fs::exists(tmpdir_ / "vec.ckpt.d1"))
         << "base 落成后 delta 链应被清扫";
     EXPECT_FALSE(fs::exists(tmpdir_ / "docmap.ckpt.d1"));

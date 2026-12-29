@@ -242,6 +242,17 @@ float l2_vnni512(const std::int8_t* query_codes, const std::int8_t* db_codes,
                  float scale_db, std::size_t dim) noexcept;
 #endif  // BITCASK_X86_64
 
+#if BITCASK_AARCH64
+// S89-6：NEON 基线（int8_kernels_neon.cpp，门 simd::have_neon()）与 SDOT
+// （int8_kernels_dotprod.cpp，门 simd::have_dotprod()）。二者与 dot_scalar_raw 逐位相同。
+float dot_neon(const std::int8_t* query_codes, const std::int8_t* db_codes,
+               std::int32_t sum_db, float scale_q, float scale_db,
+               std::size_t dim) noexcept;
+float dot_dotprod(const std::int8_t* query_codes, const std::int8_t* db_codes,
+                  std::int32_t sum_db, float scale_q, float scale_db,
+                  std::size_t dim) noexcept;
+#endif  // BITCASK_AARCH64
+
 // ---------------------------------------------------------------------------
 // Runtime dispatcher. Returns the best int8 dot kernel for this CPU.
 // S29-11-②:三级 SIMD 分发 VNNI512 → VNNI256 → AVX2;全部缺席才 nullptr
@@ -259,6 +270,11 @@ inline Int8DotFn pick_int8_dot_kernel() noexcept {
         if (simd::have_avx2())        return &dot_avx2;  // S29-11-②
         return nullptr;
     }();
+    return kFn;
+#elif BITCASK_AARCH64
+    // S89-6：dot_dotprod **故意不在这里**——写它时没有 v8.2+ 真机能跑，等 int8 对拍测试
+    // 在有 dotprod 的机器上绿过再加（见 int8_kernels_dotprod.cpp 头注释）。
+    static const Int8DotFn kFn = simd::have_neon() ? &dot_neon : nullptr;
     return kFn;
 #else
     return nullptr;

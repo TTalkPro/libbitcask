@@ -5,13 +5,54 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`15.2.0`**；库 `SOVERSION` = **`15`**（= major）；
+`bitcask_version_*` = **`15.3.0`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
 `field.schema` = **FSCH v1**。
 **盘上格式破坏不驱动 major**（3.1.0 / 5.1.0 两次先例）——major 只在 ABI 破坏时 bump
 （4.0.0 / 5.0.0 / 6.0.0 / 7.0.0 / 8.0.0 / 9.0.0 皆是）。
+
+---
+
+## [15.3.0] - 2026-12-29（S89：arm64 移植 + ARM SIMD）
+
+> **版本语义**：MINOR **15.3.0**。公开 C / C++ 接口零删改；`bitcask::simd::IsaTier` 只**追加**枚举值 `kNeon = 6` / `kDotprod = 7`、
+> `Features` 只在末尾追加 `neon / crc32 / dotprod` 三个 bool（内部 detail 头，C API 不暴露），既有成员偏移不变；
+> C API 零增删改；类布局与盘上格式不变 ⇒ `SOVERSION` 保持 **15**。既有平台行为不变。
+
+### 新增
+- **arm64（AArch64）可构建**（S89-A）：`bitcask_simd_tu()` 按目标架构给编译选项（x86 照旧；AArch64 档 `neon` / `crc` / `dotprod`；其他架构不加），
+  目标架构由编译探测判定（`check_cxx_source_compiles` 测 `__x86_64__` / `_M_X64` / `__aarch64__` / `_M_ARM64`，与源码宏逐字相同，
+  不看 `CMAKE_SYSTEM_PROCESSOR`）；非 x86 的 clang 上 `BITCASK_PCH` 缺省 OFF（clang + AArch64 + PCH 会报 `__builtin_va_list` 二义，仍可 `-DBITCASK_PCH=ON` 强开）。
+  验证机 OpenBSD 7.8 arm64（树莓派 4 / Cortex-A72）全量编译零告警、全量 ctest 通过。
+- **ARM 特性探测**：NEON（AArch64 基线）、CRC32 扩展（ARMv8）、dotprod（ARMv8.2 SDOT）；
+  Linux `getauxval(AT_HWCAP)` / OpenBSD · FreeBSD `elf_aux_info` / macOS `sysctlbyname` / Windows `IsProcessorFeaturePresent` 各走本平台接口。
+  `BITCASK_SIMD_MAX` 在 ARM 上认 `scalar` / `neon` / `dotprod`（两条梯子各自单调，按所在架构解释）。
+- **ARM SIMD 内核**：CRC32（ARMv8 CRC32 指令，与 zlib 逐位相同）、HNSW 点积 / L2、向量归一化、BM25 打分、int8 点积（NEON）。
+  int8 的 SDOT 版已写好但**暂不进缺省派发**，等在 ARMv8.2+ 真机上验过。
+- 测试的线程计数收拢到 `tests/support/thread_count.hpp`，补上 OpenBSD（及另两个测试的 FreeBSD）实现。
+- 新测试：`bitcask_hw_crc32_test`（每条 CRC32 硬件路径对拍 zlib）、`bitcask_simd_kernels_test`（BM25 / 距离 / 归一化内核对拍 scalar）。
+
+### 修复
+- **OpenBSD：HNSW 向量 / 码字文件增量保存后重载读到旧数据**。OpenBSD 没有统一缓冲缓存，文件已被映射时 pwrite
+  追加的内容对新映射不可见；OpenBSD 上 `.vec` / `.qc8` 改为每次全量重写（tmp + rename）。其他平台不变。
+- **OpenBSD：并发回收陈旧写锁时可能残留 `bitcask.write.lock.stale.*` 墓碑文件**。OpenBSD 的 rename(2) 在两方同时
+  挪同一文件时，失败的一方可能已建出目标名；现在 rename 失败后顺手删掉这个唯一墓碑名。单写者保证不受影响。
+- `hw_crc32.hpp`：非 x86 构建上 `crc32_update` 有三个未用变量，开 `BITCASK_WERROR` 时编不过。
+- 自旋等待与预取不再直接用 x86 intrinsic（新 `detail/cpu_relax.hpp`：x86 `pause` / ARM `yield`、可移植预取）。
+
+### 文档
+
+- 设计稿 `designs/arm64-simd-design-zh.md`（S89-A / S89-B 全套取舍）；`doc/build-zh.md` 增补 AArch64 构建一节；
+  `doc/api-c.md` §3 版本信息、`doc/api-cpp.md` ABI 注记、`doc/README.md` 索引同步。
+- 版本单一真源：`project(libbitcask VERSION 15.3.0)`；CHANGELOG / README / API 文档同步。
+
+### 验证
+
+- GCC Release（LTO + `-Werror`）全量构建零告警，`ctest -j8` 1086 / 1086 通过
+  （+7：`tests/hw_crc32_test.cpp`、`tests/simd_kernels_test.cpp`；2 例 RSS 探针按设计 disabled）；
+  OpenBSD 7.8 arm64 全量编译通过、缺省 / scalar 两档 ctest 全绿；FreeBSD 15.1 amd64（clang 19、`-Werror`）全量编译 0 告警。
 
 ---
 

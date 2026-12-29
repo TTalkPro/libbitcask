@@ -20,7 +20,9 @@
 // 现代 Xeon（Skylake-X 起）均满足，实际不损失覆盖。
 //
 // === BITCASK_SIMD_MAX：强制降档 ===
-// 环境变量，取值 scalar|sse42|avx2|avxvnni|avx512|avx512vnni。
+// 环境变量，取值 scalar|sse42|avx2|avxvnni|avx512|avx512vnni（x86-64），
+// scalar|neon|dotprod（AArch64，S89）。两条梯子各自单调，**按所在架构解释**：
+// x86 上写 neon、ARM 上写 avx2 都认不出 ⇒ abort（理由同 read_clamp 的注释）。
 // **只能下调、不能上调**（不可能凭空造出硬件没有的指令）。
 //
 // 存在理由：本仓库的 SIMD 覆盖此前完全取决于跑测试那台机器的 CPU 型号——
@@ -48,6 +50,14 @@
 #  define BITCASK_X86_64 1
 #else
 #  define BITCASK_X86_64 0
+#endif
+
+// S89：AArch64（GCC/Clang 的 __aarch64__，MSVC 的 _M_ARM64）。NEON 是 AArch64 基线，
+// 包含 <arm_neon.h> 不需要任何编译开关；CRC32 / dotprod 是可选扩展，要过运行时门。
+#if defined(__aarch64__) || defined(_M_ARM64)
+#  define BITCASK_AARCH64 1
+#else
+#  define BITCASK_AARCH64 0
 #endif
 
 #if defined(_MSC_VER)
@@ -101,7 +111,10 @@
 
 namespace bitcask::simd {
 
-// ISA 档位。单调递增——BITCASK_SIMD_MAX 按序钳制。
+// ISA 档位。每个架构一条单调梯子——BITCASK_SIMD_MAX 在本架构的梯子上按序钳制：
+//   x86-64 ：kScalar < kSse42 < kAvx2 < kAvxVnni < kAvx512 < kAvx512Vnni
+//   AArch64：kScalar < kNeon < kDotprod（S89；只追加枚举值，不动已有的）
+// 跨梯子比较数值没有意义（kNeon = 6 不比 kAvx512Vnni「高」）。
 enum class IsaTier : unsigned {
     kScalar     = 0,
     kSse42      = 1,  // SSE4.2 + PCLMULQDQ（CRC32 折叠内核）
@@ -109,6 +122,8 @@ enum class IsaTier : unsigned {
     kAvxVnni    = 3,  // + AVX-VNNI（256 位 int8 点积）
     kAvx512     = 4,  // AVX-512 F+CD+BW+DQ+VL
     kAvx512Vnni = 5,  // + AVX512-VNNI
+    kNeon       = 6,  // AArch64 NEON（基线）+ CRC32 扩展（有则用）
+    kDotprod    = 7,  // + ARMv8.2 dotprod（SDOT，int8 点积）
 };
 
 // 已生效的能力位。**三重过滤后的结果**：
@@ -127,6 +142,11 @@ struct Features {
     bool avx512dq    = false;
     bool avx512vl    = false;
     bool avx512vnni  = false;
+    // S89：AArch64。**只追加在末尾**——features() 返回 const 引用，老调用方只读前面
+    // 那些成员，偏移不变。
+    bool neon        = false;  // AArch64 上恒真，只有 BITCASK_SIMD_MAX=scalar 清零
+    bool crc32       = false;  // ARMv8 CRC32 扩展（v8.0 可选、v8.1 起必备）
+    bool dotprod     = false;  // ARMv8.2 dotprod（SDOT / UDOT）
 };
 
 // 首次调用时探测并缓存（线程安全：函数局部静态）。
@@ -158,6 +178,17 @@ struct Features {
 }
 [[nodiscard]] inline bool have_avx512_vnni() noexcept {
     return have_avx512() && features().avx512vnni;
+}
+// S89：AArch64。neon 门存在的意义是让 BITCASK_SIMD_MAX=scalar 能把 ARM 的 NEON 内核
+// 也关掉（否则 scalar 路径在 ARM 上永远跑不到）。
+[[nodiscard]] inline bool have_neon() noexcept { return features().neon; }
+[[nodiscard]] inline bool have_arm_crc32() noexcept {
+    const auto& f = features();
+    return f.neon && f.crc32;
+}
+[[nodiscard]] inline bool have_dotprod() noexcept {
+    const auto& f = features();
+    return f.neon && f.dotprod;
 }
 
 // --- 测试专用：绕过缓存与钳制，拿裸 CPUID 结果 ---------------------------

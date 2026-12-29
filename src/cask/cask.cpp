@@ -1,9 +1,7 @@
 #include "bitcask/cask.hpp"
 #include "bitcask/detail/cpu_features.hpp"
 #include "bitcask/detail/icu_util.hpp"  // S38：Unicode 数据版本比对
-#if BITCASK_X86_64
-#include <immintrin.h>  // _mm_pause
-#endif
+#include "bitcask/detail/cpu_relax.hpp"  // S89-2：cpu_relax（x86 pause / AArch64 yield）
 #include "bitcask/diskann_plugin.hpp"  // S32-M5：DiskANN 引擎工厂
 #include "bitcask/ivf_plugin.hpp"  // S32-M3：IVF 引擎工厂
 
@@ -204,7 +202,14 @@ constexpr auto kUnreadableLockGrace = std::chrono::seconds(5);
     } catch (...) {
         return false;
     }
-    if (!io::atomic_rename(path, tomb)) return true;  // 已被别人挪走 / 删掉：重试一次拿锁
+    if (!io::atomic_rename(path, tomb)) {  // 已被别人挪走 / 删掉：重试一次拿锁
+        // S89-11：OpenBSD 的 rename(2) 在两方同时挪同一个源时不是原子的——后到的一方可能先建好目标名、
+        // 再去摘源名时发现已被先到的一方挪走，于是报 ENOENT，**目标名却留下了**（满载下实测撞到，见
+        // TASK.md S89-11）。墓碑名对本次调用唯一，此时那个名字下若有文件只可能是我们这次 rename 建出的
+        // 多余硬链接；删掉它不影响其他任何目录项（同一 inode 的别的名字照旧）。各平台都安全，不按平台分支。
+        (void)io::remove_file(tomb);
+        return true;
+    }
     const auto moved = io::path_identity(tomb);
     if (ident && moved && !(*ident == *moved)) {
         // 挪走的不是判死的那一把：放回去（不覆盖）。放不回去就删掉墓碑，免得留垃圾。
@@ -1655,9 +1660,7 @@ Cask::submit_group_commit(GcRequest& req) {
         // 的收益全部吃掉(首版实测 4/8 线程反而 3× 恶化)。
         bool spun_done = false;
         for (int i = 0; i < 4096; ++i) {
-#if BITCASK_X86_64
-            _mm_pause();  // S37-3.b：原 __builtin_ia32_pause（GCC 专有）
-#endif
+            bitcask::detail::cpu_relax();  // S89-2：原 x86 才有 _mm_pause，ARM 上是纯忙等
             if (req.done.load(std::memory_order_acquire)) {
                 spun_done = true;
                 break;

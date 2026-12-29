@@ -78,9 +78,21 @@ TEST(CpuFeatures, OsGateNeverMorePermissiveThanBuiltin) {
 TEST(CpuFeatures, TierImpliesLowerTiers) {
     const auto tier = simd::active_tier();
     // 高档必然蕴含低档的谓词为真——否则派发链会出现「跳档」空洞。
+    // S89：档位按架构各一条梯子，跨梯子比数值没有意义（kNeon = 6 > kAvx2 = 2）。
+#if BITCASK_X86_64
     if (tier >= IsaTier::kAvx512Vnni) { EXPECT_TRUE(simd::have_avx512_vnni()); }
     if (tier >= IsaTier::kAvx512)     { EXPECT_TRUE(simd::have_avx512()); }
     if (tier >= IsaTier::kAvx2)       { EXPECT_TRUE(simd::have_avx2_fma()); }
+#elif BITCASK_AARCH64
+    if (tier == IsaTier::kDotprod) { EXPECT_TRUE(simd::have_dotprod()); }
+    if (tier == IsaTier::kDotprod || tier == IsaTier::kNeon) {
+        EXPECT_TRUE(simd::have_neon());
+    }
+    EXPECT_FALSE(simd::have_dotprod() && !simd::have_neon());
+    EXPECT_FALSE(simd::have_arm_crc32() && !simd::have_neon());
+#else
+    EXPECT_EQ(tier, IsaTier::kScalar);
+#endif
 }
 
 // AVX-512 谓词要求整集齐备（F+CD+BW+DQ+VL），而非只看 avx512f。
@@ -99,11 +111,23 @@ TEST(CpuFeatures, Avx512GateRequiresFullSet) {
 }
 
 TEST(CpuFeatures, TierNamesRoundTrip) {
-    for (const auto* n : {"scalar", "sse42", "avx2", "avxvnni", "avx512",
-                          "avx512vnni"}) {
+    // S89：BITCASK_SIMD_MAX 按所在架构解释——本架构的名字往返一致，另一条梯子的名字
+    // 认不出（拼到别的架构上的 CI 矩阵必须红，不能静默按满档跑）。
+#if BITCASK_AARCH64
+    const auto own   = {"scalar", "neon", "dotprod"};
+    const auto other = {"sse42", "avx2", "avxvnni", "avx512", "avx512vnni"};
+#else
+    const auto own   = {"scalar", "sse42", "avx2", "avxvnni", "avx512", "avx512vnni"};
+    const auto other = {"neon", "dotprod"};
+#endif
+    for (const auto* n : own) {
         IsaTier t{};
         ASSERT_TRUE(simd::testing::parse_tier(n, &t)) << n;
         EXPECT_EQ(simd::tier_name(t), std::string(n));
+    }
+    for (const auto* n : other) {
+        IsaTier t{};
+        EXPECT_FALSE(simd::testing::parse_tier(n, &t)) << n;
     }
     IsaTier ignored{};
     EXPECT_FALSE(simd::testing::parse_tier("avx3", &ignored));
@@ -128,7 +152,45 @@ TEST(CpuFeatures, ClampNeverExceedsHardware) {
     EXPECT_TRUE(le(eff.avx_vnni,   raw.avx_vnni));
     EXPECT_TRUE(le(eff.avx512f,    raw.avx512f));
     EXPECT_TRUE(le(eff.avx512vnni, raw.avx512vnni));
+    EXPECT_TRUE(le(eff.neon,       raw.neon));
+    EXPECT_TRUE(le(eff.crc32,      raw.crc32));
+    EXPECT_TRUE(le(eff.dotprod,    raw.dotprod));
 }
+
+// ---------------------------------------------------------------------------
+// ③ AArch64（S89）
+// ---------------------------------------------------------------------------
+#if BITCASK_AARCH64
+
+// NEON 是 AArch64 基线：裸探测必为真；x86 那些位必为假。
+TEST(CpuFeatures, Aarch64BaselineHasNeonAndNoX86Bits) {
+    const Features raw = simd::testing::probe_raw();
+    EXPECT_TRUE(raw.neon);
+    EXPECT_FALSE(raw.sse42 || raw.pclmul || raw.avx2 || raw.fma || raw.avx512f);
+}
+
+// 生效档位与生效位逐一对应（未钳制时 = 硬件：有 dotprod 报 dotprod，否则 neon）。
+TEST(CpuFeatures, Aarch64ActiveTierMatchesFeatures) {
+    const Features& f = simd::features();
+    const auto tier = simd::active_tier();
+    if (!f.neon) {
+        EXPECT_EQ(tier, IsaTier::kScalar);
+    } else if (f.dotprod) {
+        EXPECT_EQ(tier, IsaTier::kDotprod);
+    } else {
+        EXPECT_EQ(tier, IsaTier::kNeon);
+    }
+}
+
+// 钳到 scalar 时 ARM 的三位全部清零。要手动 BITCASK_SIMD_MAX=scalar 跑本用例（或 CI 的档位矩阵）。
+TEST(CpuFeatures, Aarch64ScalarClampClearsArmBits) {
+    const char* env = std::getenv("BITCASK_SIMD_MAX");
+    if (env == nullptr || std::string(env) != "scalar") GTEST_SKIP() << "只在 scalar 档检查";
+    const Features& f = simd::features();
+    EXPECT_FALSE(f.neon || f.crc32 || f.dotprod);
+}
+
+#endif  // BITCASK_AARCH64
 
 // 诊断：把本机实际生效的档位打出来。CI 日志里一眼看出这次跑覆盖了哪条码路
 // ——此前「测了哪条 ISA 路径」完全不可见，正是 AVX-512 内核长期无人执行

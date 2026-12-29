@@ -3,7 +3,7 @@
 cmake_minimum_required(VERSION 3.21)
 # 版本单一真源（S12-7）：project(VERSION ...) 是唯一手写版本处。
 # 库 SOVERSION 与 C API bitcask_version_* 均从此派生，杜绝三处手工同步漂移。
-project(libbitcask VERSION 15.2.0 LANGUAGES CXX)
+project(libbitcask VERSION 15.3.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # ⚠️ 本文件（连同 tests/ 与 bench/ 的两份）一律用 `PROJECT_SOURCE_DIR` /
@@ -420,6 +420,7 @@ endif()
 add_library(bitcask_simd STATIC
     src/simd/cpu_features.cpp
     src/simd/crc32_sse42.cpp     # S37-3.b：分 ISA TU（见下 bitcask_simd_tu）
+    src/simd/crc32_armv8.cpp     # S89-3：AArch64 CRC32 扩展（非 AArch64 编成空对象）
 )
 target_include_directories(bitcask_simd PUBLIC include)
 # S37-4：ZLIB PUBLIC —— 公开头 hw_crc32.hpp 里 `#include <zlib.h>`（scalar CRC32
@@ -450,9 +451,50 @@ target_link_libraries(bitcask_simd
 #
 # MSVC 无 /arch:SSE4.2——x64 基线已含 SSE2，SSE4.2/PCLMUL intrinsic 在 MSVC 下
 # 无需开关即可用，故 sse42 档在 MSVC 侧不加任何选项。
+#
+# S89（arm64 移植）：非 x86-64 目标一律**不加任何选项**。这些 TU 的内容整个包在
+# `#if BITCASK_X86_64` 里（cpu_features.hpp），在 arm64 上编出空对象，派发点同一个
+# 宏守卫、走 scalar；而 -msse4.2 / -mavx2 这类开关在 aarch64 的驱动器上是硬错误
+# （"unsupported option '-mpclmul' for target 'aarch64-…'"）。判据与源码那个宏
+# 逐字相同（编译器是否预定义 __x86_64__ / _M_X64），不看 CMAKE_SYSTEM_PROCESSOR
+# —— 后者各家写法不一（x86_64 / amd64 / AMD64），交叉编译时还是宿主的。
 # ---------------------------------------------------------------------------
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("
+#if !(defined(__x86_64__) || defined(_M_X64))
+#  error not x86-64
+#endif
+int main() { return 0; }" BITCASK_TARGET_X86_64)
+# S89-1：AArch64 同理，判据与源码的 BITCASK_AARCH64 宏逐字相同。
+check_cxx_source_compiles("
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+#  error not aarch64
+#endif
+int main() { return 0; }" BITCASK_TARGET_AARCH64)
+if(BITCASK_TARGET_AARCH64)
+    message(STATUS "libbitcask: 目标 AArch64 —— NEON / CRC32 / dotprod 内核，x86 内核 TU 编成空对象")
+elseif(NOT BITCASK_TARGET_X86_64)
+    message(STATUS "libbitcask: 目标既非 x86-64 也非 AArch64 —— SIMD 内核 TU 全部编成空对象，走 scalar")
+endif()
+
+# 档位分两组。档位与目标架构不符时（x86 档遇 ARM 目标，或反过来）不加任何选项：TU 内容
+# 由源码的架构宏守卫成空。
+#   x86-64 ：sse42 | avx2 | vnni | avx512 | vnni512
+#   AArch64：neon（基线，不加选项）| crc（ARMv8 CRC32 扩展）| dotprod（ARMv8.2 SDOT）
+# MSVC arm64 的 <arm_neon.h> / <arm_acle.h> 内建函数不需要开关，ARM 档在 MSVC 上一律不加。
 function(bitcask_simd_tu src tier)
-    if(MSVC)
+    set(_arm_tiers neon crc dotprod)
+    if(tier IN_LIST _arm_tiers)
+        if(NOT BITCASK_TARGET_AARCH64 OR MSVC OR tier STREQUAL "neon")
+            set(_opts "")
+        elseif(tier STREQUAL "crc")
+            set(_opts -march=armv8-a+crc)
+        else()
+            set(_opts -march=armv8.2-a+dotprod)
+        endif()
+    elseif(NOT BITCASK_TARGET_X86_64)
+        set(_opts "")
+    elseif(MSVC)
         if(tier STREQUAL "avx2" OR tier STREQUAL "vnni")
             set(_opts "/arch:AVX2")
         elseif(tier STREQUAL "avx512" OR tier STREQUAL "vnni512")
@@ -490,6 +532,7 @@ function(bitcask_simd_tu src tier)
 endfunction()
 
 bitcask_simd_tu(src/simd/crc32_sse42.cpp sse42)
+bitcask_simd_tu(src/simd/crc32_armv8.cpp crc)
 
 # ---------------------------------------------------------------------------
 # bitcask_format — codec for data file records.
@@ -620,6 +663,7 @@ add_library(bitcask_bm25 STATIC
     src/bm25/intersect.cpp
     src/bm25/bm25_kernels_avx2.cpp        # S37-3.b：分 ISA TU
     src/bm25/bm25_kernels_avx512.cpp
+    src/bm25/bm25_kernels_neon.cpp        # S89-5：AArch64 NEON
     src/bm25/intersect_kernels_avx2.cpp
     src/bm25/intersect_kernels_avx512.cpp
     src/bm25/inverted.cpp
@@ -628,6 +672,7 @@ add_library(bitcask_bm25 STATIC
 )
 bitcask_simd_tu(src/bm25/bm25_kernels_avx2.cpp        avx2)
 bitcask_simd_tu(src/bm25/bm25_kernels_avx512.cpp      avx512)
+bitcask_simd_tu(src/bm25/bm25_kernels_neon.cpp        neon)
 bitcask_simd_tu(src/bm25/intersect_kernels_avx2.cpp   avx2)
 bitcask_simd_tu(src/bm25/intersect_kernels_avx512.cpp avx512)
 target_include_directories(bitcask_bm25 PUBLIC include)
@@ -651,6 +696,9 @@ add_library(bitcask_vector STATIC
     src/vector/int8_kernels_avx2.cpp
     src/vector/int8_kernels_vnni.cpp
     src/vector/int8_kernels_vnni512.cpp
+    src/vector/hnsw_kernels_neon.cpp     # S89-4：AArch64 NEON
+    src/vector/int8_kernels_neon.cpp     # S89-6：AArch64 NEON（基线）
+    src/vector/int8_kernels_dotprod.cpp  # S89-6：AArch64 dotprod（SDOT）
     src/vector/ivf_rq.cpp
     src/vector/diskann.cpp
 )
@@ -659,6 +707,9 @@ bitcask_simd_tu(src/vector/hnsw_kernels_avx512.cpp avx512)
 bitcask_simd_tu(src/vector/int8_kernels_avx2.cpp    avx2)
 bitcask_simd_tu(src/vector/int8_kernels_vnni.cpp    vnni)
 bitcask_simd_tu(src/vector/int8_kernels_vnni512.cpp vnni512)
+bitcask_simd_tu(src/vector/hnsw_kernels_neon.cpp    neon)
+bitcask_simd_tu(src/vector/int8_kernels_neon.cpp    neon)
+bitcask_simd_tu(src/vector/int8_kernels_dotprod.cpp dotprod)
 target_include_directories(bitcask_vector
     PUBLIC  include
     PRIVATE src/vector
@@ -693,11 +744,13 @@ add_library(bitcask_vector_plugin STATIC
     src/search/vector_plugin.cpp
     src/search/vector_plugin_kernels_avx2.cpp    # S37-3.b：分 ISA TU
     src/search/vector_plugin_kernels_avx512.cpp
+    src/search/vector_plugin_kernels_neon.cpp    # S89-4：AArch64 NEON
     src/search/ivf_plugin.cpp
     src/search/diskann_plugin.cpp
 )
 bitcask_simd_tu(src/search/vector_plugin_kernels_avx2.cpp   avx2)
 bitcask_simd_tu(src/search/vector_plugin_kernels_avx512.cpp avx512)
+bitcask_simd_tu(src/search/vector_plugin_kernels_neon.cpp   neon)
 target_include_directories(bitcask_vector_plugin PUBLIC include)
 target_link_libraries(bitcask_vector_plugin
     PUBLIC  bitcask_vector bitcask_format bitcask_plugin_api
@@ -879,8 +932,20 @@ add_dependencies(bitcask_text generate_inert_table)
 # （cask/search/keydir/bm25/text）各自 PCH 同一组头（均共享 warnings/sanitizers
 # 选项 → flags 一致）。仅 STL 头入 PCH（恒可用、与各 TU 无冲突）。排查 PCH 相关
 # 编译异常时可 -DBITCASK_PCH=OFF 关闭。
+#
+# S89：clang 编非 x86-64 目标时缺省关。实录（OpenBSD 7.8 arm64，clang 19.1.7）：AArch64
+# 的 va_list 是内建的 std::__va_list，经 PCH 载入后与 TU 里再见到的那份成了两个声明，
+# 之后任何一处 <stdarg.h>（系统头经 <locale> / <thread> 就会带进来）都报
+# 「reference to '__builtin_va_list' is ambiguous」——同一 TU 去掉 PCH 即零错误。
+# 是否撞上取决于 TU 里头文件的先后（bm25 / text / index_authority 撞了，cask 没撞），
+# 所以整体关，不逐个挑。仍可 -DBITCASK_PCH=ON 强开。
 # ---------------------------------------------------------------------------
-option(BITCASK_PCH "预编译头加速编译（默认 ON）" ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT BITCASK_TARGET_X86_64)
+    set(_bitcask_pch_default OFF)
+else()
+    set(_bitcask_pch_default ON)
+endif()
+option(BITCASK_PCH "预编译头加速编译（x86-64 或非 clang 时默认 ON）" ${_bitcask_pch_default})
 if(BITCASK_PCH)
     set(_bitcask_pch_headers
         <algorithm> <cstdint> <expected> <memory> <optional>

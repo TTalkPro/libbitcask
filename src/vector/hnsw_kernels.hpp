@@ -33,4 +33,10 @@ float dot_avx512(const float* a, const float* b, std::size_t n);
 float l2_avx512(const float* a, const float* b, std::size_t n);
 #endif
 
+#if BITCASK_AARCH64
+// S89-4：NEON 内核（定义在 hnsw_kernels_neon.cpp）。门：simd::have_neon()。
+float dot_neon(const float* a, const float* b, std::size_t n);
+float l2_neon(const float* a, const float* b, std::size_t n);
+#endif
+
 }  // namespace bitcask::vec::detail

@@ -45,6 +45,27 @@ target_link_libraries(bitcask_cpu_features_test PRIVATE
     bitcask_warnings
     bitcask_sanitizers
 )
+# S89-3：每条 CRC32 硬件路径与 zlib 逐位对拍（x86 PCLMULQDQ / AArch64 CRC32 扩展）。
+add_executable(bitcask_hw_crc32_test hw_crc32_test.cpp)
+target_link_libraries(bitcask_hw_crc32_test PRIVATE
+    GTest::gtest_main
+    bitcask_simd
+    bitcask_warnings
+    bitcask_sanitizers
+)
+# S89：SIMD 内核（BM25 / HNSW 点积·L2 / 向量归一化）逐项对拍 scalar。内核声明在 src/ 下的
+# 内部头里，所以本 target 单独带上 src/ include 路径。
+add_executable(bitcask_simd_kernels_test simd_kernels_test.cpp)
+target_include_directories(bitcask_simd_kernels_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(bitcask_simd_kernels_test PRIVATE
+    GTest::gtest_main
+    bitcask_vector
+    bitcask_vector_plugin
+    bitcask_bm25
+    bitcask_simd
+    bitcask_warnings
+    bitcask_sanitizers
+)
 add_executable(bitcask_codec_test codec_test.cpp)
 target_link_libraries(bitcask_codec_test PRIVATE
     GTest::gtest_main
@@ -552,6 +573,8 @@ if(BITCASK_SANITIZE MATCHES "thread")
 endif()
 gtest_discover_tests(bitcask_smoke_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_cpu_features_test ${_bitcask_test_props})
+gtest_discover_tests(bitcask_hw_crc32_test ${_bitcask_test_props})
+gtest_discover_tests(bitcask_simd_kernels_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_codec_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_posix_file_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_path_utf8_test ${_bitcask_test_props})

@@ -87,6 +87,15 @@ inline std::optional<std::uintmax_t> file_size_of(const std::string& p) {
     return n;
 }
 
+// S89-9：HNSW 的 .vec / .qc8 保存是否原地增量追加（inode 不变、尺寸精确增长）。OpenBSD 上 mmap 与
+// pwrite 不一致，库在那里恒走 tmp + rename 全量重写（src/vector/hnsw.cpp kPayloadAppendInPlace）——
+// 断言「走了追加」的用例在 OpenBSD 上改成断言「换了新文件」，检索 / 重载等价部分照旧。
+#if defined(__OpenBSD__)
+inline constexpr bool kPayloadAppendsInPlace = false;
+#else
+inline constexpr bool kPayloadAppendsInPlace = true;
+#endif
+
 }  // namespace bitcask::test
 
 #endif  // BITCASK_TESTS_SUPPORT_TEST_PATHS_HPP

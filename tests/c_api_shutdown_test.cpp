@@ -23,47 +23,15 @@
 #include <string>
 #include <thread>
 
-#if defined(_WIN32)
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <windows.h>
-#  include <tlhelp32.h>
-#endif
+#include "support/thread_count.hpp"  // S89-10：线程计数共用实现
 
 namespace {
 
 namespace fs = std::filesystem;
 
-// 本进程当前线程数；平台不支持 → nullopt（数量断言跳过，语义断言照跑）。
-std::optional<std::size_t> thread_count() {
-#if defined(_WIN32)
-    HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return std::nullopt;
-    const DWORD pid = ::GetCurrentProcessId();
-    THREADENTRY32 te{};
-    te.dwSize = sizeof(te);
-    std::size_t n = 0;
-    if (::Thread32First(snap, &te)) {
-        do {
-            if (te.th32OwnerProcessID == pid) ++n;
-        } while (::Thread32Next(snap, &te));
-    }
-    ::CloseHandle(snap);
-    return n;
-#elif defined(__linux__)
-    std::error_code ec;
-    std::size_t n = 0;
-    for (auto it = fs::directory_iterator("/proc/self/task", ec);
-         !ec && it != fs::directory_iterator(); it.increment(ec)) {
-        ++n;
-    }
-    if (ec) return std::nullopt;
-    return n;
-#else
-    return std::nullopt;
-#endif
-}
+// 本进程当前线程数；平台不支持 → nullopt（数量断言跳过，语义断言照跑）。S89-10：实现见
+// support/thread_count.hpp（此前本文件只有 Windows / Linux，BSD 上数量断言从没跑过）。
+std::optional<std::size_t> thread_count() { return bitcask::test::os_thread_count(); }
 
 // 线程 join 返回时内核可能尚未回收它，/proc/self/task 里会短暂残留——
 // 线程数断言一律「等收敛」而非即时读数。

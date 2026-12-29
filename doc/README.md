@@ -11,6 +11,7 @@
 | [`doc/features-zh.md`](features-zh.md) | 逐项能力与接口对照（`bitcask::Cask` 方法 → 说明 → 深入文档） |
 | [`doc/architecture-zh.md`](architecture-zh.md) | 分层总览、关键设计要点、目录结构 |
 | [`doc/build-zh.md`](build-zh.md) | 依赖、Windows / MSVC、sanitizer、ICU 来源、CMake 选项、产物与安装 |
+| [`designs/arm64-simd-design-zh.md`](../designs/arm64-simd-design-zh.md) | **S89 arm64 移植 + ARM SIMD 设计**（AArch64 可构建、NEON / CRC32 / dotprod 内核、档位与探测口径） |
 | [`doc/text-encoding-zh.md`](text-encoding-zh.md) | 文本编码（内部只吃 UTF-8）、索引与 ICU / Unicode 版本的绑定 |
 
 ## 用户向参考

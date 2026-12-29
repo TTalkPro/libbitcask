@@ -19,7 +19,8 @@ ICU 的来源（`BITCASK_ICU_PROVIDER`）与索引可复现性的关系见 [`tex
 
 ## Windows（MSVC）
 
-平台支持范围：**Windows x64 / MSVC 原生 ABI**。不支持 MinGW，不支持 ARM64 Windows 与 32 位 x86。
+平台支持范围：**Windows x64 / MSVC 原生 ABI**。不支持 MinGW，不支持 32 位 x86。
+Windows on ARM（MSVC arm64）在 S89 起设计上可编（见下节 AArch64），**尚未实机验证**。
 
 - **依赖**：**无外部包管理器**。zlib 与 oneTBB 都从 `third_party/` 子模块现编——Windows 上这两者都没有「系统版」可用，也不走 vcpkg（oneTBB 的 `tbb` 端口经 `hwloc` 会拖进一整套 msys2 工具链，与「纯 MSVC」构建冲突）。配置前先：
 
@@ -39,6 +40,25 @@ cmake --build --preset msvc-debug --target check
 - **Sanitizer**：只有 ASan（`BITCASK_SANITIZE=address`）。TSan / UBSan 在 MSVC 下不存在，指定它们会在**配置期报错退出**而不是静默降级——「以为在跑 TSan 而实际没插桩」比构建失败危险得多。并发正确性仍以 Linux TSan 为准。
 
 > **跨模块使用请只用 C API。** C++ 头（`include/bitcask/*.hpp`）要求调用方与库共用同一份 CRT；`/MT`（静态 CRT）下每个模块各有一份自己的堆，而 `io::File::pread` 一类按值返回 `std::vector` 的接口会让「库这侧分配、调用方析构」跨堆发生。默认的 `/MD` 下没有这个问题。失败形态是**进程无声消失、退出码 `0xC0000409`、`terminate`/`abort` 都不触发**，极难定位——详见 [`doc/api-c.md` §2.1](api-c.md)。`CMakeLists.txt` 在配置期检查 CRT 选择并告警。
+
+## Linux / BSD / macOS（含 AArch64 / arm64）
+
+平台支持范围：**x86-64（Linux / BSD / macOS）** 与 **AArch64（Linux / OpenBSD / FreeBSD / macOS / Windows on ARM）**。
+32 位 x86 与其它架构可编译但只走 scalar 路径（无 SIMD 内核）。ARM 上的取舍与验证过程见
+[`designs/arm64-simd-design-zh.md`](../designs/arm64-simd-design-zh.md)。
+
+- **依赖**：与 Linux 同——系统 `zlib` 与 oneTBB；Windows 例外（走 submodule 现编）。OpenBSD 用 ports 的
+  `tbb` 系统包（子模块里的 oneTBB v2022.0.0 走 `syscall(SYS_futex)`，OpenBSD 7.5 起禁止该调用）。
+- **构建选项由目标架构决定**：`CMakeLists.txt` 用 `check_cxx_source_compiles` 判定目标架构（判据与源码宏
+  `BITCASK_X86_64` / `BITCASK_AARCH64` 逐字相同，不看 `CMAKE_SYSTEM_PROCESSOR`）。x86 档照旧加
+  `-msse4.2 -mpclmul` / `-mavx2` 等；AArch64 档为 `neon`（基线，不加选项）/ `crc`（`-march=armv8-a+crc`）/
+  `dotprod`（`-march=armv8.2-a+dotprod`）；其它架构一律不加任何选项——x86 内核 TU 在非 x86 上编成空对象。
+- **PCH**：clang 编**非 x86-64** 目标时 `BITCASK_PCH` 缺省 **OFF**——AArch64 的 `va_list` 是内建的
+  `std::__va_list`，经 PCH 载入后与 TU 内再见到的那份成了两个声明，之后任何一处 `<stdarg.h>` 都会报
+  「reference to '__builtin_va_list' is ambiguous」（同一 TU 去掉 PCH 即零错误）。可 `-DBITCASK_PCH=ON` 强开。
+- **运行时降档**：`BITCASK_SIMD_MAX` 按所在架构解释——x86 认 `scalar|sse42|avx2|avxvnni|avx512|avx512vnni`，
+  AArch64 认 `scalar|neon|dotprod`；写错档名（或在 x86 上写 `neon`）直接 abort。两条梯子各自单调，
+  跨梯子比较数值没有意义。
 
 ## Vendored 依赖（git submodule）
 
@@ -194,7 +214,7 @@ buildtool 完成，**需要 Python 3**，找不到会告警并回落全量数据
 | `BITCASK_WERROR` | OFF | first-party 告警升错（CI `werror-lib` 开启） |
 | `BITCASK_NATIVE` | OFF | 为本机现编启用 `-march=native`（破坏二进制可移植性，勿与 `-ffast-math` 混用） |
 | `BITCASK_LTO` | ON | Release 启用 LTO / IPO；sanitizer 构建自动关闭 |
-| `BITCASK_PCH` | ON | 预编译头加速编译；排查 PCH 异常可临时关闭 |
+| `BITCASK_PCH` | ON（clang 编非 x86-64 目标时 OFF） | 预编译头加速编译；排查 PCH 异常可临时关闭 |
 | `BITCASK_ICU_PROVIDER` | `auto` | ICU 来源：`auto` / `system` / `vendored`，见上一节 |
 | `BITCASK_ICU_TRIM_DATA` | OFF | vendored ICU 只留归一化与编码转换的数据（约 31 MB → 5.5 MB），见上一节 |
 | `BITCASK_BUNDLED_ZLIB` | Windows ON，其余 OFF | 从 `third_party/zlib` 现编，而非 `find_package(ZLIB)` |

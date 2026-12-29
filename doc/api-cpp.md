@@ -8,6 +8,11 @@
 > 变化）；`vec::HnswIndex` 新增 `BatchFilter` / `search_filtered()` / `kFilterBudgetMul`。
 > SOVERSION bump 到 9，下游 C++ 使用方需重新编译链接。C API 签名与盘上格式不变。
 >
+> **15.3.0 ABI**：无破坏。公开 C++ 接口零增删改；只有内部 detail 头
+> （`include/bitcask/detail/cpu_features.hpp`）追加了枚举值 `simd::IsaTier::kNeon` / `kDotprod`
+> 与 `simd::Features` 末尾三个 bool（`neon` / `crc32` / `dotprod`），既有成员偏移不变。
+> SOVERSION 保持 15，下游 C++ 使用方无需重编。盘上格式不变。
+>
 > **7.0.0 ABI**：`StatusInfo` 尾部新增 OKI 统计；`OkiState` / `OkiState::ReadView` /
 > `OkiMergeCursor` 接口与布局变化；`OkiState::flush()` 去掉 `async_compaction` 参数。
 > 因此 SOVERSION bump 到 7，下游 C++ 使用方需重新编译链接。C API 签名不变；盘上

@@ -13,24 +13,12 @@
 #include <variant>
 #include <vector>
 
-#if defined(_WIN32)
-// S37-5：count_os_threads 的 Windows 实现需要 Toolhelp 快照。
-// 本文件是测试，不受「windows.h 只准进移植层 TU」那条约束的约束——
-// 那条针对的是产品代码的公开/内部头，测试 TU 自成一体。
-#  include <windows.h>
-#  include <tlhelp32.h>
-#elif defined(__FreeBSD__)
-// count_os_threads 的 FreeBSD 实现走 sysctl(KERN_PROC_PID)，见下。
-#  include <sys/types.h>
-#  include <sys/sysctl.h>
-#  include <sys/user.h>
-#  include <unistd.h>
-#endif
 
 
 #include <gtest/gtest.h>
 
 #include "bitcask/thread_pool.hpp"
+#include "support/thread_count.hpp"  // S89-10
 #include "bitcask/detail/cpu_features.hpp"  // S37-4：BITCASK_TSAN_ENABLED
 
 #include <algorithm>
@@ -39,77 +27,11 @@
 #include <stdexcept>
 #include <string>
 
-// 统计当前进程 OS 线程数。**Linux 专用**——读 /proc/self/task 的目录项。
-// S37-2：改用 std::filesystem 枚举（去掉 <dirent.h>）。
-// S37-5（遗留项 W3 结清）：/proc 无 Windows 对应物——原实现在非 Linux 上恒
-// 返回 0，而调用方断言的是**差值**（after_first - before == 2），0-0=0 直接
-// 失败。这里补 Windows 实现而不是把用例标成 Linux-only：AT5 守的是「线程数
-// 与库数解耦」这条结构性保证，它与平台无关，在 Windows 上同样值得守。
-#if defined(_WIN32)
+// 统计当前进程 OS 线程数（S89-10：实现收拢到 support/thread_count.hpp，Linux / Windows / FreeBSD /
+// OpenBSD 都有）。取不到返回 0——本文件断言的是差值，0 − 0 会让用例失败，即「平台必须有实现」。
 [[maybe_unused]] static int count_os_threads() {
-    // Windows 没有「本进程的线程列表」这种轻量接口：TH32CS_SNAPTHREAD 拍的是
-    // **全系统**线程快照，得自己按 owner pid 过滤。调用不便宜，但本用例只调
-    // 三次。
-    const DWORD me = ::GetCurrentProcessId();
-    // ⚠️ **必须重试**：TH32CS_SNAPTHREAD 拍的是全系统线程表，系统繁忙时
-    // 会以 ERROR_BAD_LENGTH 失败（微软文档明确要求重试）。首版没重试、
-    // 失败即返回 0，于是本用例在 `ctest -j 8` 下偶发失败而单跑 5/5 全过
-    // ——典型的「并发负载才复现」的 flaky，比直接不实现更糟。
-    HANDLE snap = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap != INVALID_HANDLE_VALUE) break;
-        if (::GetLastError() != ERROR_BAD_LENGTH) break;  // 别的错就别空转
-    }
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    THREADENTRY32 te{};
-    te.dwSize = sizeof(te);
-    int n = 0;
-    if (::Thread32First(snap, &te)) {
-        do {
-            // dwSize 是这套老 API 的兼容字段：只有当它大到覆盖了
-            // th32OwnerProcessID 时该字段才有效（文档明载的坑）。
-            if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) +
-                                 sizeof(te.th32OwnerProcessID) &&
-                te.th32OwnerProcessID == me) {
-                ++n;
-            }
-            te.dwSize = sizeof(te);  // Thread32Next 每次都要重置
-        } while (::Thread32Next(snap, &te));
-    }
-    ::CloseHandle(snap);
-    return n;
+    return static_cast<int>(bitcask::test::os_thread_count().value_or(0));
 }
-#elif defined(__FreeBSD__)
-// FreeBSD 的 /proc 是 procfs，**不是** linprocfs：/proc/<pid> 下根本没有
-// task/ 这个目录（哪怕 procfs 已挂载）。于是下面那份 Linux 实现在这里
-// 恒返回 0，而调用方断言的是**差值**（after_first - before == 2），
-// 0-0=0 直接失败——与 S37-5 在 Windows 上遇到的是同一件事，故按同样的
-// 口径补实现，而不是把用例标成 Linux-only：AT5 守的是「线程数与库数
-// 解耦」这条结构性保证，它与平台无关。
-// KERN_PROC_PID 一次 sysctl 取回本进程的 kinfo_proc，ki_numthreads 即
-// 当前线程数（内核直接维护，比枚举目录项还准）。
-[[maybe_unused]] static int count_os_threads() {
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, ::getpid()};
-    struct kinfo_proc kp{};
-    std::size_t len = sizeof(kp);
-    if (::sysctl(mib, 4, &kp, &len, nullptr, 0) != 0 || len != sizeof(kp)) {
-        return 0;
-    }
-    return static_cast<int>(kp.ki_numthreads);
-}
-#else
-[[maybe_unused]] static int count_os_threads() {
-    std::error_code ec;
-    const std::filesystem::path task_dir{"/proc/self/task"};
-    if (!std::filesystem::is_directory(task_dir, ec)) return 0;
-    int n = 0;
-    for (const auto& e : std::filesystem::directory_iterator(task_dir, ec)) {
-        if (!e.path().filename().string().starts_with(".")) ++n;
-    }
-    return ec ? 0 : n;
-}
-#endif
 
 
 namespace {

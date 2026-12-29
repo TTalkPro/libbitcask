@@ -98,6 +98,14 @@ void bm25_score_avx512(const std::uint32_t* tfs, const std::uint32_t* dls,
                        float inv_avgdl, float* contrib, std::size_t n) noexcept;
 #endif  // BITCASK_X86_64
 
+#if BITCASK_AARCH64
+// S89-5：NEON 内核（定义在 src/bm25/bm25_kernels_neon.cpp）。调用方先过 simd::have_neon()。
+void bm25_score_neon(const std::uint32_t* tfs, const std::uint32_t* dls,
+                     float k1_plus_1, float k1_times_1_minus_b, float k1_times_b,
+                     float delta, float idf, float inv_avgdl, float* contrib,
+                     std::size_t n) noexcept;
+#endif  // BITCASK_AARCH64
+
 // ---------------------------------------------------------------------------
 // Runtime dispatcher — pick the best available kernel for the current CPU.
 // Caches the decision on first call (static init), so the per-call cost is
@@ -128,6 +136,15 @@ inline void bm25_score_dispatch(
     static const bool kAvx2Fma = simd::have_avx2_fma();
     if (kAvx2Fma) {
         bm25_score_avx2(tfs, dls,
+                        k1_plus_1, k1_times_1_minus_b, k1_times_b,
+                        delta, idf, inv_avgdl, contrib, n);
+        return;
+    }
+#endif
+#if BITCASK_AARCH64
+    static const bool kNeon = simd::have_neon();  // S89-5
+    if (kNeon) {
+        bm25_score_neon(tfs, dls,
                         k1_plus_1, k1_times_1_minus_b, k1_times_b,
                         delta, idf, inv_avgdl, contrib, n);
         return;

@@ -41,6 +41,9 @@ inline double sum_sq(const float* v, std::size_t n) noexcept {
         return kernels::sum_sq_avx2(v, n);
     }
 #endif
+#if BITCASK_AARCH64
+    if (n >= 8 && simd::have_neon()) return kernels::sum_sq_neon(v, n);  // S89-4
+#endif
     double sq = 0.0;
     for (std::size_t i = 0; i < n; ++i) sq += static_cast<double>(v[i]) * v[i];
     return sq;
@@ -54,6 +57,12 @@ inline void scale_query(float* dst, const float* src, float inv, std::size_t n) 
     }
     if (n >= 8 && simd::have_avx2_fma()) {  // S37-3
         kernels::scale_avx2(dst, src, inv, n);
+        return;
+    }
+#endif
+#if BITCASK_AARCH64
+    if (n >= 4 && simd::have_neon()) {  // S89-4
+        kernels::scale_neon(dst, src, inv, n);
         return;
     }
 #endif

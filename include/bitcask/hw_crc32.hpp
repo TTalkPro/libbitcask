@@ -8,6 +8,8 @@
 //   2. Slice-by-1 bytewise table: head-alignment bytes + tail < 16 bytes.
 //      Same polynomial as zlib; always bit-identical to zlib::crc32().
 //   3. zlib ::crc32() — portable scalar fallback for non-x86.
+//   (S89-3) AArch64 上有 ARMv8 CRC32 扩展时走 crc32_armv8（src/simd/crc32_armv8.cpp）：
+//      指令的多项式就是 0xEDB88320，逐 8 字节喂，任何长度都用它，不分大小块。
 //
 // === Streaming / incrementality ===
 // Public API matches bitcask::codec::crc32_update:
@@ -153,6 +155,16 @@ inline bool has_pclmul_crc32() noexcept {
 }
 #endif  // BITCASK_X86_64
 
+#if BITCASK_AARCH64
+// S89-3：ARMv8 CRC32 扩展内核，定义在 src/simd/crc32_armv8.cpp（bitcask_simd_tu(... crc)
+// 施加 -march=armv8-a+crc）。契约与 crc32_pclmul 相同：进出都是非取反内部状态，结果与
+// zlib::crc32() 逐位相同。任意长度、任意对齐。调用方必须先过 has_arm_crc32() 门。
+std::uint32_t crc32_armv8(std::uint32_t crc_internal, const std::byte* buf,
+                          std::size_t len) noexcept;
+
+inline bool has_arm_crc32() noexcept { return simd::have_arm_crc32(); }
+#endif  // BITCASK_AARCH64
+
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -165,6 +177,13 @@ inline std::uint32_t crc32_update(std::uint32_t seed,
                                   std::span<const std::byte> data) noexcept {
     if (data.empty()) return seed;
 
+#if BITCASK_AARCH64
+    // S89-3：CRC32 指令对短输入也比 zlib 查表快（没有 PCLMULQDQ 那种建立开销），不设下限。
+    if (detail::has_arm_crc32()) {
+        return ~detail::crc32_armv8(~seed, data.data(), data.size());
+    }
+#endif
+
     // zlib's ::crc32 handles the inversion in/out for us. Use it for very
     // short inputs to avoid the PCLMULQDQ setup overhead.
     if (data.size() < 16) {
@@ -174,15 +193,14 @@ inline std::uint32_t crc32_update(std::uint32_t seed,
                     static_cast<uInt>(data.size())));
     }
 
-    const std::byte* p   = data.data();
-    std::size_t      len = data.size();
-
-    // Internal (non-inverted) state corresponding to zlib's seed.
-    const std::uint32_t inv_seed = ~seed;
-
 #if BITCASK_X86_64
     if (detail::has_pclmul_crc32()) {
-        std::uint32_t c = inv_seed;
+        // S89-3：p / len / 内部状态只在本分支用——原先写在 #if 外，非 x86 上是三个
+        // unused-variable，BITCASK_WERROR 构建直接编不过。
+        const std::byte* p   = data.data();
+        std::size_t      len = data.size();
+        // Internal (non-inverted) state corresponding to zlib's seed.
+        std::uint32_t c = ~seed;
 
         // S29-10：16..63 字节走小块内核——无对齐步骤（loadu 不要求对齐;
         // 原实现头对齐会把小块拆碎到全 bytewise），整 16B 块单折叠 CLMUL,

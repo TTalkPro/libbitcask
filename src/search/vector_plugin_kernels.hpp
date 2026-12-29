@@ -22,4 +22,10 @@ void scale_avx512(float* dst, const float* src, float inv,
                   std::size_t n) noexcept;
 #endif
 
+#if BITCASK_AARCH64
+// S89-4：NEON（定义在 vector_plugin_kernels_neon.cpp）。门：simd::have_neon()。
+double sum_sq_neon(const float* v, std::size_t n) noexcept;
+void scale_neon(float* dst, const float* src, float inv, std::size_t n) noexcept;
+#endif
+
 }  // namespace bitcask::vec::kernels

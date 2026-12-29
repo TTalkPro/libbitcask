@@ -22,13 +22,9 @@
 
 // V7:BCVS v2 payload 文件 mmap(只读 MAP_SHARED + madvise RANDOM)。
 
-// S37-3.b：ISA 守卫改用 BITCASK_X86_64（原 __x86_64__ && (GNUC||clang)——
-// MSVC 用 _M_X64，且「是不是 GCC/Clang」这半个条件只是因为内核用了 GCC
-// 扩展，扩展消除后不该再有）。_mm_prefetch 是 SSE 基线 intrinsic，
-// MSVC 下无需 /arch 开关。
-#if BITCASK_X86_64
-#include <immintrin.h>
-#endif
+// S89-2：预取与自旋提示收进 detail/cpu_relax.hpp（按架构选 _mm_prefetch / __builtin_prefetch、
+// _mm_pause / yield）。原先这里 `#if BITCASK_X86_64` 包 <immintrin.h>，非 x86 两者都是空操作。
+#include "bitcask/detail/cpu_relax.hpp"
 
 namespace bitcask::vec {
 
@@ -73,11 +69,21 @@ float l2_scalar(const float* a, const float* b, std::size_t n) {
 
 namespace {
 
+// S89-9：.vec / .qc8 能不能**原地增量追加**。OpenBSD 没有统一缓冲缓存：本进程或别的进程对 payload
+// 文件持有 MAP_SHARED 映射（load 后码字 / 向量就在映射里，页已驻留）时，另开 fd pwrite 追加 + 改头，
+// 之后**新 open + mmap 看到的仍是旧页**（头是旧值、追加区全 0；pread 看得到新内容）——重载即读错。
+// 探针与根因见 TASK.md S89-9。OpenBSD 上恒走全量重写：tmp + rename 换新 inode，旧映射钉住旧 inode
+// 照旧可读，新映射从新 inode 读起，没有旧页可命中。代价是每次保存重写整份 payload。
+#if defined(__OpenBSD__)
+constexpr bool kPayloadAppendInPlace = false;
+#else
+constexpr bool kPayloadAppendInPlace = true;
+#endif
+
 // V3.8:候选向量软件预取。大图下每个候选是 ~1.5KB(384d)的冷 DRAM
 // 取数,先扫一遍邻居把向量首 256B 拉向 L1,再进距离循环——取数与计算
-// 重叠,后续行交给硬件流预取。非 x86 为空操作。
+// 重叠,后续行交给硬件流预取。S89-2 起 AArch64 也预取（__builtin_prefetch）。
 inline void prefetch_vec(const float* p, std::size_t dim) {
-#if BITCASK_X86_64
     // V3.9:拉宽到 384B(96 floats)以覆盖 384d(1.5KB)前两 AVX-512 行 =
     // 128B;另加 256B 段为 384d 第 2-3 个 cache line 提前热身。AVX2 也
     // 受益(384d 头 64B×4 cache line 已覆盖)。
@@ -85,33 +91,26 @@ inline void prefetch_vec(const float* p, std::size_t dim) {
     // 到下个节点;大 dim 仍取头 384B(其余交硬件流预取)。
     const char* c = reinterpret_cast<const char*>(p);
     const std::size_t bytes = dim * sizeof(float);
-    _mm_prefetch(c, _MM_HINT_T0);
-    if (bytes > 64)  _mm_prefetch(c + 64, _MM_HINT_T0);
-    if (bytes > 128) _mm_prefetch(c + 128, _MM_HINT_T0);
-    if (bytes > 192) _mm_prefetch(c + 192, _MM_HINT_T0);
-    if (bytes > 256) _mm_prefetch(c + 256, _MM_HINT_T0);
-    if (bytes > 320) _mm_prefetch(c + 320, _MM_HINT_T0);
-#else
-    (void)p;
-    (void)dim;
-#endif
+    using bitcask::detail::prefetch_t0;
+    prefetch_t0(c);
+    if (bytes > 64)  prefetch_t0(c + 64);
+    if (bytes > 128) prefetch_t0(c + 128);
+    if (bytes > 192) prefetch_t0(c + 192);
+    if (bytes > 256) prefetch_t0(c + 256);
+    if (bytes > 320) prefetch_t0(c + 320);
 }
 
 // V4.2 int8 粗筛路径的码字预取:与 prefetch_vec 同一套按长度守卫的 6 条
 // prefetch,码字 1 字节/维(bytes = dim)。
 inline void prefetch_qcodes(const std::int8_t* p, std::size_t dim) {
-#if BITCASK_X86_64
     const char* c = reinterpret_cast<const char*>(p);
-    _mm_prefetch(c, _MM_HINT_T0);
-    if (dim > 64)  _mm_prefetch(c + 64, _MM_HINT_T0);
-    if (dim > 128) _mm_prefetch(c + 128, _MM_HINT_T0);
-    if (dim > 192) _mm_prefetch(c + 192, _MM_HINT_T0);
-    if (dim > 256) _mm_prefetch(c + 256, _MM_HINT_T0);
-    if (dim > 320) _mm_prefetch(c + 320, _MM_HINT_T0);
-#else
-    (void)p;
-    (void)dim;
-#endif
+    using bitcask::detail::prefetch_t0;
+    prefetch_t0(c);
+    if (dim > 64)  prefetch_t0(c + 64);
+    if (dim > 128) prefetch_t0(c + 128);
+    if (dim > 192) prefetch_t0(c + 192);
+    if (dim > 256) prefetch_t0(c + 256);
+    if (dim > 320) prefetch_t0(c + 320);
 }
 
 using DistFn = float (*)(const float*, const float*, std::size_t);
@@ -131,16 +130,18 @@ DistFn pick_kernel(HnswMetric metric) {
                                           : detail::l2_avx2;
     }
 #endif
+#if BITCASK_AARCH64
+    static const bool kNeon = simd::have_neon();  // S89-4
+    if (kNeon) {
+        return metric == HnswMetric::kDot ? detail::dot_neon
+                                          : detail::l2_neon;
+    }
+#endif
     return metric == HnswMetric::kDot ? detail::dot_scalar
                                       : detail::l2_scalar;
 }
 
-inline void cpu_pause() {
-#if BITCASK_X86_64
-    _mm_pause();  // S37-3.b：原 __builtin_ia32_pause（GCC 专有）；_mm_pause
-                  // 是 SSE2 基线 intrinsic，MSVC/GCC/Clang 通用，无需 -m 开关
-#endif
-}
+inline void cpu_pause() { bitcask::detail::cpu_relax(); }  // S89-2：非 x86 不再是空操作
 
 // per-node 自旋锁(1 字节,test-and-set + pause;临界区 ~百 ns)。
 // S13-P7：per-node seqlock（写者单线程 → 无写-写互斥需求）。
@@ -1605,7 +1606,7 @@ bool HnswIndex::save_vec_payload(std::string_view path) const {
     // S14-2:优先追加——已知目标文件（load 或上次全量重写收养）且节点只增
     // （HNSW id 追加分配，正常运行恒真；rebuild 产出新对象、vec_file_ 为空）。
     // 追加失败清状态退全量重写兜底。
-    if (vec_file_.valid && n >= vec_file_.count) {
+    if (kPayloadAppendInPlace && vec_file_.valid && n >= vec_file_.count) {  // S89-9
         if (try_append_vec_payload(path, n)) return true;
         vec_file_.valid = false;
     }
@@ -1649,7 +1650,7 @@ bool HnswIndex::save_qc_payload(std::string_view path) const {
     if (!needs_qcodes_) return true;  // 无码字配置：无 qc8 文件
     const std::uint32_t n = count_.load(std::memory_order_acquire);
     const std::string fp(path);
-    if (qc_file_.valid && n >= qc_file_.count) {
+    if (kPayloadAppendInPlace && qc_file_.valid && n >= qc_file_.count) {  // S89-9
         if (try_append_qc_payload(path, n)) return true;
         qc_file_.valid = false;
     }

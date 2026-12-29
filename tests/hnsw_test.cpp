@@ -613,10 +613,14 @@ TEST(HnswVecAppend, AppendRoundTripPrefixContract) {
     const auto sz2 = bitcask::test::file_size_of(vec_path);
     ASSERT_TRUE(id2.has_value());
     ASSERT_TRUE(sz2.has_value());
-    EXPECT_EQ(*id1, *id2) << "二次 save 应追加（无 tmp+rename）";
-    EXPECT_EQ(static_cast<std::size_t>(*sz2 - *sz1),
-              50 * dim * sizeof(float))
-        << "尺寸应精确增长 50 个向量";
+    if constexpr (bitcask::test::kPayloadAppendsInPlace) {
+        EXPECT_EQ(*id1, *id2) << "二次 save 应追加（无 tmp+rename）";
+        EXPECT_EQ(static_cast<std::size_t>(*sz2 - *sz1),
+                  50 * dim * sizeof(float))
+            << "尺寸应精确增长 50 个向量";
+    } else {  // S89-9：OpenBSD 恒全量重写
+        EXPECT_NE(*id1, *id2) << "OpenBSD 上二次 save 应 tmp+rename 换新文件";
+    }
     {
         std::FILE* f = std::fopen(vec_path.c_str(), "rb");
         ASSERT_NE(f, nullptr);
@@ -625,7 +629,11 @@ TEST(HnswVecAppend, AppendRoundTripPrefixContract) {
         std::fclose(f);
         std::uint32_t ver;
         std::memcpy(&ver, h + 4, 4);
-        EXPECT_EQ(ver, 2u) << "追加后 header 应升 v2";
+        if constexpr (bitcask::test::kPayloadAppendsInPlace) {
+            EXPECT_EQ(ver, 2u) << "追加后 header 应升 v2";
+        } else {  // S89-9：OpenBSD 恒全量重写，写的是全量格式的 v1 头
+            EXPECT_EQ(ver, 1u) << "OpenBSD 上全量重写应写 v1 头";
+        }
     }
 
     // reload 与全量语义等价。
@@ -728,7 +736,12 @@ TEST(HnswQc8Append, AppendGenGuardRoundTrip) {
     const auto qsz2 = bitcask::test::file_size_of(qc_path);
     ASSERT_TRUE(qid2.has_value());
     ASSERT_TRUE(qsz2.has_value());
-    EXPECT_EQ(*qid1, *qid2) << "二次 save 应追加 qc8 而非重写";
+    if constexpr (bitcask::test::kPayloadAppendsInPlace) {
+        EXPECT_EQ(*qid1, *qid2) << "二次 save 应追加 qc8 而非重写";
+    } else {  // S89-9：OpenBSD 恒全量重写
+        EXPECT_NE(*qid1, *qid2) << "OpenBSD 上二次 save 应 tmp+rename 换新 qc8";
+    }
+    // qc8 全量重写与追加的布局相同（头 + n × stride），两种路径尺寸增量都精确。
     EXPECT_EQ(static_cast<std::size_t>(*qsz2 - *qsz1),
               50 * (dim + 8)) << "尺寸应精确增长 50 条码字记录";
 
@@ -888,6 +901,30 @@ TEST(Int8Kernel, SimdMatchesScalarExactly) {
     }
 }
 
+// S89-6：ARM 的 SDOT 内核**不在缺省派发里**（没有 v8.2+ 真机验过之前不进），上面那条测不到它；
+// 这里绕开派发直接调。整数域精确 + 缩放公式相同 ⇒ 与 scalar 逐位相同。没有 dotprod 的机器
+// （如树莓派 4 的 Cortex-A72）SKIP——**这条在真机上绿过之前，dot_dotprod 不得进派发**。
+#if BITCASK_AARCH64
+TEST(Int8Kernel, ArmDotprodMatchesScalarExactly) {
+    namespace i8 = bitcask::vec::int8;
+    if (!bitcask::simd::have_dotprod()) GTEST_SKIP() << "本机没有 ARMv8.2 dotprod";
+    std::mt19937_64 rng(0xD07);
+    for (const std::size_t dim : {3u, 15u, 16u, 17u, 31u, 32u, 33u, 96u, 384u, 1000u, 2560u}) {
+        for (int it = 0; it < 20; ++it) {
+            std::vector<std::int8_t> a(dim), b(dim);
+            for (std::size_t j = 0; j < dim; ++j) {
+                a[j] = static_cast<std::int8_t>(static_cast<int>(rng() % 255) - 127);
+                b[j] = static_cast<std::int8_t>(it % 4 == 0 ? (rng() % 2 ? 127 : -127)
+                                                            : static_cast<int>(rng() % 255) - 127);
+            }
+            const float ref = i8::dot_scalar_raw(a.data(), b.data(), 0, 0.5f, 0.25f, dim);
+            const float got = i8::dot_dotprod(a.data(), b.data(), 0, 0.5f, 0.25f, dim);
+            ASSERT_EQ(got, ref) << "dim=" << dim << " iter=" << it;
+        }
+    }
+}
+#endif
+
 TEST(HnswCloneSpill, SpillAttachAdoptAndReload) {
     namespace fs = std::filesystem;
     const std::size_t dim = 32;
@@ -952,8 +989,12 @@ TEST(HnswCloneSpill, SpillAttachAdoptAndReload) {
         ASSERT_TRUE(fresh->save(base));
         const auto aid2 = bitcask::test::identity_of(adopt_path);
         ASSERT_TRUE(aid2.has_value());
-        EXPECT_EQ(*aid1, *aid2)
-            << "外溢文件身份未被收养(save 走了全量重写)";
+        if constexpr (bitcask::test::kPayloadAppendsInPlace) {
+            EXPECT_EQ(*aid1, *aid2)
+                << "外溢文件身份未被收养(save 走了全量重写)";
+        } else {  // S89-9：OpenBSD 恒全量重写
+            EXPECT_NE(*aid1, *aid2) << "OpenBSD 上 save 应 tmp+rename 换新文件";
+        }
 
         // 重载等价。
         HnswIndex r(cfg);
