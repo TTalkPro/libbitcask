@@ -11,6 +11,9 @@
 > **15.4.0 ABI**：无破坏。`include/bitcask/thread_limits.hpp` 只追加声明（`TbbOwner` / `RuntimeOptions` /
 > `configure_runtime` / `runtime_info` / `tbb_runtime_ok` 等），新增内部头 `detail/tbb_isolate.hpp`；既有类布局不变。
 >
+> **15.4.1 ABI**：无破坏。库代码零改动——公开 C++ 接口零增删改，既有类布局与盘上格式不变；
+> 本版只改 CI 与测试构建配置。SOVERSION 保持 15，下游 C++ 使用方无需重编。
+>
 > **15.3.0 ABI**：无破坏。公开 C++ 接口零增删改；只有内部 detail 头
 > （`include/bitcask/detail/cpu_features.hpp`）追加了枚举值 `simd::IsaTier::kNeon` / `kDotprod`
 > 与 `simd::Features` 末尾三个 bool（`neon` / `crc32` / `dotprod`），既有成员偏移不变。

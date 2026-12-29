@@ -29,7 +29,7 @@
 **注意**：
 - macOS 上每次同步约 4 ms，`o_sync` 或 `sync_every_n` 很小时写入会比 Linux 慢很多；要吞吐就用批提交。
 - 发布件若要支持比编译机旧的 macOS，加 `-DCMAKE_OSX_DEPLOYMENT_TARGET`；不要用 `system` 来源（Homebrew 的依赖名是绝对路径）。
-- CI：`macos-arm64` 列（`macos-26` runner，关 LTO，全量 ctest + dylib 依赖检查 + scalar / neon 降档），15.4.0 之后加；
+- CI：`macos-arm64` 列（`macos-26` runner，关 LTO，全量 ctest + dylib 依赖检查 + scalar / neon 降档），随 15.4.1 加上；
   非门控，待托管 runner 首次跑绿后去掉 `continue-on-error`。
 - 未做：Intel Mac 未验。
 - 可跟进：Apple 自带 zlib 的 crc32 在大块上比本库的 ARMv8 指令版快（4 KiB：38 对 11 GiB/s；256 B 以下本库更快），大块可改走 zlib 或 PMULL。

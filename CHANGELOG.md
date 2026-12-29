@@ -5,7 +5,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`15.4.0`**；库 `SOVERSION` = **`15`**（= major）；
+`bitcask_version_*` = **`15.4.1`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
@@ -15,14 +15,44 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ---
 
-## [Unreleased]
+## [15.4.1] - 2026-12-29（CI 修复：macOS（Apple 芯片）列、工具链与构建期超时）
 
-- CI：新增 `macos-arm64`（Apple 芯片）构建 + 全量测试；首次跑绿前不作门控。
-- CI 修复：Linux 各列补装 `libtbb-dev`（runner 镜像不带 oneTBB）；Windows 三列补拉 ICU 子模块（`update = none`，`--recursive` 会跳过）。
-- CI 修复：clang 各列换 clang 19（18 配 libstdc++ 没有 `std::expected`，编不过）；ccache key 去掉逗号；`setup-sde` 升 v7.0。
-- CI 修复：GCC 各列的 C 编译器一并换成 gcc-14（C 对象与 g++-14 的 LTO 版本不符，链接失败），`build-test` 时限放宽到 90 分钟。
-- 测试构建：gtest 用例发现的超时在所有平台放宽到 60 秒（Windows CI 满载时超过缺省的 5 秒，构建失败）。
-- CI 修复：`clang-tidy` 列避开 clang-tidy 19 的段错误并补齐生成头；`avx512-sde` 列避开 SDE 的地址冲突，hnsw 组只跑内核与检索路径用例。
+> **版本语义**：PATCH **15.4.1**。**库代码零改动**——C API 与 C++ 接口零增删改，类布局与盘上格式不变，
+> 只改 CI 工作流与测试构建配置 ⇒ `SOVERSION` 保持 **15**，下游换 `.so` 即可（只有文件名从
+> `libbitcask.so.15.4.0` 变成 `libbitcask.so.15.4.1`）。基线 = 15.4.0（f724efc）。
+
+### CI
+
+- **新增 `macos-arm64` 构建列**（S91）：`macos-26` runner（AppleClang 21，与真机验证环境一致），
+  关 LTO、`CMAKE_OSX_DEPLOYMENT_TARGET=14.0`；全量 ctest + dylib 依赖检查（只许依赖系统库，
+  不许带 Homebrew / 构建树的绝对路径）+ `BITCASK_SIMD_MAX=scalar/neon` 降档复跑 SIMD 内核组。
+  ICU 子模块标了 `update = none`，`checkout` 的 `submodules: recursive` 会静默跳过它 ⇒ 单独拉一步。
+  托管 runner 上未经实跑验证，首次跑绿前 `continue-on-error` 非门控。
+- **CI 修复：Linux 各列补装 `libtbb-dev`**（runner 镜像不带 oneTBB，`BITCASK_TBB_PROVIDER=auto` 找不到系统那份）；
+  **Windows 三列补拉 ICU 子模块**（同上，`submodules: recursive` 会跳过 `update = none` 的子模块）。
+- **CI 修复：clang 各列换 clang-19**（Ubuntu 24.04 缺省的 clang 18 配 libstdc++ 没有 `std::expected`，全库编不过）；
+  ccache key 去掉逗号（`address,undefined` 会让 restore 直接报错）。
+- **CI 修复：`setup-sde` 升 v7.0**（v2 直连 Intel 下载站，现在回 403）。
+- **CI 修复：GCC 各列的 C 编译器一并换成 gcc-14**——测试里有 `.c` 文件，gcc 13 的 LTO 对象喂给 g++-14 链接
+  报版本不符、链接失败；`build-test` 时限放宽到 90 分钟（每个测试程序各做一遍 LTO 链接，ccache 管不到）。
+- **CI 修复：AVX-512 仿真列**——加 `MALLOC_ARENA_MAX=1`（glibc 给新线程开 malloc arena 时用带地址提示的 mmap，
+  会撞上 SDE（Pin）自己占的区域，SDE 随即中止：`Non-fixed application mmap request overlapping with existing
+  Pin mapping`）；hnsw 组排除仿真下要几十分钟且不增加内核覆盖的召回率 / 大规模 / 并发用例，只留内核对拍与各检索路径。
+- **CI 修复：`clang-tidy` 列**——避开 clang-tidy 19 在转换含多字节字符的格式串时的段错误
+  （`modernize-use-std-print` 进 `.clang-tidy` 禁用清单），并补齐生成头。
+
+### 测试构建
+
+- **gtest 用例发现阶段的上限在所有平台放宽到 60 秒**：缺省 5 秒不够——macOS 上新链出来的可执行文件 / dylib
+  首次装载要过一遍系统安全扫描（之后再跑只要 0.01 秒）；Windows CI 满载时新 exe 首启被 Defender 扫描拖过 5 秒。
+  超时会让**构建**失败（`Process terminated due to timeout`）。只放宽上限，不拖慢正常构建。
+
+### 验证
+
+- 本地 GCC Release（LTO + `-Werror`）全量构建零告警；`ctest -j8` **1098 / 1098** 通过（2 例 RSS 探针按设计
+  disabled，1 例按条件 skipped）。版本号单一真源改为 15.4.1 后：`bitcask_version.h` 的
+  `BITCASK_VERSION_STRING = "15.4.1"`，产物 `libbitcask.so.15.4.1`（`SOVERSION` 仍为 15），一一对应。
+- macOS（Apple 芯片）真机上的验证属 15.4.0 的范围，本版未改库代码，真机行为不变。
 
 ## [15.4.0] - 2026-12-29（S90：oneTBB 来源可选 + TBB 所有权约定；S91：macOS（Apple 芯片）适配）
 
@@ -3226,6 +3256,9 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
+[15.4.1]: https://github.com/davidalphafox/libbitcask/compare/15.4.0...15.4.1
+[15.4.0]: https://github.com/davidalphafox/libbitcask/compare/15.3.0...15.4.0
+[15.3.0]: https://github.com/davidalphafox/libbitcask/compare/15.2.0...15.3.0
 [15.2.0]: https://github.com/davidalphafox/libbitcask/compare/15.1.2...15.2.0
 [15.1.2]: https://github.com/davidalphafox/libbitcask/compare/15.1.1...15.1.2
 [15.1.1]: https://github.com/davidalphafox/libbitcask/compare/15.1.0...15.1.1
