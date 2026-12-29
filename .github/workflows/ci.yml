@@ -124,11 +124,21 @@ jobs:
             bitcask_cpu_features_test bitcask_codec_test bitcask_inverted_test \
             bitcask_hnsw_test bitcask_vector_plugin_test bitcask_ivf_rq_test
       - name: Run under SDE (-spr = AVX-512 + AVX512-VNNI + AVX-VNNI)
+        env:
+          # glibc 给新线程开 malloc arena 时用带地址提示的 mmap，会撞上 SDE（Pin）自己占的区域，SDE 随即中止：
+          # "Non-fixed application mmap request overlapping with existing Pin mapping"（多线程的 inverted 组偶发）。
+          MALLOC_ARENA_MAX: 1
         run: |
           set -e
           for t in cpu_features codec inverted hnsw vector_plugin ivf_rq; do
             echo "::group::$t"
-            "$SDE_PATH/sde64" -spr -- ./build/tests/bitcask_${t}_test --gtest_brief=1
+            filter='*'
+            # hnsw 的召回率 / 大规模 / 并发用例在仿真下要几十分钟，且不增加内核覆盖（build-test 照常跑它们）；
+            # 留下内核对拍（Int8Kernel.SimdMatchesScalarExactly）与各检索路径。
+            if [ "$t" = hnsw ]; then
+              filter='-*Recall*:HnswFilteredSearch.SelectiveFilterFallsBackToExactScan:Hnsw.ConcurrentReadersWithSingleWriter'
+            fi
+            "$SDE_PATH/sde64" -spr -- ./build/tests/bitcask_${t}_test --gtest_brief=1 --gtest_filter="$filter"
             echo "::endgroup::"
           done
 
@@ -432,15 +442,26 @@ jobs:
             -DCMAKE_BUILD_TYPE=Debug \
             -DBUILD_TESTING=OFF \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
             -DCMAKE_CXX_COMPILER=clang++-19
       - name: Run clang-tidy (first-party)
         run: |
           set -o pipefail
-          # 收集 first-party .cpp 文件（third_party/tests/bench 排除）
-          files=$(find src c_api -name '*.cpp' | sort)
-          echo "Linting ${#files[@]} files..."
-          clang-tidy-19 -p build-tidy --quiet --warnings-as-errors='' \
-            $(echo "$files" | tr '\n' ' ') 2>&1 | tee tidy-output.txt
+          # inert_table.hpp 是构建期生成的头，不先生成，引用它的文件就报 file not found。
+          cmake --build build-tidy -j$(nproc) --target generate_inert_table
+          # first-party .cpp（third_party/tests/bench 排除；win32_* 在 Linux 上缺 <windows.h>，查不了）。
+          find src c_api -name '*.cpp' ! -name 'win32_*' | sort > tidy-files.txt
+          echo "Linting $(wc -l < tidy-files.txt) files..."
+          # 每个文件一个进程、各写各的日志：并行，且某个文件把 clang-tidy 弄崩时不连累其余。
+          mkdir -p tidy-logs; rc=0
+          xargs -P "$(nproc)" -I{} sh -c '
+            log="tidy-logs/$(echo "$1" | tr / _).log"
+            clang-tidy-19 -p build-tidy --quiet --warnings-as-errors= "$1" > "$log" 2>&1 \
+              || { echo "::error::clang-tidy 失败: $1"; grep -E " error: |Stack dump|Processing .* against" "$log" | head -5; exit 1; }
+          ' _ {} < tidy-files.txt || rc=$?
+          cat tidy-logs/*.log > tidy-output.txt
+          echo "warnings: $(grep -c ' warning: ' tidy-output.txt || true)"
+          exit $rc
       - name: Upload tidy output
         if: always()
         uses: actions/upload-artifact@v4

@@ -22,6 +22,7 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 - CI 修复：clang 各列换 clang 19（18 配 libstdc++ 没有 `std::expected`，编不过）；ccache key 去掉逗号；`setup-sde` 升 v7.0。
 - CI 修复：GCC 各列的 C 编译器一并换成 gcc-14（C 对象与 g++-14 的 LTO 版本不符，链接失败），`build-test` 时限放宽到 90 分钟。
 - 测试构建：gtest 用例发现的超时在所有平台放宽到 60 秒（Windows CI 满载时超过缺省的 5 秒，构建失败）。
+- CI 修复：`clang-tidy` 列避开 clang-tidy 19 的段错误并补齐生成头；`avx512-sde` 列避开 SDE 的地址冲突，hnsw 组只跑内核与检索路径用例。
 
 ## [15.4.0] - 2026-12-29（S90：oneTBB 来源可选 + TBB 所有权约定；S91：macOS（Apple 芯片）适配）
 
