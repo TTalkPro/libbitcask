@@ -15,6 +15,8 @@ concurrency:
 #   · Linux：缺省用系统包。镜像自带 libicu-dev / zlib，**不带 oneTBB** ⇒ 每个 job 装 libtbb-dev。
 #   · Windows / macOS：ICU 走 third_party/icu，而它标了 update = none，checkout 的 submodules: recursive
 #     会静默跳过（打印 Skipping submodule、退出码 0）⇒ 单独拉一步。
+#   · clang 用 19：Ubuntu 24.04 默认的 18 报 __cpp_concepts = 201907，libstdc++ 因此不提供 std::expected，
+#     全库编不过；19 起才行。
 jobs:
   # ---------------------------------------------------------------------------
   # 窄路径编码约定（P0 / W4）。纯 grep，秒级，放最前面当快速失败。
@@ -103,7 +105,8 @@ jobs:
         with:
           key: sde-gcc14
       - name: Setup Intel SDE
-        uses: petarpetrovt/setup-sde@v2
+        # v7 起从该仓库的 GitHub release 取包；v2 直连 Intel 下载站，现在回 403。
+        uses: petarpetrovt/setup-sde@v7.0
         with:
           environmentVariableName: SDE_PATH
       - name: Configure
@@ -293,17 +296,17 @@ jobs:
       - name: Install Clang
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libtbb-dev
+          sudo apt-get install -y clang-19 libtbb-dev
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: debug-clang
+          key: debug-clang19
       - name: Configure
         run: |
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DBUILD_TESTING=ON \
-            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_COMPILER=clang++-19 \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
         run: cmake --build build -j$(nproc)
@@ -370,20 +373,21 @@ jobs:
       - name: Install Clang
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libtbb-dev
+          sudo apt-get install -y clang-19 libtbb-dev
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           # 按 sanitizer 分桶缓存（不同插桩 = 不同对象，含插桩 oneTBB）。
-          key: san-${{ matrix.sanitizer }}-clang
+          # key 不许含逗号（address,undefined 会让 restore 直接报错），故换成短名。
+          key: san-${{ matrix.sanitizer == 'thread' && 'tsan' || 'asan-ubsan' }}-clang19
       - name: Configure (${{ matrix.sanitizer }})
         run: |
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DBITCASK_SANITIZE=${{ matrix.sanitizer }} \
             -DBUILD_TESTING=ON \
-            -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DCMAKE_C_COMPILER=clang-19 \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
         run: cmake --build build -j$(nproc)
@@ -406,7 +410,7 @@ jobs:
   # clang-tidy 静态分析（Google Style 基线，.clang-tidy 配置驱动）。
   # 非门控（continue-on-error）——首次启用会暴露预存告警；待存量清零后改门控。
   # 范围：first-party .cpp/.hpp（src/、include/、c_api/），third_party 经
-  # HeaderFilterRegex 排除。用 clang-tidy 18（Ubuntu 24.04 默认）。
+  # HeaderFilterRegex 排除。用 clang-tidy 19（版本理由见文件头）。
   # ---------------------------------------------------------------------------
   clang-tidy:
     runs-on: ubuntu-24.04
@@ -419,21 +423,21 @@ jobs:
       - name: Install Clang + clang-tidy
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang clang-tidy libtbb-dev
+          sudo apt-get install -y clang-19 clang-tidy-19 libtbb-dev
       - name: Configure (export compile_commands)
         run: |
           cmake -S . -B build-tidy \
             -DCMAKE_BUILD_TYPE=Debug \
             -DBUILD_TESTING=OFF \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DCMAKE_CXX_COMPILER=clang++
+            -DCMAKE_CXX_COMPILER=clang++-19
       - name: Run clang-tidy (first-party)
         run: |
           set -o pipefail
           # 收集 first-party .cpp 文件（third_party/tests/bench 排除）
           files=$(find src c_api -name '*.cpp' | sort)
           echo "Linting ${#files[@]} files..."
-          clang-tidy -p build-tidy --quiet --warnings-as-errors='' \
+          clang-tidy-19 -p build-tidy --quiet --warnings-as-errors='' \
             $(echo "$files" | tr '\n' ' ') 2>&1 | tee tidy-output.txt
       - name: Upload tidy output
         if: always()
