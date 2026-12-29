@@ -6,7 +6,8 @@
 //   - Windows：TH32CS_SNAPTHREAD 全系统快照按 owner pid 过滤（ERROR_BAD_LENGTH 必须重试，见下）；
 //   - FreeBSD：/proc 是 procfs 不是 linprocfs，没有 task/——sysctl(KERN_PROC_PID) 的 ki_numthreads；
 //   - OpenBSD：根本没有 /proc——sysctl(KERN_PROC_PID | KERN_PROC_SHOW_THREADS) 每线程一条 kinfo_proc，
-//     另加一条代表进程本身（p_tid == −1），数 p_tid != −1 的条目。
+//     另加一条代表进程本身（p_tid == −1），数 p_tid != −1 的条目；
+//   - macOS：proc_pidinfo(PROC_PIDTASKINFO) 的 pti_threadnum。
 // 其他平台或取不到 → nullopt（调用方据此跳过数量断言，语义断言照跑）。
 //
 // 此前三份实现只有 thread_pool_test 补过 Windows / FreeBSD，另两份在 BSD 上恒 nullopt，数量断言
@@ -30,6 +31,9 @@
 #  endif
 #  include <unistd.h>
 #  include <vector>
+#elif defined(__APPLE__)
+#  include <libproc.h>
+#  include <unistd.h>
 #elif defined(__linux__)
 #  include <filesystem>
 #  include <system_error>
@@ -85,6 +89,11 @@ inline std::optional<std::size_t> os_thread_count() {
         n += kp[i].p_tid != -1 ? 1 : 0;
     }
     return n;
+#elif defined(__APPLE__)
+    struct proc_taskinfo ti{};
+    const int n = ::proc_pidinfo(::getpid(), PROC_PIDTASKINFO, 0, &ti, static_cast<int>(sizeof ti));
+    if (n != static_cast<int>(sizeof ti)) return std::nullopt;
+    return static_cast<std::size_t>(ti.pti_threadnum);
 #elif defined(__linux__)
     std::error_code ec;
     std::size_t n = 0;

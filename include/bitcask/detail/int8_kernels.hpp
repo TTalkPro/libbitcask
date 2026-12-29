@@ -272,9 +272,11 @@ inline Int8DotFn pick_int8_dot_kernel() noexcept {
     }();
     return kFn;
 #elif BITCASK_AARCH64
-    // S89-6：dot_dotprod **故意不在这里**——写它时没有 v8.2+ 真机能跑，等 int8 对拍测试
-    // 在有 dotprod 的机器上绿过再加（见 int8_kernels_dotprod.cpp 头注释）。
-    static const Int8DotFn kFn = simd::have_neon() ? &dot_neon : nullptr;
+    static const Int8DotFn kFn = []() -> Int8DotFn {
+        if (simd::have_dotprod()) return &dot_dotprod;
+        if (simd::have_neon())    return &dot_neon;
+        return nullptr;
+    }();
     return kFn;
 #else
     return nullptr;

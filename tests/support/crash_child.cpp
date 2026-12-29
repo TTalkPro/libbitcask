@@ -22,6 +22,14 @@
 extern char** environ;
 #endif
 
+#if defined(__SANITIZE_THREAD__)
+#  define BITCASK_TEST_TSAN 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define BITCASK_TEST_TSAN 1
+#  endif
+#endif
+
 namespace bitcask::test {
 
 namespace {
@@ -208,9 +216,27 @@ int spawn_crash_child(std::string_view scenario, const std::string& dir) {
         const_cast<char*>(arg_dir.c_str()),
         nullptr,
     };
+    char** child_env = environ;
+#if defined(BITCASK_TEST_TSAN)
+    // 崩溃场景故意不 join 就 _Exit。macOS 的 TSan 会在 _Exit 时把「已跑完、没 join」的线程报成
+    // thread leak 并把退出码改成 66。只对崩溃子进程关这一项；数据竞争照报、照样让退出码非 0。
+    std::string tsan_opts = "TSAN_OPTIONS=";
+    if (const char* cur = std::getenv("TSAN_OPTIONS"); cur != nullptr && *cur != '\0') {
+        tsan_opts += cur;
+        tsan_opts += ':';
+    }
+    tsan_opts += "report_thread_leaks=0";
+    std::vector<char*> env_vec;
+    for (char** e = environ; *e != nullptr; ++e) {
+        if (std::string_view(*e).substr(0, 13) != "TSAN_OPTIONS=") env_vec.push_back(*e);
+    }
+    env_vec.push_back(tsan_opts.data());
+    env_vec.push_back(nullptr);
+    child_env = env_vec.data();
+#endif
     pid_t pid = 0;
     const int rc = ::posix_spawn(&pid, executable_path().c_str(), nullptr,
-                                 nullptr, argvec, environ);
+                                 nullptr, argvec, child_env);
     if (rc != 0) {
         std::fprintf(stderr, "crash_child: posix_spawn 失败: %s\n",
                      std::strerror(rc));

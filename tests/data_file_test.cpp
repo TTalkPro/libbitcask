@@ -159,7 +159,7 @@ TEST(DataFile, GrowingMapOnWritableHandle) {
     ASSERT_TRUE(f);
     EXPECT_FALSE(f->mmapped());
     f->enable_growing_map(1u << 20);
-#if defined(__linux__) || defined(__FreeBSD__)
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
     ASSERT_TRUE(f->mmapped());
 
     // 逐条写：写完即可经映射读到，内容与 pread 一致。
@@ -236,7 +236,7 @@ TEST(DataFile, GrowingMapBeyondReserveFallsBackAndReadOnlyIsNoop) {
         auto w2 = f->write(RecordType::kDoc, 1, 2, as_bytes("b"), as_bytes(v));
         ASSERT_TRUE(w1);
         ASSERT_TRUE(w2);
-#if defined(__linux__) || defined(__FreeBSD__)
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
         ASSERT_TRUE(f->mmapped());
         EXPECT_TRUE(f->read_mmap(w1->offset, w1->total_size));
         // 第二条跨出预留长度 → kShortRead；pread 照常读到。

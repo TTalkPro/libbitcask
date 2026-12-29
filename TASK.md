@@ -10,6 +10,31 @@
 
 ---
 
+## 🟢 S91 · macOS（Apple 芯片）适配（2026-12-29，编码完成，版本未定（建议 MINOR））
+
+> 验证机：Apple M4 / macOS 26.6.2 / AppleClang 21（libc++），`ssh mac`，树在 `~/workspace/libbitcask`。基线 = 15.3.0 + S90 工作区。
+> 此前文档写着 macOS 可构建，实际没有真机验过：链接选项 `-z,relro` 与 `fdatasync` 两处就编不过。
+
+| 项 | 状态 |
+|---|---|
+| S91-1 持久化：macOS 没有公开的 `fdatasync`，`fsync` 与 `O_DSYNC` 都不刷驱动器写缓存（实测 28 µs / 49 µs，`F_FULLFSYNC` 4.1 ms）⇒ `sync_to_media` 走 `F_FULLFSYNC`（文件系统不支持才退 `fsync`，EIO 如实上报）；`o_sync` 每次写后补一次；目录同步同理 | ✅ |
+| S91-2 CLOEXEC：macOS 的 `fopen` 静默忽略 `"e"`，检索快照 / 原子写临时文件 / field.schema 的 fd 会漏给子进程 ⇒ `fopen_utf8` 改 `open(O_CLOEXEC)` + `fdopen` | ✅ |
+| S91-3 大块 I/O：macOS 单次读写 > INT_MAX 直接 `EINVAL`（Linux 是短读 / 短写）⇒ 统一先截到 `0x7ffff000`（即 Linux 自己的上限，Linux 行为不变） | ✅ |
+| S91-4 活跃文件增长映射（S65）在 macOS 启用：探针 2 万次 pwrite 后经映射读，零不一致；`rename_no_replace` 补 `renamex_np(RENAME_EXCL)` | ✅ |
+| S91-5 SDOT 进缺省派发（S89-6 留的条件满足）：M4 上与 scalar 逐位一致；对 `dot_neon` 384 维 10.7 → 4.7 ns、1024 维 29.9 → 12.8 ns、2560 维 82.1 → 42.6 ns | ✅ |
+| S91-6 构建：RELRO 选项不给 Apple；TBB `auto` 在 macOS 上找得到就用、找不到走 `bundled`；ICU `auto` 自动认 Homebrew 的 keg-only icu4c；`avx512_verify_bench` 只在 x86-64 上编；RSS 读数用 `task_info` | ✅ |
+| S91-7 测试：线程计数用 `proc_pidinfo`；gtest 发现上限放宽到 60 s（新二进制首次装载要过系统扫描，实测超 5 s）；APFS 拒绝非 UTF-8 文件名 ⇒ 该用例跳过；S90 的导出面 / RPATH 检查补 Mach-O 版 | ✅ |
+| S91-8 验证 | mac：Release 真盘全量、`BITCASK_SIMD_MAX=scalar` / `neon`、共享 TBB（prefix）、自带 ICU + LTO 各 1101 条全绿；ASan+UBSan、TSan 各跑一轮全量，各自唯一一条失败修好后相关 117 条复验全绿，无数据竞争。Linux（gcc）回归 1098 条全绿、库 `-Werror` 零告警 |
+
+**注意**：
+- macOS 上每次同步约 4 ms，`o_sync` 或 `sync_every_n` 很小时写入会比 Linux 慢很多；要吞吐就用批提交。
+- 发布件要能在别的机器上跑，用 `-DBITCASK_ICU_PROVIDER=vendored`：Homebrew ICU 的依赖名是 `/opt/homebrew/...` 绝对路径。
+- 未做：Intel Mac 未验；CI 没有 macOS 列。
+- 可跟进：Apple 自带 zlib 的 crc32 在大块上比本库的 ARMv8 指令版快（4 KiB：38 对 11 GiB/s；256 B 以下本库更快），大块可改走 zlib 或 PMULL。
+- S91-6 的 TBB `auto` 规则与 S91-7 的 Mach-O 导出面 / RPATH 检查改的是 S90 的代码，随 S90 提交。
+
+---
+
 ## 🟢 S89 · arm64 移植 + ARM SIMD（NEON / CRC32 / SDOT）（2026-12-27 立项，编码完成，随 15.3.0 发版）
 
 > 来源：用户要求给 libbitcask 做 arm64 移植，验证机 = OpenBSD 7.8 arm64（192.168.3.2，树莓派 4，Cortex-A72 = ARMv8.0，

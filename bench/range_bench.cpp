@@ -21,10 +21,16 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <malloc.h>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__GLIBC__)
+#include <malloc.h>  // malloc_trim
+#endif
+#if defined(__APPLE__)
+#include <mach/mach.h>  // task_info（RSS）
+#endif
 
 #include "bitcask/cask.hpp"
 #include "bitcask/index.hpp"  // S42：DocMap 内存探针（live-only gate 数据源）
@@ -61,6 +67,15 @@ std::span<const std::byte> as_bytes(const std::string& s) {
 
 // S33-6：进程 RSS（KB）。与 gate_bench 的同名助手同款口径。
 std::size_t read_rss_kb() {
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (::task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                    reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    return static_cast<std::size_t>(info.resident_size / 1024);
+#else
     std::ifstream f("/proc/self/status");
     std::string line;
     while (std::getline(f, line)) {
@@ -71,6 +86,7 @@ std::size_t read_rss_kb() {
         }
     }
     return 0;
+#endif
 }
 
 // 目录内 OKI run 文件总字节。

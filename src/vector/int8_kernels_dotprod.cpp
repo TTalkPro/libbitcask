@@ -4,9 +4,9 @@
 // 只放门（simd::have_dotprod()）后调用的内核，不得有静态初始化器——在 v8.0 / v8.1 核（例如
 // 树莓派 4 的 Cortex-A72）上执行 sdot 是 SIGILL。
 //
-// ⚠️ **未进缺省派发**（pick_int8_dot_kernel 在 ARM 上只给 dot_neon）：写这一版时手边只有
-// Cortex-A72，没有 v8.2+ 的机器能真跑它。int8_kernels_test 在有 dotprod 的机器上直接调它
-// 与 scalar 逐位对拍；等那条测试在真机上绿过，再把它放进派发（TASK.md S89-6）。
+// 2026-12-29 起进缺省派发（pick_int8_dot_kernel，优先于 dot_neon）：Apple M4 真机上
+// Int8Kernel.ArmDotprodMatchesScalarExactly 与 scalar 逐位一致；同机实测 384 维 10.7 → 4.7 ns、
+// 1024 维 29.9 → 12.8 ns（对 dot_neon）。
 //
 // 每 16 字节一条 vdotq_s32：4 道各收 4 个 s8 积的和，整数域精确，与 dot_scalar_raw 逐位相同。
 

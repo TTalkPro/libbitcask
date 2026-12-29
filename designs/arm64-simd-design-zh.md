@@ -95,6 +95,7 @@ S37-3.b 的三条约束对新 TU 同样成立：
 - **测试机**：树莓派 4（Cortex-A72，ARMv8.0-A，OpenBSD 7.8），有 CRC32，**没有 PMULL、没有 dotprod**。
   - 能实测：NEON 全部、CRC32。
   - SDOT 内核只能编译，过不了真机。要么等有 v8.2+ 的机器（Graviton2+ / Apple M / RK3588 等）再验，要么这一项先不进缺省派发。
+    （2026-12-29 更新：已在 Apple M4 上对拍通过并进缺省派发，见 TASK.md S91-5。）
 
 ## 7. 分步
 

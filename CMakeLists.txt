@@ -357,7 +357,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)   # NOT MSVC：见上
 
     # H3:Full RELRO——GOT 启动时全解析后置只读。默认链接仅 partial RELRO
     # （有 GNU_RELRO 段但无 BIND_NOW）；-z,now 补齐 BIND_NOW。覆盖 .so + 可执行。
-    add_link_options(-Wl,-z,relro,-z,now)
+    # macOS 的 ld 不认 -z（Mach-O 没有 RELRO 段；dyld 链式修正后自己把 __DATA_CONST 置只读）。
+    if(NOT APPLE)
+        add_link_options(-Wl,-z,relro,-z,now)
+    endif()
 
     # H2:_FORTIFY_SOURCE=2——glibc 对 memcpy/strcpy 等加边界检查。需 -O1+
     # （Debug -O0 仅触发无效告警），且与 ASAN/TSan 运行时 interceptor 冲突，

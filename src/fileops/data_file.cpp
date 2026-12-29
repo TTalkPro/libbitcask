@@ -56,7 +56,7 @@ void DataFile::clamp_written(std::uint64_t new_size) noexcept {
 }
 
 void DataFile::enable_growing_map(std::uint64_t reserve_bytes) noexcept {
-#if defined(__linux__) || defined(__FreeBSD__)
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
     if (mode_ == Mode::kRead || map_.valid() || sizeof(void*) < 8 || reserve_bytes == 0) {
         return;
     }

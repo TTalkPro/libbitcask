@@ -20,6 +20,10 @@
 #include <unistd.h>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach/mach.h>  // task_info（RSS）
+#endif
+
 #include "bitcask/analyzer.hpp"
 #include "bitcask/cask.hpp"
 #include <bitcask/index_registry.hpp>
@@ -84,6 +88,15 @@ std::string make_mixed_text(std::size_t target_sz) {
 }
 
 std::size_t read_rss_kb() {
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (::task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                    reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    return static_cast<std::size_t>(info.resident_size / 1024);
+#else
     std::ifstream f("/proc/self/status");
     std::string line;
     while (std::getline(f, line)) {
@@ -94,6 +107,7 @@ std::size_t read_rss_kb() {
         }
     }
     return 0;
+#endif
 }
 
 }  // namespace

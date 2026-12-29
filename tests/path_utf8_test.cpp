@@ -26,6 +26,7 @@
 // 注：本文件的中文字面量依赖 CMakeLists.txt:53 的 `/utf-8`
 // （含 /execution-charset:utf-8），故运行期字节就是 UTF-8。
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -162,6 +163,13 @@ TEST(PathUtf8, PosixNonUtf8FilenameStillUsable) {
 
     auto h = bitcask::io::open_handle(p, bitcask::io::OpenFlag::kCreate,
                                       bitcask::io::FileMode::kOwnerOnly);
+#if defined(__APPLE__)
+    // APFS / HFS+ 自己拒绝非法 UTF-8 文件名（EILSEQ）——是文件系统的规矩，不是 seam 加了校验。
+    if (!h && h.error().errnum == EILSEQ) {
+        fs::remove_all(dir, ec);
+        GTEST_SKIP() << "本机文件系统不收非 UTF-8 文件名";
+    }
+#endif
     ASSERT_TRUE(h) << "非 UTF-8 文件名 open_handle 失败 errno=" << (h ? 0 : h.error().errnum);
     bitcask::io::close_handle(*h);
 

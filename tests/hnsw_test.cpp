@@ -901,9 +901,9 @@ TEST(Int8Kernel, SimdMatchesScalarExactly) {
     }
 }
 
-// S89-6：ARM 的 SDOT 内核**不在缺省派发里**（没有 v8.2+ 真机验过之前不进），上面那条测不到它；
-// 这里绕开派发直接调。整数域精确 + 缩放公式相同 ⇒ 与 scalar 逐位相同。没有 dotprod 的机器
-// （如树莓派 4 的 Cortex-A72）SKIP——**这条在真机上绿过之前，dot_dotprod 不得进派发**。
+// S89-6：绕开派发直接对拍 ARM 的 SDOT 内核（BITCASK_SIMD_MAX=neon 时派发给的是 dot_neon，上面那条
+// 就测不到它）。整数域精确 + 缩放公式相同 ⇒ 与 scalar 逐位相同。没有 dotprod 的机器（如树莓派 4 的
+// Cortex-A72）SKIP。
 #if BITCASK_AARCH64
 TEST(Int8Kernel, ArmDotprodMatchesScalarExactly) {
     namespace i8 = bitcask::vec::int8;

@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <expected>
@@ -77,6 +78,21 @@ using FilePtr = std::unique_ptr<std::FILE, FileCloser>;
         wmode[i] = static_cast<wchar_t>(mode[i]);
     }
     return ::_wfopen(wp.c_str(), wmode);
+#elif defined(__APPLE__)
+    // macOS 的 libc 静默忽略 'e'（实测 "re" / "rbe" / "wbe" 打开的 fd 都不带 FD_CLOEXEC），只能自己
+    // open(O_CLOEXEC) 再 fdopen。权限取 0666 & ~umask，与 fopen 建档一致。
+    io::OpenFlag flags = io::OpenFlag::kReadOnly;                 // "r"
+    if (mode[0] == 'w') flags = io::OpenFlag::kTruncate;          // O_RDWR | O_CREAT | O_TRUNC
+    if (mode[0] == 'a') flags = io::OpenFlag::kNone;              // O_RDWR | O_CREAT | O_APPEND
+    const auto h = io::open_handle(path, flags | io::OpenFlag::kCloseOnExec,
+                                   io::FileMode::kUmaskDefault);
+    if (!h) {
+        errno = h.error().errnum;
+        return nullptr;
+    }
+    std::FILE* f = ::fdopen(*h, mode);
+    if (f == nullptr) io::close_handle(*h);
+    return f;
 #else
     // W1:追加 glibc/musl/BSD libc 通行的 'e' 标志 = O_CLOEXEC——经本函数
     // 打开的 ckpt / 原子写临时文件 / field.schema 等 fd 不随 exec 泄漏。

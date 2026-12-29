@@ -13,7 +13,7 @@
 15.0.0 起 C++ ABI 有破坏性变更（`bm25::TermIndex` 加纯虚 `term_postings`、查询方法加尾参、`CaskRangeIter` 布局变），
 用 C++ 头文件的下游需重新编译；只链 C API 的下游换 `.so` 后重新链接即可。盘上格式未变，已有数据目录直接打开。
 
-本版起**支持 AArch64（arm64）**：Linux / OpenBSD / FreeBSD / macOS 均可构建（Windows on ARM 设计上支持、尚未验证），
+本版起**支持 AArch64（arm64）**：Linux / OpenBSD / FreeBSD / macOS 均可构建（macOS 在 Apple M4 上全量测试过；Windows on ARM 设计上支持、尚未验证），
 并提供 ARM SIMD 内核（NEON 基线 + ARMv8 CRC32 扩展 + ARMv8.2 dotprod），见
 [`designs/arm64-simd-design-zh.md`](designs/arm64-simd-design-zh.md)。
 

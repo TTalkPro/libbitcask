@@ -179,7 +179,7 @@ public:
     // 也不会失效。read_mmap 以「已 pwrite 出去的字节数」为界（跨线程原子读），界外
     // 或超出预留长度 → kShortRead，调用方照旧退回 pread——文件尾之后的页碰了是
     // SIGBUS，所以界必须是已写出的字节，不是逻辑偏移。
-    // 只在 Linux / FreeBSD 上生效（Windows 的只读映射不能超过文件大小）；别的平台、
+    // 只在 Linux / FreeBSD / macOS 上生效（Windows 的只读映射不能超过文件大小）；别的平台、
     // 32 位、只读句柄、已有映射时什么都不做。须在句柄交给读者之前调用。
     void enable_growing_map(std::uint64_t reserve_bytes) noexcept;
     // S71：已有映射时恢复缺省预读（见 MappedFile::advise_normal）。keydir 扫描

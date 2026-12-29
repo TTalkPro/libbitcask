@@ -15,6 +15,19 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ---
 
+## [Unreleased]
+
+### macOS（Apple 芯片）适配（S91）
+- **修复：macOS 上「已持久」不等于落介质**。同步改用 `fcntl(F_FULLFSYNC)`，`o_sync` 的每次写与目录同步也一样；文件系统不支持时
+  退回 `fsync`。代价：每次同步约 4 ms（原来 `fsync` 约 0.03 ms，但掉电可丢）。
+- **修复：macOS 上部分文件的 fd 会被子进程继承**（libc 忽略 `fopen` 的 `"e"`）。
+- **修复：macOS 上单次超过 2 GiB 的读写报 `EINVAL`**，现在分块。Linux / BSD 行为不变。
+- arm64 上有 dotprod 的机器，int8 点积缺省改用 SDOT（与 scalar 逐位一致，Apple M4 上比 NEON 快约 1.7～2.3 倍）。
+- macOS 上活跃文件点读走增长映射（同 Linux / FreeBSD）。
+- 构建：自动识别 Homebrew 的 icu4c。
+
+---
+
 ## [15.3.0] - 2026-12-29（S89：arm64 移植 + ARM SIMD）
 
 > **版本语义**：MINOR **15.3.0**。公开 C / C++ 接口零删改；`bitcask::simd::IsaTier` 只**追加**枚举值 `kNeon = 6` / `kDotprod = 7`、

@@ -571,6 +571,11 @@ if(BITCASK_SANITIZE MATCHES "thread")
     set(_bitcask_test_props PROPERTIES ENVIRONMENT
         "TSAN_OPTIONS=suppressions=${PROJECT_SOURCE_DIR}/cmake/tsan.supp:detect_deadlocks=1")
 endif()
+# macOS：新链出来的可执行文件 / dylib 首次装载要过一遍系统的安全扫描，实测能超过 gtest 发现阶段缺省的
+# 5 秒上限（之后再跑只要 0.01 秒）——构建期误报 "Process terminated due to timeout"。
+if(APPLE)
+    list(PREPEND _bitcask_test_props DISCOVERY_TIMEOUT 60)
+endif()
 gtest_discover_tests(bitcask_smoke_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_cpu_features_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_hw_crc32_test ${_bitcask_test_props})

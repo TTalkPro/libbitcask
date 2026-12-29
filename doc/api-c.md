@@ -978,7 +978,7 @@ BITCASK_API bitcask_error_t bitcask_sync(bitcask_t* cask,
                                          bitcask_fault_t* fault);
 ```
 
-`fsync` active data file。`o_sync` 模式下 no-op（已每条 fsync）。
+`fsync` active data file（macOS 上是 `F_FULLFSYNC`，约 4 ms / 次）。`o_sync` 模式下 no-op（已每条 fsync）。
 
 ### 9.6 `bitcask_close_write_file`
 

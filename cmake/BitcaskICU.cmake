@@ -58,6 +58,18 @@ set(BITCASK_ICU_VERSION "")
 # 1. 系统 ICU（auto / system）
 # ---------------------------------------------------------------------------
 if(BITCASK_ICU_PROVIDER STREQUAL "auto" OR BITCASK_ICU_PROVIDER STREQUAL "system")
+    # macOS：Homebrew 的 icu4c 是 keg-only（不链进 /opt/homebrew/{include,lib}），find_package
+    # 自己找不到。没人指定 ICU_ROOT 时补上它的固定位置（Apple 芯片 / Intel 各一处）。
+    # SDK 里虽有几个 <unicode/*.h>，但那是 libicucore 的残缺子集，没有 icuuc / icudata，用不了。
+    if(APPLE AND NOT DEFINED ICU_ROOT AND NOT DEFINED ENV{ICU_ROOT})
+        foreach(_icu_keg /opt/homebrew/opt/icu4c /usr/local/opt/icu4c)
+            if(EXISTS "${_icu_keg}/include/unicode/uversion.h")
+                set(ICU_ROOT "${_icu_keg}")
+                break()
+            endif()
+        endforeach()
+        unset(_icu_keg)
+    endif()
     find_package(ICU ${BITCASK_ICU_MIN_VERSION} COMPONENTS uc data QUIET)
 
     if(ICU_FOUND)

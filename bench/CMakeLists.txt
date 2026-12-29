@@ -30,9 +30,12 @@ add_executable(bitcask_bench
     merge_bench.cpp          # B1
     index_pool_bench.cpp     # B2
     range_bench.cpp          # S33-1：prefix 扫描基线 + keydir 内存探针
-    avx512_verify_bench.cpp  # AVX-512 启用验证（scalar vs SIMD 对拍）
     bench_main.cpp
 )
+# AVX-512 启用验证（scalar vs SIMD 对拍）：直接调 x86 内核与 __builtin_cpu_supports，只在 x86-64 上编。
+if(BITCASK_TARGET_X86_64)
+    target_sources(bitcask_bench PRIVATE avx512_verify_bench.cpp)
+endif()
 target_include_directories(bitcask_bench PRIVATE "${PROJECT_SOURCE_DIR}/src/vector")
 target_link_libraries(bitcask_bench
     PRIVATE

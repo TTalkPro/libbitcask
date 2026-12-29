@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 
@@ -67,6 +68,48 @@ int translate_open_flags(OpenFlag in) noexcept {
     return flags;
 }
 
+// 单次 read / write 的字节上限。取 Linux 的 MAX_RW_COUNT：Linux 对更大的请求自己截成短读 /
+// 短写；macOS 则对 > INT_MAX 的请求直接 EINVAL（实测 pread / pwrite 2^31 字节均如此）。
+// 统一先截到这个值 ⇒ 各平台都是「短读 / 短写」语义，Linux 行为逐字不变。
+constexpr std::size_t kMaxIoBytes = 0x7ffff000u;
+
+constexpr std::size_t clamp_io(std::size_t n) noexcept {
+    return std::min(n, kMaxIoBytes);
+}
+
+// 把 fd 的数据 + 取回数据所需的元数据落到**介质**上。0 = 成功，否则返回 −1 并置 errno。
+//
+// macOS：没有公开的 fdatasync；fsync(2) 只保证数据交给了驱动器，**不刷驱动器写缓存**（手册明载，
+// 掉电可丢、可乱序），要落介质必须 fcntl(F_FULLFSYNC)。本库的持久化契约（sync_strategy、批提交、
+// tmp + rename 前的 sync）说的是掉电不丢，故用 F_FULLFSYNC。代价实测（Apple M4 内置盘，写 4 KiB
+// 后同步）：fsync 28 µs、F_FULLFSYNC 4.1 ms。
+// 不支持它的文件系统（部分网络盘 / FUSE）退回 fsync；其他错误（EIO 等）如实上报，不拿 fsync 的
+// 成功把它盖掉。
+int sync_to_media(int fd) noexcept {
+#if defined(__APPLE__)
+    if (::fcntl(fd, F_FULLFSYNC) != -1) return 0;
+    if (errno != ENOTSUP && errno != EOPNOTSUPP && errno != ENOTTY && errno != EINVAL) {
+        return -1;
+    }
+    return ::fsync(fd);
+#else
+    return ::fdatasync(fd);
+#endif
+}
+
+// kOSync 句柄（O_DSYNC）写完之后要不要补一次介质同步。Linux / BSD 的 O_DSYNC 写返回即落盘，
+// 不用补。macOS 的 O_DSYNC 与 fsync 同级、不刷驱动器缓存（实测 49 µs / 次，与 F_FULLFSYNC 差两个
+// 数量级），而 DataFile 把 kOSync 写当成「返回即持久」推进持久水位 ⇒ 必须补。
+// File 是公开类型、不能加数据成员（ABI），故向内核问 fd 的 flag（0.2 µs）。
+// write.lock 用的是 kSyncAll（O_SYNC，另一个位），只求对别的进程可见，不在此列。
+bool finish_dsync_write([[maybe_unused]] int fd) noexcept {
+#if defined(__APPLE__)
+    const int fl = ::fcntl(fd, F_GETFL);
+    if (fl != -1 && (fl & O_DSYNC) != 0) return sync_to_media(fd) == 0;
+#endif
+    return true;
+}
+
 constexpr mode_t translate_mode(FileMode m) noexcept {
     switch (m) {
         case FileMode::kWorldReadable:  // 0644
@@ -116,8 +159,9 @@ void File::close_quiet() noexcept {
 // fdatasync(2)：确保 fd 的脏数据页 + 检索所需元数据（文件大小）落盘。
 // bitcask 的 sync_strategy 控制何时调用。S13-P2：fdatasync 替代 fsync——
 // 追加写下持久性等价，每次省一笔 mtime 等元数据 journal 提交（ext4/xfs 可观）。
+// macOS 走 F_FULLFSYNC，见 sync_to_media。
 std::expected<void, IoError> File::sync() noexcept {
-    if (::fdatasync(fd_) == -1) return std::unexpected(IoError{errno});
+    if (sync_to_media(fd_) == -1) return std::unexpected(IoError{errno});
     return {};
 }
 
@@ -127,7 +171,7 @@ std::expected<void, IoError> File::sync() noexcept {
 //   IoError       — errno（不重试 EINTR——caller 需要的话自己重试）
 ReadResult File::pread(std::uint64_t offset, std::size_t count) noexcept {
     std::vector<std::byte> buf(count);
-    const ssize_t n = ::pread(fd_, buf.data(), count, static_cast<off_t>(offset));
+    const ssize_t n = ::pread(fd_, buf.data(), clamp_io(count), static_cast<off_t>(offset));
     if (n > 0) {
         if (static_cast<std::size_t>(n) < count) buf.resize(static_cast<std::size_t>(n));
         return ReadOk{std::move(buf)};
@@ -140,7 +184,7 @@ ReadResult File::pread(std::uint64_t offset, std::size_t count) noexcept {
 std::expected<std::size_t, IoError>
 File::pread_into(std::uint64_t offset, std::span<std::byte> buf) noexcept {
     const ssize_t n =
-        ::pread(fd_, buf.data(), buf.size(), static_cast<off_t>(offset));
+        ::pread(fd_, buf.data(), clamp_io(buf.size()), static_cast<off_t>(offset));
     if (n < 0) return std::unexpected(IoError{errno});
     return static_cast<std::size_t>(n);
 }
@@ -153,19 +197,20 @@ File::pwrite(std::uint64_t offset, std::span<const std::byte> data) noexcept {
     std::size_t remaining = data.size();
     off_t off = static_cast<off_t>(offset);
     while (remaining > 0) {
-        const ssize_t w = ::pwrite(fd_, buf, remaining, off);
+        const ssize_t w = ::pwrite(fd_, buf, clamp_io(remaining), off);
         if (w <= 0) return std::unexpected(IoError{errno});
         buf += w;
         off += w;
         remaining -= static_cast<std::size_t>(w);
     }
+    if (!finish_dsync_write(fd_)) return std::unexpected(IoError{errno});
     return {};
 }
 
 // 顺序 read：用当前 fd 偏移。返回语义跟 pread 一致。
 ReadResult File::read(std::size_t count) noexcept {
     std::vector<std::byte> buf(count);
-    const ssize_t n = ::read(fd_, buf.data(), count);
+    const ssize_t n = ::read(fd_, buf.data(), clamp_io(count));
     if (n > 0) {
         if (static_cast<std::size_t>(n) < count) buf.resize(static_cast<std::size_t>(n));
         return ReadOk{std::move(buf)};
@@ -180,11 +225,12 @@ File::write(std::span<const std::byte> data) noexcept {
     const std::byte* buf = data.data();
     std::size_t remaining = data.size();
     while (remaining > 0) {
-        const ssize_t w = ::write(fd_, buf, remaining);
+        const ssize_t w = ::write(fd_, buf, clamp_io(remaining));
         if (w <= 0) return std::unexpected(IoError{errno});
         buf += w;
         remaining -= static_cast<std::size_t>(w);
     }
+    if (!finish_dsync_write(fd_)) return std::unexpected(IoError{errno});
     return {};
 }
 
@@ -286,7 +332,7 @@ void MappedFile::reset() noexcept {
 // ---------------------------------------------------------------------------
 
 bool sync_data(FileHandle h) noexcept {
-    return ::fdatasync(h) == 0;
+    return sync_to_media(h) == 0;
 }
 
 bool truncate_handle(FileHandle h, std::uint64_t length) noexcept {
@@ -319,7 +365,7 @@ bool pwrite_all(FileHandle h, const void* buf, std::size_t len,
                 std::uint64_t off) noexcept {
     const auto* p = static_cast<const std::uint8_t*>(buf);
     while (len > 0) {
-        const ssize_t w = ::pwrite(h, p, len, static_cast<off_t>(off));
+        const ssize_t w = ::pwrite(h, p, clamp_io(len), static_cast<off_t>(off));
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return false;
         p   += w;
@@ -333,7 +379,7 @@ bool pread_all(FileHandle h, void* buf, std::size_t len,
                std::uint64_t off) noexcept {
     auto* p = static_cast<std::uint8_t*>(buf);
     while (len > 0) {
-        const ssize_t r = ::pread(h, p, len, static_cast<off_t>(off));
+        const ssize_t r = ::pread(h, p, clamp_io(len), static_cast<off_t>(off));
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return false;  // EOF 短读 = 失败（调用方读已知长度）
         p   += r;
@@ -345,7 +391,7 @@ bool pread_all(FileHandle h, void* buf, std::size_t len,
 
 std::optional<std::size_t> pread_once(FileHandle h, void* buf, std::size_t len,
                                       std::uint64_t off) noexcept {
-    const ssize_t n = ::pread(h, buf, len, static_cast<off_t>(off));
+    const ssize_t n = ::pread(h, buf, clamp_io(len), static_cast<off_t>(off));
     if (n < 0) return std::nullopt;
     return static_cast<std::size_t>(n);
 }
@@ -353,7 +399,7 @@ std::optional<std::size_t> pread_once(FileHandle h, void* buf, std::size_t len,
 std::optional<std::size_t> pwrite_once(FileHandle h, const void* buf,
                                        std::size_t len,
                                        std::uint64_t off) noexcept {
-    const ssize_t n = ::pwrite(h, buf, len, static_cast<off_t>(off));
+    const ssize_t n = ::pwrite(h, buf, clamp_io(len), static_cast<off_t>(off));
     if (n < 0) return std::nullopt;
     return static_cast<std::size_t>(n);
 }
@@ -366,7 +412,8 @@ bool atomic_rename(const std::string& from, const std::string& to) noexcept {
 }
 
 // S85：见 io.hpp。link 在所有 POSIX 上都是「目标已存在即 EEXIST」；文件系统不支持硬链接（vfat / exFAT 等）
-// 时 Linux 退到 renameat2(RENAME_NOREPLACE)（直接走 syscall：glibc 2.28 之前没有包装）。
+// 时 Linux 退到 renameat2(RENAME_NOREPLACE)（直接走 syscall：glibc 2.28 之前没有包装），macOS 退到
+// renamex_np(RENAME_EXCL)。
 int rename_no_replace(const std::string& from, const std::string& to) noexcept {
     if (::link(from.c_str(), to.c_str()) == 0) {
         (void)::unlink(from.c_str());
@@ -381,6 +428,9 @@ int rename_no_replace(const std::string& from, const std::string& to) noexcept {
         return 0;
     }
     e = errno;
+#elif defined(__APPLE__)
+    if (::renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0) return 0;
+    e = errno;
 #endif
     return e != 0 ? e : EIO;
 }
@@ -388,7 +438,11 @@ int rename_no_replace(const std::string& from, const std::string& to) noexcept {
 void sync_directory(const std::string& path) noexcept {
     const int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd >= 0) {
+#if defined(__APPLE__)
+        (void)sync_to_media(dfd);  // rename 的目录项也要过驱动器缓存（目录 fd 支持 F_FULLFSYNC）
+#else
         ::fsync(dfd);
+#endif
         ::close(dfd);
     }
 }
