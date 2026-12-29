@@ -130,7 +130,7 @@ ICU 提供 NFKC_Casefold 归一化、Unicode 字符属性与编码转换（GB180
 
 | 取值 | 行为 |
 |------|------|
-| `auto`（默认） | 先 `find_package(ICU)`；系统没有（或 < 60）才回落 `third_party/icu` |
+| `auto`（默认；macOS 默认是 `vendored`） | 先 `find_package(ICU)`；系统没有（或 < 60）才回落 `third_party/icu` |
 | `system` | 只用系统 ICU；找不到就**配置期报错**，绝不静默回落。发行版打包用 |
 | `vendored` | 只用 `third_party/icu`，跳过系统探测——即使系统装了也不用 |
 
@@ -215,7 +215,7 @@ buildtool 完成，**需要 Python 3**，找不到会告警并回落全量数据
 | `BITCASK_NATIVE` | OFF | 为本机现编启用 `-march=native`（破坏二进制可移植性，勿与 `-ffast-math` 混用） |
 | `BITCASK_LTO` | ON | Release 启用 LTO / IPO；sanitizer 构建自动关闭 |
 | `BITCASK_PCH` | ON（clang 编非 x86-64 目标时 OFF） | 预编译头加速编译；排查 PCH 异常可临时关闭 |
-| `BITCASK_ICU_PROVIDER` | `auto` | ICU 来源：`auto` / `system` / `vendored`，见上一节 |
+| `BITCASK_ICU_PROVIDER` | `auto`（macOS：`vendored`） | ICU 来源：`auto` / `system` / `vendored`，见上一节 |
 | `BITCASK_ICU_TRIM_DATA` | OFF | vendored ICU 只留归一化与编码转换的数据（约 31 MB → 5.5 MB），见上一节 |
 | `BITCASK_BUNDLED_ZLIB` | Windows ON，其余 OFF | 从 `third_party/zlib` 现编，而非 `find_package(ZLIB)` |
 | `BITCASK_BUNDLED_TBB` | Windows / TSan ON，其余 OFF | 从 `third_party/oneTBB` 现编，而非 `find_package(TBB)` |

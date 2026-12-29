@@ -4379,8 +4379,17 @@ std::filesystem::path crash_image(const std::filesystem::path& src,
     auto dst = fs::temp_directory_path() /
                (src.filename().string() + "_crash_" + tag);
     std::error_code ec;
-    fs::remove_all(dst, ec);
-    fs::copy(src, dst, fs::copy_options::recursive, ec);
+    // 后台维护线程可能正在落 checkpoint：拷到一半有临时文件被改名 / 旧文件被删，fs::copy 就以 ENOENT
+    // 中止，后面的数据文件一个都没拷——那不是崩溃镜像，是残缺目录（mac 满载下实测 20 个文件只拷到 11 个，
+    // 重开只剩 120 / 400 条）。出错就整份重来，拷不全要报出来，不能吞掉错误码。
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        fs::remove_all(dst, ec);
+        ec.clear();
+        fs::copy(src, dst, fs::copy_options::recursive, ec);
+        if (!ec) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_FALSE(ec) << "崩溃镜像没拷全：" << ec.message();
     fs::remove(dst / "bitcask.write.lock", ec);
     fs::remove(dst / "bitcask.merge.lock", ec);
     return dst;

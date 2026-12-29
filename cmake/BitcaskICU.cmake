@@ -23,7 +23,7 @@ set(BITCASK_ICU_MIN_VERSION 60 CACHE STRING "最低可接受的 ICU 版本")
 # ---------------------------------------------------------------------------
 # 来源开关：三态，显式可控。
 #
-#   auto      系统优先，找不到（或版本过低）自动回落 vendored。默认。
+#   auto      系统优先，找不到（或版本过低）自动回落 vendored。默认（macOS 除外）。
 #   system    只用系统 ICU；找不到就**配置期报错**，绝不静默回落。
 #             给发行版打包用——vendored 副本会绕开发行版的安全补丁流。
 #   vendored  只用 third_party/icu，跳过系统探测。给以下场景用：
@@ -31,10 +31,17 @@ set(BITCASK_ICU_MIN_VERSION 60 CACHE STRING "最低可接受的 ICU 版本")
 #               = NFKC_Casefold 表 = 分词结果）
 #             · 交叉编译 / 目标机无 ICU 开发包
 #             · 系统 ICU 版本过老或被打过非上游补丁
+#             **macOS 默认**：系统不带可用的 ICU，而链 Homebrew 的 icu4c 会让 dylib 依赖
+#             /opt/homebrew/... 绝对路径，换台机器就装不上。
 #
 # 兼容别名：BITCASK_FORCE_VENDORED_ICU=ON 等价于 PROVIDER=vendored。
 # ---------------------------------------------------------------------------
-set(BITCASK_ICU_PROVIDER "auto" CACHE STRING
+if(APPLE)
+    set(_bitcask_icu_provider_default "vendored")
+else()
+    set(_bitcask_icu_provider_default "auto")
+endif()
+set(BITCASK_ICU_PROVIDER "${_bitcask_icu_provider_default}" CACHE STRING
     "ICU 来源: auto(系统优先,回落 vendored) | system(只用系统) | vendored(只用 third_party/icu)")
 set_property(CACHE BITCASK_ICU_PROVIDER PROPERTY STRINGS auto system vendored)
 
@@ -130,7 +137,8 @@ if(NOT EXISTS "${_icu_src}/common/unicode/uversion.h")
         "       Debian/Ubuntu:  sudo apt install libicu-dev\n"
         "       Fedora/RHEL:    sudo dnf install libicu-devel\n"
         "       FreeBSD:        pkg install icu\n"
-        "       macOS:          brew install icu4c\n"
+        "       macOS:          brew install icu4c，并加 -DBITCASK_ICU_PROVIDER=system\n"
+        "                       （产物会依赖 Homebrew 的绝对路径，只适合本机用）\n"
         "  b) 拉 vendored 子模块（update = none 必须显式覆盖，否则会被跳过）：\n"
         "       git -c submodule.third_party/icu.update=checkout \\\n"
         "           submodule update --init --depth 1 third_party/icu")
@@ -695,9 +703,15 @@ else()
     # --disable-extras/tests/samples 砍掉无关目标。
     # --with-data-packaging=static 把 icudt 打成静态库（否则要在运行期找 .dat
     # 文件，对一个被嵌进别人进程的库是部署负担）。
+    # macOS：最低系统版本要与本库一致，否则 ICU 按编译机的系统版本编，链进来的产物在旧系统上不保证能用。
+    # 顶层 flag 不传播进 ICU，这里经环境变量给（clang 认它；configure / make 两步都要）。
+    set(_icu_osx_env "")
+    if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+        set(_icu_osx_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    endif()
     ExternalProject_Add(icu_vendored
         SOURCE_DIR        "${PROJECT_SOURCE_DIR}/third_party/icu"
-        CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env ${_icu_filter_env}
+        CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env ${_icu_filter_env} ${_icu_osx_env}
                           "${_icu_src}/configure"
                           --prefix=${_icu_prefix}
                           --enable-static --disable-shared
@@ -705,8 +719,8 @@ else()
                           --with-data-packaging=static
                           "CFLAGS=-fPIC -O2"
                           "CXXFLAGS=-fPIC -O2 -std=c++17"
-        BUILD_COMMAND     ${BITCASK_ICU_MAKE} -j${_icu_jobs}
-        INSTALL_COMMAND   ${BITCASK_ICU_MAKE} install
+        BUILD_COMMAND     ${CMAKE_COMMAND} -E env ${_icu_osx_env} ${BITCASK_ICU_MAKE} -j${_icu_jobs}
+        INSTALL_COMMAND   ${CMAKE_COMMAND} -E env ${_icu_osx_env} ${BITCASK_ICU_MAKE} install
         BUILD_BYPRODUCTS  "${_icu_uc_lib}" "${_icu_data_lib}"
         LOG_CONFIGURE     ON
         LOG_BUILD         ON

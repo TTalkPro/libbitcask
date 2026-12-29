@@ -24,7 +24,8 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 - **修复：macOS 上单次超过 2 GiB 的读写报 `EINVAL`**，现在分块。Linux / BSD 行为不变。
 - arm64 上有 dotprod 的机器，int8 点积缺省改用 SDOT（与 scalar 逐位一致，Apple M4 上比 NEON 快约 1.7～2.3 倍）。
 - macOS 上活跃文件点读走增长映射（同 Linux / FreeBSD）。
-- 构建：自动识别 Homebrew 的 icu4c。
+- 构建：macOS 缺省自带 ICU（`vendored`），动态库不再依赖 Homebrew 的绝对路径；ICU 子模块需先单独拉取。
+  显式选 `system` 时自动识别 Homebrew 的 icu4c。
 
 ---
 
