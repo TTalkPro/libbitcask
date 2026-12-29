@@ -11,6 +11,10 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# 依赖来源（runner 镜像里没有的必须在 job 里补）：
+#   · Linux：缺省用系统包。镜像自带 libicu-dev / zlib，**不带 oneTBB** ⇒ 每个 job 装 libtbb-dev。
+#   · Windows / macOS：ICU 走 third_party/icu，而它标了 update = none，checkout 的 submodules: recursive
+#     会静默跳过（打印 Skipping submodule、退出码 0）⇒ 单独拉一步。
 jobs:
   # ---------------------------------------------------------------------------
   # 窄路径编码约定（P0 / W4）。纯 grep，秒级，放最前面当快速失败。
@@ -46,7 +50,7 @@ jobs:
         run: |
           sudo add-apt-repository ppa:ubuntu-toolchain-r/test -y
           sudo apt-get update
-          sudo apt-get install -y g++-14
+          sudo apt-get install -y g++-14 libtbb-dev
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
@@ -93,7 +97,7 @@ jobs:
         run: |
           sudo add-apt-repository ppa:ubuntu-toolchain-r/test -y
           sudo apt-get update
-          sudo apt-get install -y g++-14
+          sudo apt-get install -y g++-14 libtbb-dev
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
@@ -138,6 +142,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Fetch vendored ICU
+        shell: bash
+        run: |
+          git -c submodule.third_party/icu.update=checkout \
+            submodule update --init --depth 1 third_party/icu
       - name: MSVC dev environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -165,6 +174,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Fetch vendored ICU
+        shell: bash
+        run: |
+          git -c submodule.third_party/icu.update=checkout \
+            submodule update --init --depth 1 third_party/icu
       - name: MSVC dev environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -189,6 +203,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Fetch vendored ICU
+        shell: bash
+        run: |
+          git -c submodule.third_party/icu.update=checkout \
+            submodule update --init --depth 1 third_party/icu
       - name: MSVC dev environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -205,6 +224,61 @@ jobs:
         run: ctest --test-dir build-msvc-asan --output-on-failure -j 4
 
   # ---------------------------------------------------------------------------
+  # macOS（Apple 芯片）Release + 全量 ctest（S91）。依赖走缺省来源：oneTBB 私有静态副本 + vendored ICU。
+  #   · runner 钉 macos-26：系统与编译器（AppleClang 21）同真机验证过的一致；macos-latest 会自己挪版本。
+  #   · ICU 子模块标了 update = none，checkout 的 recursive 会静默跳过它，须单独拉。
+  #   · 关 LTO：每个测试程序都做一遍 LTO 链接，10 核真机上也要十几分钟，托管 runner 核更少。
+  #   · 部署目标 14.0：误用更新系统才有的 API 时，编译器会告警（-Wunguarded-availability-new）。
+  # **非门控**（continue-on-error）直到首次跑绿——托管 runner 上未经实跑验证；跑绿后删掉那一行即可。
+  # ---------------------------------------------------------------------------
+  macos-arm64:
+    runs-on: macos-26
+    timeout-minutes: 90
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Fetch vendored ICU
+        run: |
+          git -c submodule.third_party/icu.update=checkout \
+            submodule update --init --depth 1 third_party/icu
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: release-macos-arm64
+      - name: Configure
+        run: |
+          cmake -G Ninja -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DBITCASK_LTO=OFF \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build
+        run: cmake --build build -j$(sysctl -n hw.ncpu)
+      # 产物要能拷到别的机器用：只许依赖系统库，不许带 Homebrew / 构建树的路径。
+      - name: Check dylib dependencies
+        run: |
+          otool -L build/libbitcask.dylib
+          bad=$(otool -L build/libbitcask.dylib | tail -n +2 | awk '{print $1}' \
+            | grep -vE '^(/usr/lib/|/System/Library/|@rpath/libbitcask\.)' || true)
+          if [ -n "$bad" ]; then echo "::error::libbitcask.dylib 依赖了非系统库: $bad"; exit 1; fi
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j$(sysctl -n hw.ncpu)
+      # 上一步按 runner 的最高档（dotprod）跑；这里降档，让 scalar / neon 回退内核也被执行。
+      # 只跑覆盖 SIMD 内核的测试组（同 avx512-sde）：macOS 每次落盘同步约 4 ms，全量再跑两遍不划算。
+      - name: Test (forced ISA tiers)
+        run: |
+          for tier in scalar neon; do
+            for t in cpu_features codec inverted hnsw vector_plugin ivf_rq; do
+              echo "::group::BITCASK_SIMD_MAX=$tier $t"
+              BITCASK_SIMD_MAX=$tier ./build/tests/bitcask_${t}_test --gtest_brief=1
+              echo "::endgroup::"
+            done
+          done
+
+  # ---------------------------------------------------------------------------
   # Clang 构建 + 全量 ctest（S12-6）。GCC 是主编译器；clang 作可移植性护栏——
   # 抓 gcc-ism（AVX-512 intrinsic 分支的 __GNUC__ 条件、`\x` 转义贪婪等 clang 更严
   # 之处）。Debug 配置：clang + Release LTO 需 LLVM gold 插件/lld，Debug 无 LTO 规避。
@@ -219,7 +293,7 @@ jobs:
       - name: Install Clang
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang libtbb-dev
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
@@ -251,7 +325,7 @@ jobs:
         run: |
           sudo add-apt-repository ppa:ubuntu-toolchain-r/test -y
           sudo apt-get update
-          sudo apt-get install -y g++-14
+          sudo apt-get install -y g++-14 libtbb-dev
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
@@ -296,7 +370,7 @@ jobs:
       - name: Install Clang
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang libtbb-dev
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
@@ -345,7 +419,7 @@ jobs:
       - name: Install Clang + clang-tidy
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang clang-tidy
+          sudo apt-get install -y clang clang-tidy libtbb-dev
       - name: Configure (export compile_commands)
         run: |
           cmake -S . -B build-tidy \
@@ -385,7 +459,7 @@ jobs:
         run: |
           sudo add-apt-repository ppa:ubuntu-toolchain-r/test -y
           sudo apt-get update
-          sudo apt-get install -y g++-14
+          sudo apt-get install -y g++-14 libtbb-dev
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:

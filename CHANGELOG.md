@@ -15,6 +15,11 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ---
 
+## [Unreleased]
+
+- CI：新增 `macos-arm64`（Apple 芯片）构建 + 全量测试；首次跑绿前不作门控。
+- CI 修复：Linux 各列补装 `libtbb-dev`（runner 镜像不带 oneTBB）；Windows 三列补拉 ICU 子模块（`update = none`，`--recursive` 会跳过）。
+
 ## [15.4.0] - 2026-12-29（S90：oneTBB 来源可选 + TBB 所有权约定；S91：macOS（Apple 芯片）适配）
 
 > **版本语义**：MINOR **15.4.0**。C API 只**追加**（新函数 / 新结构体 / 新枚举 / 错误码 19），既有函数签名与缺省行为不变
