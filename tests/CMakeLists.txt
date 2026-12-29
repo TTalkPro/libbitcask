@@ -571,13 +571,12 @@ if(BITCASK_SANITIZE MATCHES "thread")
     set(_bitcask_test_props PROPERTIES ENVIRONMENT
         "TSAN_OPTIONS=suppressions=${PROJECT_SOURCE_DIR}/cmake/tsan.supp:detect_deadlocks=1")
 endif()
-# macOS：新链出来的可执行文件 / dylib 首次装载要过一遍系统的安全扫描，实测能超过 gtest 发现阶段缺省的
-# 5 秒上限（之后再跑只要 0.01 秒）——构建期误报 "Process terminated due to timeout"。
-# Windows 同款（本机 2026-12-29 实测：MSVC + ninja -j16 与 MSBuild 编 ICU 并行时，新 exe 首启
-# 被 Defender 扫描 / 高负载拖过 5 s，lsn_tracker 等测试在构建期发现阶段超时）。
-if(APPLE OR WIN32)
-    list(PREPEND _bitcask_test_props DISCOVERY_TIMEOUT 60)
-endif()
+# gtest 发现阶段（构建期跑一遍测试程序列用例）缺省上限 5 秒，不够：macOS 上新链出来的可执行文件 / dylib 首次
+# 装载要过系统安全扫描，实测能超过它（之后再跑只要 0.01 秒）；Windows CI 满载时也撞过。超时会让**构建**失败
+# （"Process terminated due to timeout"）。只是上限，放宽不拖慢正常构建，故不分平台。
+# Windows 补充（2026-12-29 本机实测）：MSVC + ninja -j16 与 MSBuild 编 ICU 并行时，新 exe 首启被 Defender
+# 扫描 + 高负载拖过 5 s（lsn_tracker 等测试在构建期发现阶段超时），同样由这个 60 s 上限兜住。
+list(PREPEND _bitcask_test_props DISCOVERY_TIMEOUT 60)
 gtest_discover_tests(bitcask_smoke_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_cpu_features_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_hw_crc32_test ${_bitcask_test_props})

@@ -36,6 +36,7 @@ Checks:
   - -cppcoreguidelines-non-private-member-variables-in-classes  # POD 数据结构需要
   - -cppcoreguidelines-avoid-non-const-global-variables  # Meyer singleton 等
   - -google-runtime-references      # 函数参数传 non-const 引用是项目惯例
+  - -modernize-use-std-print        # clang-tidy 19 自身 bug：转换含多字节字符的格式串时段错误，整轮中止
   - -modernize-use-designated-initializers  # C++23 designated initializers 已用
   - -performance-unnecessary-value-param  # 已有 -Wnon-virtual-dtor 类编译护栏
 
