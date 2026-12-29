@@ -1,0 +1,10 @@
+/* S90-7：libbitcask.so 的导出面 = C API（bitcask_*）。
+ * 只在 TBB 是私有静态副本时使用（BITCASK_TBB_PRIVATE）：静态链进来的 oneTBB 有几百个缺省可见的
+ * tbb::detail::r1::* 符号，不藏就会在 ELF 平台上与进程里的 libtbb.so.12 按名字串用（顶替或劫持，
+ * designs/tbb-provider-design-zh.md §3.3）。其余一律收成局部。 */
+{
+  global:
+    bitcask_*;
+  local:
+    *;
+};

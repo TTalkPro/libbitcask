@@ -168,6 +168,8 @@ cmake --install build                # 头文件、libbitcask.{so,a}、bitcask_c
 
 Windows（MSVC）用 `cmake --preset msvc-debug` 一类 preset。依赖、sanitizer、`-Werror`、CMake 选项、ICU 来源（`BITCASK_ICU_PROVIDER`）与产物清单见 [`doc/build-zh.md`](doc/build-zh.md)。
 
+oneTBB 有四种来源（`BITCASK_TBB_PROVIDER = auto | system | bundled | prefix`，上层已有 `TBB::tbb` 时为 `parent`）：`bundled` 是藏了符号的私有静态副本，`prefix` 用于与宿主运行时包共用同一份共享 TBB。与宿主共用 TBB 时，宿主在首次开库前用 `bitcask_runtime_configure` 声明 `BITCASK_TBB_OWNER_HOST`，全局线程上限和 `finalize` 就归宿主统一管。详见 [`doc/build-zh.md`「oneTBB 来源与所有权」](doc/build-zh.md) 与 [`doc/api-c.md` §8.1f](doc/api-c.md)。
+
 ## 文档
 
 完整索引见 [`doc/README.md`](doc/README.md)。最常用的几份：

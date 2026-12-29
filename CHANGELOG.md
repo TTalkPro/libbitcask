@@ -15,7 +15,53 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ---
 
-## [Unreleased]
+## [Unreleased]（S90：oneTBB 来源可选 + TBB 所有权约定）
+
+> **版本语义（建议）**：MINOR。C API 只**追加**（新函数 / 新结构体 / 新枚举 / 错误码 19），既有函数签名与缺省行为不变
+> （不调新接口 = `BITCASK_TBB_OWNER_LIBRARY` = S90 之前逐字相同）；C++ 侧 `thread_limits.hpp` 只追加声明；盘上格式不变。
+> 打包层面的变化见下「变更」——Windows 发行件不再带 `tbb12.dll`。设计：`designs/tbb-provider-design-zh.md`。
+
+### 新增
+- **oneTBB 来源可选**（S90-1）：`BITCASK_TBB_PROVIDER = auto | system | bundled | prefix`，上层已有 `TBB::tbb` 时自动为
+  `parent`（超级构建）。`prefix` 只在 `BITCASK_TBB_PREFIX` 下找 `TBBConfig.cmake`（`NO_DEFAULT_PATH`，找不到即报错，
+  不会悄悄退到系统那份）——给 Keelson 这类「TBB 在自己的运行时包里」的宿主共用同一份。`BITCASK_TBB_MIN_VERSION`
+  可选设下限。配置期打印 `libbitcask: oneTBB = <来源> <版本> (<形态>)`。
+- **TBB 所有权约定**（S90-4）：`bitcask_runtime_configure(bitcask_runtime_options_t)` 在首个带 search 的 open 之前声明
+  `BITCASK_TBB_OWNER_LIBRARY`（缺省）或 `BITCASK_TBB_OWNER_HOST`。`HOST` 下本库不建 `tbb::global_control`
+  （`search_slots` 只定批量查询池大小）、`bitcask_shutdown` 不 `finalize`、C++ `TbbLifetime` 为空操作——全局上限与
+  拆除统一归宿主。私有静态 TBB 上传 `HOST` → `BITCASK_ERR_INVALID_OPTION`（不静默忽略）。C++ 对应
+  `bitcask::configure_runtime` / `tbb_owner` / `runtime_info`。
+- `bitcask_runtime_info()`：TBB 来源、是否私有静态、编译时 / 运行时接口版本与版本串、当前所有权、是否冻结、线程登记值。
+- `bitcask_shutdown_ex(bitcask_shutdown_report_t*)`：shutdown 各步做了什么（打开的库数、索引池是否已 join、
+  Search 池是否已释放、TBB 状态 `FINALIZED / STILL_REFERENCED / HOST_OWNED / NOT_ATTEMPTED`）。
+  `bitcask_shutdown(fault)` = `bitcask_shutdown_ex(NULL, fault)`。
+- **运行时版本自检**（S90-5）：`bitcask_open*` 首次调用时比较 `TBB_runtime_interface_version()` 与编译时
+  `TBB_INTERFACE_VERSION`，运行时更旧 → 新错误码 `BITCASK_ERR_TBB_TOO_OLD = 19`（开库前就拒，detail 带两边版本）。
+
+### 变更
+- **bundled 恒为静态 + 藏符号**（S90-1 / S90-7）：`third_party/oneTBB` 现编出的 TBB 整份链进 libbitcask.so / bitcask.dll，
+  ELF 上用版本脚本（`cmake/bitcask_shared.map`）+ `--exclude-libs,ALL` 只导出 `bitcask_*`，macOS 用
+  `cmake/bitcask_shared.exp`。同一进程里另有一份动态 oneTBB 时两份互不干扰（不藏符号时实测会被 interpose
+  甚至反向劫持别的引擎）。**Windows 发行件不再带 `tbb12.dll`**；`cmake --install` 改装 `libtbb.a`（供
+  `libbitcask.a` 的静态下游），不再装 oneTBB 自己的 TBBConfig / 头。
+- `third_party/oneTBB` v2022.0.0 → **v2022.1.0**（与 .13 系统包同代，S90-2）。
+- `prefix` / `parent` 构建的 libbitcask.so RUNPATH 只有 `$ORIGIN`（macOS `@loader_path`），不带编译机绝对路径；
+  构建树里把共享 libtbb 拷到 libbitcask.so 旁边供测试加载（S90-6）。
+- **查询内并行段隔离执行**（S90-3）：短语评分、HNSW int8 精排、通配 / 模糊词表扫描四处 `parallel_for` /
+  `parallel_reduce` 外包 `tbb::this_task_arena::isolate`（约 5 ns）：在调用方当前 arena 里跑、只偷本段自己的任务——
+  宿主在自己的 TBB 任务里调本库时不再可能偷到宿主的长任务（延迟尖刺 / 同锁死锁）。仍不进共享 arena：实测单查询
+  进一个被批量占满的 arena(2) 要 682 ms，在当前 arena 里 0.7 ms（`tests/tbb_isolation_test.cpp` 守着）。
+- `BITCASK_BUNDLED_TBB` 降为旧开关：只在 `BITCASK_TBB_PROVIDER=auto` 时被采纳，与显式来源矛盾时告警、以来源为准。
+  `search_slots` 的 `global_control` 只在所有权为 `LIBRARY` 时建（缺省即是，行为不变）。
+
+### 测试
+- `bitcask_tbb_runtime_test`（C API：缺省值 / 未 init 结构体 / 前缀读不越界 / 私有 TBB 拒 HOST / LIBRARY 下
+  `search_slots` 封顶共享 TBB / HOST 下不建 `global_control`、shutdown 不 finalize 且宿主随后 finalize 成功 /
+  LIBRARY 下 shutdown 报 FINALIZED 与有库打开时 NOT_ATTEMPTED）；`bitcask_tbb_isolation_test`（查询内并行不排到被
+  占满的 Search 池后面；版本比较器；C++ configure 与 C API 一致）；`TbbProvider.SingleInstance`（`TBB_VERSION=1`
+  数进程里的 oneTBB 份数：共享 1 份 / 私有 2 份）、`TbbProvider.NoTbbExports`（私有时 `nm -D` 无 oneTBB 符号且只导出
+  `bitcask_*`）、`TbbProvider.RunpathOrigin`（prefix / parent 时只有 `$ORIGIN`、NEEDED 含 libtbb）。
+- `c_api_shutdown_test` 第 ⑤ 步按 `tbb_private` 分支：私有副本时测试程序自己的 TBB 挡不住本库的 finalize ⇒ `OK`。
 
 ### macOS（Apple 芯片）适配（S91）
 - **修复：macOS 上「已持久」不等于落介质**。同步改用 `fcntl(F_FULLFSYNC)`，`o_sync` 的每次写与目录同步也一样；文件系统不支持时
@@ -24,7 +70,7 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 - **修复：macOS 上单次超过 2 GiB 的读写报 `EINVAL`**，现在分块。Linux / BSD 行为不变。
 - arm64 上有 dotprod 的机器，int8 点积缺省改用 SDOT（与 scalar 逐位一致，Apple M4 上比 NEON 快约 1.7～2.3 倍）。
 - macOS 上活跃文件点读走增长映射（同 Linux / FreeBSD）。
-- 构建：macOS 缺省自带 ICU（`vendored`），动态库不再依赖 Homebrew 的绝对路径；ICU 子模块需先单独拉取。
+- 构建：macOS 缺省自带 oneTBB（`bundled`）与 ICU（`vendored`），动态库只依赖系统库、可换机器用；ICU 子模块需先单独拉取。
   显式选 `system` 时自动识别 Homebrew 的 icu4c。
 
 ---

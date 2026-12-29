@@ -89,6 +89,10 @@ typedef enum {
     BITCASK_ERR_UNSUPPORTED_FORMAT = 18,  // S55：仅 C 侧（bitcask_meta_read）——
                                           // 纪元门禁拒开的旧格式 / 未知 meta 版本
                                           // （detail 写明迁移还是重建）。
+    BITCASK_ERR_TBB_TOO_OLD    = 19,  // S90：仅 C 侧（bitcask_open*）——进程里实际装上的
+                                      // oneTBB 比编译本库时的头旧（预装失败退到发行版的旧
+                                      // libtbb.so.12、宿主先装了别人的 tbb12.dll 等）；
+                                      // detail 带两边接口版本。
 } bitcask_error_t;
 
 // 错误详情（对应 bitcask::CaskFault）
@@ -482,9 +486,11 @@ BITCASK_API void bitcask_meta_info_free(bitcask_meta_info_t* info);
 // 进程级而非每库——两处线程本来就是进程共享的：
 //   index_workers: 索引池 map worker 数（首个 search 库 open 时建池，外加
 //                  1 条 reducer）。
-//   search_slots:  批量查询并发池（task_arena）槽数；非 0 时顺带封顶本库经
-//                  TBB 跑的并行段（恢复期批内 prepare、查询内 parallel_for）的
-//                  worker 总数为 search_slots - 1（tbb::global_control）。
+//   search_slots:  批量查询并发池（task_arena）槽数；非 0 且 TBB 所有权为
+//                  LIBRARY（缺省）时顺带封顶本库经 TBB 跑的并行段（查询内
+//                  parallel_for / parallel_reduce）的 worker 总数为
+//                  search_slots - 1（tbb::global_control）。所有权为 HOST 时
+//                  只定批量查询池大小，总上限归宿主（见 bitcask_runtime_configure）。
 //   0 = 缺省（hardware_concurrency，至少 2），即 6.5.0 及以前的行为。
 //
 // 「第一个开 search 库的人定终身」：须在首个 enable_search 的 bitcask_open*
@@ -492,7 +498,9 @@ BITCASK_API void bitcask_meta_info_free(bitcask_meta_info_t* info);
 // 生效值），不静默忽略；与生效值相同 → BITCASK_OK（幂等）。纯 KV 库的
 // open 不冻结，可在其后设置。
 // 注意：tbb::global_control 是 TBB 运行时进程级的：宿主若与本库共用同一份
-// TBB 动态库，它自己的 TBB 并行也会被 search_slots 约束。
+// TBB 动态库，它自己的 TBB 并行也会被 search_slots 约束——不想这样就声明
+// BITCASK_TBB_OWNER_HOST（S90）。
+// 等价于只改两个线程值的 bitcask_runtime_configure（所有权保持不变）。
 BITCASK_API bitcask_error_t bitcask_set_thread_limits(size_t index_workers,
                                                        size_t search_slots,
                                                        bitcask_fault_t* fault);
@@ -526,7 +534,94 @@ BITCASK_API bitcask_error_t bitcask_set_thread_limits(size_t index_workers,
 // bitcask_set_thread_limits 值懒重建。可重复调用。
 // 注意：TBB 运行时是进程级的。宿主若与本库共用同一份 TBB 动态库且自己也
 // 在用，步骤 3 会返回 BUSY（不会强拆宿主的 TBB）。
+// S90：所有权为 BITCASK_TBB_OWNER_HOST 时**跳过步骤 3**（不拿 handle、不
+// finalize）：步骤 1、2 完成即返回 BITCASK_OK——此时 TBB worker 里已无本库代码、
+// 线程局部状态属于 libtbb，可以卸载本库；TBB 的拆除由宿主负责。
+// = bitcask_shutdown_ex(NULL, fault)。
 BITCASK_API bitcask_error_t bitcask_shutdown(bitcask_fault_t* fault);
+
+/* ===========================================================================
+ * S90：TBB 所有权约定 + 运行时信息（designs/tbb-provider-design-zh.md §4.1）
+ *
+ * oneTBB 的 worker 池、global_control、finalize 都是进程级的。本库与宿主共用
+ * 同一份 TBB 时，谁来设全局上限、谁来拆运行时，由宿主在**首个带 search 的
+ * bitcask_open* 之前**声明一次（与线程上限同一个冻结点）：
+ *
+ *   BITCASK_TBB_OWNER_LIBRARY（缺省，与 S90 之前逐字相同）：本库负责——
+ *       search_slots 非 0 时建 global_control；bitcask_shutdown 调 finalize。
+ *       宿主什么都不调时本库不主动碰进程级 TBB 设置（search_slots 缺省 0 不建
+ *       global_control；finalize 只在 shutdown 里，别人还在用时只是返回 BUSY）。
+ *   BITCASK_TBB_OWNER_HOST：宿主负责——本库不建 global_control（search_slots 只定
+ *       批量查询池大小，总上限由宿主设，同样作用到本库）；bitcask_shutdown 不
+ *       finalize。宿主须保证最后由**一个**从头到尾持 task_scheduler_handle 的
+ *       一方阻塞 finalize（否则最后一个引用会被非阻塞地释放、worker 没人 join）。
+ *
+ * 本库的 TBB 是**私有静态副本**（bundled 构建，或找到的 TBB 是静态库；看
+ * bitcask_runtime_info().tbb_private）时，宿主的上限和 finalize 都管不到它 ⇒
+ * 只认 LIBRARY；传 HOST 返回 BITCASK_ERR_INVALID_OPTION（不静默忽略）。
+ * ======================================================================== */
+typedef enum {
+    BITCASK_TBB_OWNER_LIBRARY = 0,
+    BITCASK_TBB_OWNER_HOST    = 1,
+} bitcask_tbb_owner_t;
+
+/* 与 bitcask_open_tuning_t 同一条纪律：struct_size 由 init 填，库按 struct_size 只读
+ * 调用方认得的前缀，其余取缺省。务必先 init 再改字段。 */
+typedef struct {
+    size_t              struct_size;
+    bitcask_tbb_owner_t tbb_owner;      /* 缺省 LIBRARY */
+    size_t              index_workers;  /* 同 bitcask_set_thread_limits；缺省 0 */
+    size_t              search_slots;   /* 同 bitcask_set_thread_limits；缺省 0 */
+} bitcask_runtime_options_t;
+
+BITCASK_API void bitcask_runtime_options_init(bitcask_runtime_options_t* opts);
+
+/* 声明 TBB 所有权并设线程上限（取代单独的 bitcask_set_thread_limits）。
+ * 返回：
+ *   BITCASK_OK — 已生效；或已冻结但与生效值相同（幂等）。
+ *   BITCASK_ERR_INVALID_OPTION — opts 为 NULL / 未经 init / tbb_owner 越界；
+ *       已冻结且与生效值不同（fault 注明生效值，什么都不改）；私有静态 TBB 上传 HOST。 */
+BITCASK_API bitcask_error_t bitcask_runtime_configure(const bitcask_runtime_options_t* opts,
+                                                      bitcask_fault_t* fault);
+
+typedef struct {
+    size_t              struct_size;
+    const char*         tbb_provider;            /* "bundled" / "system" / "prefix" / "parent"（静态字符串） */
+    int                 tbb_private;             /* 1 = 私有静态 TBB：所有权只认 LIBRARY */
+    int                 tbb_interface_compiled;  /* 编译时 TBB_INTERFACE_VERSION */
+    int                 tbb_interface_runtime;   /* 进程里实际 TBB 的 TBB_runtime_interface_version() */
+    const char*         tbb_runtime_version;     /* 进程里实际 TBB 的版本串（静态字符串） */
+    bitcask_tbb_owner_t tbb_owner;               /* 当前生效的所有权 */
+    int                 frozen;                  /* 1 = 已冻结（首个带 search 的库已建池） */
+    size_t              index_workers;           /* 登记值（0 = 缺省，未解析） */
+    size_t              search_slots;
+} bitcask_runtime_info_t;
+
+BITCASK_API void bitcask_runtime_info_init(bitcask_runtime_info_t* info);
+/* 只写调用方认得的前缀。info 为 NULL / 未经 init → BITCASK_ERR_INVALID_OPTION。 */
+BITCASK_API bitcask_error_t bitcask_runtime_info(bitcask_runtime_info_t* info);
+
+typedef enum {
+    BITCASK_TBB_NOT_ATTEMPTED    = 0,  /* 还有库打开，没走到 TBB 这一步 */
+    BITCASK_TBB_FINALIZED        = 1,  /* LIBRARY：finalize 成功（或 TBB 从未初始化） */
+    BITCASK_TBB_STILL_REFERENCED = 2,  /* LIBRARY：别的线程 / 宿主仍持 TBB，未拆（返回 BUSY） */
+    BITCASK_TBB_HOST_OWNED       = 3,  /* HOST：按约定不 finalize */
+} bitcask_tbb_state_t;
+
+typedef struct {
+    size_t              struct_size;
+    size_t              open_databases;     /* >0 ⇒ BUSY，什么都没动 */
+    int                 index_pool_joined;  /* 1 = 索引池线程已 join（或从未建） */
+    int                 arenas_released;    /* 1 = Search 池已 terminate（或从未建） */
+    bitcask_tbb_state_t tbb_state;
+} bitcask_shutdown_report_t;
+
+BITCASK_API void bitcask_shutdown_report_init(bitcask_shutdown_report_t* report);
+
+/* 同 bitcask_shutdown，另把各步做了什么写进 report（可 NULL；非 NULL 时须先 init）。
+ * 返回值与 bitcask_shutdown 相同：OK / BUSY（fault 注明哪种）/ INVALID_OPTION（report 未 init）。 */
+BITCASK_API bitcask_error_t bitcask_shutdown_ex(bitcask_shutdown_report_t* report,
+                                                bitcask_fault_t* fault);
 
 // 关闭并释放 Cask 实例。cask 句柄此后不可使用。
 // 内部调用 Cask::close() 后 delete 句柄包装。

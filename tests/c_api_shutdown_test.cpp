@@ -195,10 +195,20 @@ TEST(CApiShutdownTest, JoinsBackgroundThreadsAndStaysUsable) {
         std::unique_lock lk(mu);
         cv.wait(lk, [&] { return entered; });
     }
+    // S90：私有静态 TBB（bundled）时，本测试程序的 parallel_for 跑在**它自己那份**
+    // TBB 上（libbitcask.so 里的那份已藏符号、互不可见）⇒ 挡不住 libbitcask 的
+    // finalize，shutdown 照常 OK。共享 TBB 时同一份 ⇒ BUSY（S90 之前的行为）。
+    bitcask_runtime_info_t ri;
+    bitcask_runtime_info_init(&ri);
+    ASSERT_EQ(bitcask_runtime_info(&ri), BITCASK_OK);
     fault = {};
-    EXPECT_EQ(bitcask_shutdown(&fault), BITCASK_ERR_BUSY);
-    EXPECT_EQ(fault.code, BITCASK_ERR_BUSY);
-    EXPECT_NE(std::strstr(fault.detail, "TBB"), nullptr) << fault.detail;
+    if (ri.tbb_private) {
+        EXPECT_EQ(bitcask_shutdown(&fault), BITCASK_OK) << fault.detail;
+    } else {
+        EXPECT_EQ(bitcask_shutdown(&fault), BITCASK_ERR_BUSY);
+        EXPECT_EQ(fault.code, BITCASK_ERR_BUSY);
+        EXPECT_NE(std::strstr(fault.detail, "TBB"), nullptr) << fault.detail;
+    }
     {
         std::lock_guard lk(mu);
         release = true;

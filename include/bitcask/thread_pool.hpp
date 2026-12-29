@@ -62,6 +62,7 @@
 #include "bitcask/lsn_tracker.hpp"
 #include "bitcask/plugin_api.hpp"
 #include "bitcask/string_hash.hpp"
+#include "bitcask/thread_limits.hpp"        // S90：tbb_owner()（TbbLifetime 在 Host 下为空操作）
 #include "bitcask/detail/cpu_features.hpp"  // S37-4：BITCASK_TSAN_ENABLED
 
 #if BITCASK_TSAN_ENABLED   // S37-4：见 detail/cpu_features.hpp
@@ -623,9 +624,12 @@ private:
 // TBB 生命周期管理（NIF on_load / on_unload 用）。
 // 必须在 on_load 中调用 acquire()，on_unload 中调用 release()。
 // 确保 tbb::finalize() 在 .so 卸载前完成，避免 worker 线程持有已卸载的代码。
+// S90：所有权为 TbbOwner::Host（宿主统一管 TBB，见 thread_limits.hpp）时整体为空操作——
+// 不拿 handle、不 finalize；TBB 的生死归宿主。
 class TbbLifetime {
 public:
     void acquire() {
+        if (tbb_owner() == TbbOwner::Host) return;
         handle_.emplace(tbb::attach{});
     }
 

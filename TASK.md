@@ -22,7 +22,7 @@
 | S91-3 大块 I/O：macOS 单次读写 > INT_MAX 直接 `EINVAL`（Linux 是短读 / 短写）⇒ 统一先截到 `0x7ffff000`（即 Linux 自己的上限，Linux 行为不变） | ✅ |
 | S91-4 活跃文件增长映射（S65）在 macOS 启用：探针 2 万次 pwrite 后经映射读，零不一致；`rename_no_replace` 补 `renamex_np(RENAME_EXCL)` | ✅ |
 | S91-5 SDOT 进缺省派发（S89-6 留的条件满足）：M4 上与 scalar 逐位一致；对 `dot_neon` 384 维 10.7 → 4.7 ns、1024 维 29.9 → 12.8 ns、2560 维 82.1 → 42.6 ns | ✅ |
-| S91-6 构建：RELRO 选项不给 Apple；TBB `auto` 在 macOS 上找得到就用、找不到走 `bundled`；ICU 在 macOS 上缺省 `vendored`（产物不依赖 Homebrew 绝对路径；`CMAKE_OSX_DEPLOYMENT_TARGET` 传给 ICU），显式 `system` 时自动认 Homebrew 的 keg-only icu4c；`avx512_verify_bench` 只在 x86-64 上编；RSS 读数用 `task_info` | ✅ |
+| S91-6 构建：RELRO 选项不给 Apple；TBB `auto` 在 macOS 上恒走 `bundled`、ICU 缺省 `vendored`（产物不依赖 Homebrew 绝对路径，可换机器用；`CMAKE_OSX_DEPLOYMENT_TARGET` 传给 ICU），显式 `system` 时自动认 Homebrew 的 keg-only icu4c；`avx512_verify_bench` 只在 x86-64 上编；RSS 读数用 `task_info` | ✅ |
 | S91-7 测试：线程计数用 `proc_pidinfo`；gtest 发现上限放宽到 60 s（新二进制首次装载要过系统扫描，实测超 5 s）；APFS 拒绝非 UTF-8 文件名 ⇒ 该用例跳过；S90 的导出面 / RPATH 检查补 Mach-O 版 | ✅ |
 | S91-8 验证 | mac：Release 真盘全量、`BITCASK_SIMD_MAX=scalar` / `neon`、共享 TBB（prefix）、自带 ICU + LTO 各 1101 条全绿；ASan+UBSan、TSan 各跑一轮全量，各自唯一一条失败修好后相关 117 条复验全绿，无数据竞争。Linux（gcc）回归 1098 条全绿、库 `-Werror` 零告警 |
 
@@ -32,6 +32,70 @@
 - 未做：Intel Mac 未验；CI 没有 macOS 列。
 - 可跟进：Apple 自带 zlib 的 crc32 在大块上比本库的 ARMv8 指令版快（4 KiB：38 对 11 GiB/s；256 B 以下本库更快），大块可改走 zlib 或 PMULL。
 - S91-6 的 TBB `auto` 规则与 S91-7 的 Mach-O 导出面 / RPATH 检查改的是 S90 的代码，随 S90 提交。
+
+---
+
+## 🟢 S90 · oneTBB 来源可选 + TBB 所有权约定（与宿主共用一份 TBB）（2026-12-29 立项；2026-12-28 编码完成，未提交，待仓主发版）
+
+> 来源：Keelson P-23e（`keelson/designs/native-runtime.md` §6【问 3】，2026-12-28 仓主定案 bitcask 也迁到共享运行时包的 oneTBB、放最后，
+> 改动在本仓做、仓主发版）。用户要求：在 Keelson 里与其他引擎共用一份 oneTBB，同时仍能自带 oneTBB 或用系统的 oneTBB。
+> 设计：[`designs/tbb-provider-design-zh.md`](designs/tbb-provider-design-zh.md)（含三轮调查的实测，§3）。基线 15.3.0（a09c149）。建议 MINOR（缺省行为不变，C API 只追加）。
+> 工作面：`CMakeLists.txt`（+ 版本脚本 / macOS 导出表）、`third_party/oneTBB`（升 v2022.1.0）、`src/keydir/thread_limits.cpp`、`src/search/search_arena.cpp`、
+> `src/bm25/{inverted.cpp,bm25_search_impl.hpp}`、`src/vector/hnsw.cpp`、`c_api/{bitcask_kv.h,bitcask_kv.cpp}`、`include/bitcask/{thread_limits,thread_pool,search_arena}.hpp`；
+> 测试 `tests/{thread_limits,c_api_shutdown,thread_pool}_test.cpp` + 新测。
+
+**调查结论**（设计稿 §3，.13 实测，系统 oneTBB 2022.1）：
+- **finalize**：只撤自己的引用；别人还在用（别的 handle / arena / 活着且用过 TBB 的线程）⇒ 0.01 ms 返回 false，**不伤别人**。
+  漏洞在没有固定的最终负责人：最后一个引用非阻塞释放时 worker 没人 join，之后的 finalize 还会误报 true ⇒ 宿主须有一方从头到尾持 handle、最后阻塞 finalize（Keelson = krt）。
+  常驻宿主线程进过本库并行段 ⇒ `bitcask_shutdown` BUSY，今天就存在（C API 注释已写）。
+- **arena vs global**：进程只有一个 worker 池，arena 不持线程、开销 0.024 µs；但线程峰值按各 arena 需求累加（两个 `arena(4)` 先后用 ⇒ 7 条），硬限线程数只有 `global_control`；
+  **arena 满时调用方排队：单查询进被批量占满的 arena 682 ms，在当前 arena 里 isolate 跑 0.7 ms** ⇒ 撤回原「计算 arena + 去掉 global_control」。
+  查询内三处并行可以用「global」（调用线程总会干活、结果确定、有阈值），加 `isolate`（5 ns）防偷到宿主任务。
+- **静态 TBB + 进程里动态 TBB**：藏好符号 ⇒ 两套独立调度器（线程 15 vs 8、宿主上限管不到、版本块 2、TBB 对象不能跨边界）；
+  **不藏（libbitcask 自己的 CMake 编出来导出 630 个 `tbb::detail::r1` 符号）⇒ ELF 上互相顶替，甚至把别的引擎劫持到本库的旧 TBB**。Windows / macOS 不会顶替。
+
+**设计取舍**：
+- **编译期定来源**：`BITCASK_TBB_PROVIDER = auto | system | bundled | prefix`（上层已有 `TBB::tbb` ⇒ `parent`）；`auto` 同今天；`prefix` 找不到报错不退回系统；
+  `prefix` 只在编译期，产物只记 soname / 模块名，运行时靠 `$ORIGIN` / `@loader_path` 或宿主按全路径预装（Windows 无 RPATH）；发布件不许有绝对 RPATH。
+- **`bundled` 恒静态 + 本库自动藏符号** = 私有 TBB、本库自己管；`system` / `prefix` / `parent` = 共享 TBB、可与别人共用（找到的是静态库则按 `bundled`）。
+  去掉 bundled 共享版与 Keelson 运行时包 / 发行版同名 `libtbb.so.12` / `tbb12.dll` 撞名的问题；Windows 不再带 `tbb12.dll`。
+- **运行期定所有权**（约定式，初始化声明一次）：`bitcask_runtime_configure(tbb_owner = LIBRARY | HOST)`；`HOST` ⇒ 不建 `global_control`、不 finalize，由宿主统一设上限与拆除；
+  缺省 `LIBRARY` 同今天（宿主不调时本库不主动碰进程级 TBB 设置）；**私有 TBB 下 configure 不是空函数**：线程数照常生效、`LIBRARY` 接受、`HOST` ⇒ `INVALID_OPTION`（不静默忽略）；
+  `bitcask_runtime_info()` 供宿主查来源 / 是否私有 / 版本 / 生效所有权；shutdown 不加模式参数，`bitcask_shutdown_ex` 只报告做了什么。
+- **并行策略**：只给查询内并行加 `isolate`，不新增 arena。
+- **私有 TBB 由本库自己藏符号**（版本脚本 + `--exclude-libs,ALL` / macOS 导出表），不靠下游记得加参数；下游拿 `bitcask_static`（`.a`）链自己的 `.so` 时由下游负责。
+- **运行时版本自检**：运行时 TBB 比编译时旧 ⇒ `BITCASK_ERR_TBB_TOO_OLD`。
+
+| 项 | 状态 |
+|---|---|
+| S90-1 CMake `BITCASK_TBB_PROVIDER`（auto / system / bundled / prefix + parent）、`BITCASK_TBB_PREFIX`、`BITCASK_TBB_MIN_VERSION`（缺省空）；旧开关只在 auto 下采纳、与显式来源矛盾 ⇒ WARNING；configure 报 `oneTBB = <来源> <版本> (<形态>)`；单 TU（`thread_limits.cpp`）编译定义 `BITCASK_TBB_PROVIDER_NAME` / `BITCASK_TBB_PRIVATE`；**bundled 恒静态**（`BUILD_SHARED_LIBS` 局部压 OFF、`TBB_INSTALL` OFF、删 Windows `tbb12.dll` 拉回 `bin/`；装 `libtbb.a` 给 `libbitcask.a` 静态下游）；GCC 下 tbb 目标关 `-Wstringop-overflow`（oneTBB 自身 11 条误报） | 🟢 |
+| S90-2 `third_party/oneTBB` 升 v2022.1.0（45587e9，`TBB_INTERFACE_VERSION 12150`；子模块指针在工作区改动，提交时一并带上） | 🟢 |
+| S90-3 新头 `include/bitcask/detail/tbb_isolate.hpp`（`intra_query_parallel` = `this_task_arena::isolate`）包四个调用点：短语评分 `parallel_for`、HNSW int8 精排 `parallel_for`、通配 / 模糊 `parallel_reduce` ×2；`tests/tbb_isolation_test.cpp` 守「单查询不排到被占满的 Search 池后面」 | 🟢 |
+| S90-4 C++：`TbbOwner` / `RuntimeOptions` / `configure_runtime`（Ok / Frozen / HostNeedsSharedTbb）/ `tbb_owner` / `runtime_info`；Host 不建 `global_control`、与线程上限同一冻结点；`TbbLifetime` Host 下空操作。C API：`bitcask_runtime_options_t` + `_init` + `bitcask_runtime_configure`、`bitcask_runtime_info_t` + `_init` + `bitcask_runtime_info`、`bitcask_shutdown_report_t` + `_init` + `bitcask_shutdown_ex`（`bitcask_shutdown` = `_ex(NULL)`；Host 跳过 finalize 返回 OK）；越界 `tbb_owner` 按 int 读（UBSan 抓过直接读枚举） | 🟢 |
+| S90-5 `tbb_runtime_too_old`（constexpr 比较器）+ `tbb_runtime_ok()`（缓存）；`bitcask_open_ex2`（所有 open 的汇点）开头自检 ⇒ `BITCASK_ERR_TBB_TOO_OLD = 19` | 🟢 |
+| S90-6 prefix / parent 且共享 TBB ⇒ `bitcask_shared` `BUILD_WITH_INSTALL_RPATH` + `INSTALL_RPATH $ORIGIN`（macOS `@loader_path`）；构建树 POST_BUILD 把 `libtbb.so.12` 拷到 libbitcask.so 旁；ctest `TbbProvider.RunpathOrigin` | 🟢 |
+| S90-7 私有 TBB ⇒ ELF `--version-script=cmake/bitcask_shared.map` + `--exclude-libs,ALL`，macOS `cmake/bitcask_shared.exp`；ctest `TbbProvider.NoTbbExports`（反向验证：拿系统 libtbb.so 喂它会判红，101 个符号） | 🟢 |
+| S90-8 回归矩阵（.13 / .14 / .2，见下「验收」）；新测 `bitcask_tbb_runtime_test`（6 例）、`bitcask_tbb_isolation_test`（5 例）、`TbbProvider.SingleInstance`（`TBB_VERSION=1` 数份数：共享 1 / 私有 2）；`c_api_shutdown_test` 第 ⑤ 步按 `tbb_private` 分支。Windows（bundled 静态 + `/MD`）待真机 | 🟢（Windows：用户 2026-12-29 定不在 S90 范围；源码层已核过，见下「验收」） |
+| S90-9 文档：README 一段 + `doc/build-zh.md`「oneTBB 来源与所有权」节与选项表、`doc/api-c.md` §8.1f / §8.3 / 错误码 19、C API 头注释、CHANGELOG `[Unreleased]`；设计稿回写编码时的三处偏差（单 TU 编译定义代替生成头、旧开关矛盾改 WARNING、MIN_VERSION 缺省空） | 🟢 |
+| S90-10（调研）`task_arena::enqueue` 会给调用线程登记线程局部状态（与 execute 同；只有 `this_task_arena` 查询不会）⇒ 「宿主线程只 enqueue 不进 TBB」不成立，**不立项**（设计稿 §4.6 附探针表） | 🟢 |
+
+**验收**（2026-12-28）：
+- .13 gcc Release + Werror：system 全量 **1098/1098**；bundled（新目录 `build-s90-bundled`）全量 **1099/1099**、零告警、`ldd` 无 libtbb、安装件含 `libtbb.a` 不含 TBBConfig；
+  prefix（`build-s90-prefix`，前缀 = third_party/oneTBB 按共享库装进 `/tmp/claude-s90-tbbprefix` 模拟 Keelson 运行时包）全量 **1099/1099**、RUNPATH 只有 `$ORIGIN`、实际加载同目录那份；
+  parent（临时超级构建：上层 `find_package(TBB)` 后 `add_subdirectory`）配置报 `parent`、宿主程序 `runtime_info` = parent / 非私有、`HOST` 声明成功。
+- .13 ASan + UBSan 相关 **162/162**（UBSan 抓出越界枚举读，已修）。
+- .14 FreeBSD 15.1 clang 19 + system oneTBB 2023.0：全量编译零告警，相关 **67/67**。
+- Windows（无真机，按 oneTBB v2022.1.0 源码核）：① `_export.h` 在 `_WIN32` 下 `TBB_EXPORT` 为空（走 .def），消费方无 `dllimport` ⇒ 静态链接不缺 `__imp_` 符号；
+  ② 静态构建定义 `__TBB_DYNAMIC_LOAD_ENABLED=0` / `__TBB_SOURCE_DIRECTLY_INCLUDED=1`，`DllMain` 不编入，但 `governor::init_external_thread` 改注册 `thread_local` 析构器
+  在线程退出时 `terminate_external_thread` ⇒ 外部线程的线程局部状态照样随线程退出释放（finalize 语义与 Linux 同）；③ tbb 作为子工程继承本项目
+  `CMAKE_MSVC_RUNTIME_LIBRARY` ⇒ 与 bitcask.dll 同一 CRT（旧共享 `tbb12.dll` 反而各带一份）；④ `CMakePresets.json` 说明已改。MSVC 实编 / ctest 用户定不管（不在 S90 范围）；CI `windows-msvc` 若跑到，
+  `TbbProvider.SingleInstance` 在 Windows 上同样期望 2 份。
+- .2 OpenBSD 7.8 arm64 clang + ports tbb 2022.1：libbitcask.so + 四个 S90 相关测试程序编译，本库零告警（仅 googletest 自身 1 条 `-Wsign-conversion`，S89 起就有），`Tbb*|CApiShutdown` **13/13**。
+
+**Keelson 侧配套（不在本仓，libbitcask 发版后做）**：`bitcask-flags` 换 `prefix`、先编 `runtime`；`bitcask-finish!` 守卫改成必须 NEEDED `libtbb.so.12`、
+自身不定义 TBB 符号、RUNPATH 只许 `$ORIGIN`；`BitcaskNative` 先 `NativeRuntime.ensureLoaded()`；开库前 `bitcask_runtime_configure(HOST)`；
+**krt 从 `ensureLoaded()` 起持 handle、新增 `krt_shutdown()` 最后阻塞 finalize**；关闭顺序：停执行器 → 各引擎 shutdown → `krt_shutdown`；
+单实例守卫扩到 bitcask + imaging 同进程（回滚 static 档期望 2 块）。
 
 ---
 

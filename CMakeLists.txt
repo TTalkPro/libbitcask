@@ -251,39 +251,118 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# oneTBB。两种来源：
+# oneTBB（S90：来源可选，设计见 designs/tbb-provider-design-zh.md §2）。
 #
-# ① 系统/包管理器安装的 TBB（find_package）—— Linux 默认，行为与既往一致。
-# ② third_party/oneTBB 子模块现编（v2022.0.0）—— 两种情况下必须走这条：
-#    - **TSan 构建**：系统 libtbb 未插桩，必须自己带 -fsanitize=thread 编。
-#    - **Windows/MSVC**（S37-4）：Windows 上没有「系统 TBB」这一说；而 vcpkg
-#      的 tbb 端口经 hwloc 依赖拖进 msys2（m4/perl/autotools）工具链，与本项目
-#      「纯 MSVC」的构建约束冲突。oneTBB 自身用 MSVC + CMake 直接可编，
-#      故从子模块现编，vcpkg 只留 zlib。
+#   BITCASK_TBB_PROVIDER = auto | system | bundled | prefix
+#     auto    （缺省）TSan / Windows / macOS ⇒ bundled，其余 ⇒ system（除 macOS 外与 S90 之前相同）。
+#     system  find_package(TBB)，CMake 缺省搜索路径（Linux 发行版 / BSD 的系统包）。
+#     bundled third_party/oneTBB 子模块现编，**恒为静态**，链进 libbitcask 后由本库
+#             自动藏掉它的符号（见 bitcask_shared 处）= 一份私有 TBB，所有权只认
+#             LIBRARY（bitcask_runtime_configure）。两种情况下必须走这条：
+#             - **TSan 构建**：系统 libtbb 未插桩，必须自己带 -fsanitize=thread 编。
+#             - **Windows/MSVC**（S37-4）：Windows 上没有「系统 TBB」这一说；而 vcpkg
+#               的 tbb 端口经 hwloc 依赖拖进 msys2（m4/perl/autotools）工具链，与本项目
+#               「纯 MSVC」的构建约束冲突。oneTBB 自身用 MSVC + CMake 直接可编。
+#             S90 之前 bundled 不设 BUILD_SHARED_LIBS=OFF 时编的是**共享** libtbb.so.12 /
+#             tbb12.dll——与 Keelson 运行时包 / 发行版的同名，同进程只装一份、先装的赢，
+#             用到哪一版全凭运气；故不再出共享版。要自带共享 TBB 用 prefix / system。
+#     prefix  只在 BITCASK_TBB_PREFIX 下找（NO_DEFAULT_PATH），找不到即报错、**绝不退回
+#             系统那份**；产物不带构建期绝对 RPATH，只带 $ORIGIN / @loader_path（宿主
+#             从构建目录直接拷产物也安全）。给 Keelson 链它的共享运行时包用。
+#   上层（add_subdirectory 本项目的超级构建）已定义 TBB::tbb ⇒ 直接用，来源记为 parent，
+#   不再另找一份（另找很可能找到第二份 TBB）。
+#
+#   旧开关 BITCASK_BUNDLED_TBB（S90 前的布尔）：BITCASK_TBB_PROVIDER 为 auto 时照旧生效
+#   （ON ⇒ bundled，OFF ⇒ system）；显式给了 BITCASK_TBB_PROVIDER 则以它为准（旧构建目录
+#   缓存里常留着旧值，矛盾时只告警）。
+#
+#   产出（供下文与 tests/ 用）：
+#     BITCASK_TBB_PROVIDER_EFFECTIVE   bundled / system / prefix / parent
+#     BITCASK_TBB_PRIVATE              ON = 私有静态 TBB（bundled，或找到的 TBB::tbb 是静态库）
+#     BITCASK_TBB_VERSION_STRING       x.y.z（读自 TBB 头）
 # ---------------------------------------------------------------------------
-if(BITCASK_SANITIZE MATCHES "thread")
-    set(_bitcask_bundled_tbb_default ON)
-    set(_bitcask_bundled_tbb_why "TSan 需要插桩版")
-elseif(WIN32)
-    set(_bitcask_bundled_tbb_default ON)
-    set(_bitcask_bundled_tbb_why "Windows 无系统 TBB，且不引 vcpkg tbb→hwloc→msys2")
-else()
-    set(_bitcask_bundled_tbb_default OFF)
-    set(_bitcask_bundled_tbb_why "")
-endif()
-option(BITCASK_BUNDLED_TBB
-    "从 third_party/oneTBB 子模块现编 TBB，而非 find_package"
-    ${_bitcask_bundled_tbb_default})
+set(BITCASK_TBB_PROVIDER "auto" CACHE STRING
+    "oneTBB 来源：auto | system | bundled（静态私有）| prefix（只在 BITCASK_TBB_PREFIX 下找）")
+set_property(CACHE BITCASK_TBB_PROVIDER PROPERTY STRINGS auto system bundled prefix)
+set(BITCASK_TBB_PREFIX "" CACHE PATH
+    "BITCASK_TBB_PROVIDER=prefix 时 oneTBB 的安装前缀（含 lib/cmake/TBB/TBBConfig.cmake）")
+set(BITCASK_TBB_MIN_VERSION "" CACHE STRING
+    "system / prefix 的最低 oneTBB 版本（空 = 不限；本库用到 task_scheduler_handle / finalize）")
 
-if(BITCASK_BUNDLED_TBB)
+set(_bitcask_tbb_why "")
+if(TARGET TBB::tbb)
+    if(NOT BITCASK_TBB_PROVIDER STREQUAL "auto")
+        message(FATAL_ERROR
+            "libbitcask: 上层已定义 TBB::tbb，但 BITCASK_TBB_PROVIDER=${BITCASK_TBB_PROVIDER}。"
+            "超级构建里本库直接用上层那份（来源 parent），不要再指定来源——否则进程里会有两份 TBB。")
+    endif()
+    set(BITCASK_TBB_PROVIDER_EFFECTIVE parent)
+elseif(BITCASK_TBB_PROVIDER STREQUAL "auto")
+    if(DEFINED BITCASK_BUNDLED_TBB)
+        if(BITCASK_BUNDLED_TBB)
+            set(BITCASK_TBB_PROVIDER_EFFECTIVE bundled)
+            set(_bitcask_tbb_why "BITCASK_BUNDLED_TBB=ON（旧开关）")
+        else()
+            set(BITCASK_TBB_PROVIDER_EFFECTIVE system)
+        endif()
+    elseif(BITCASK_SANITIZE MATCHES "thread")
+        set(BITCASK_TBB_PROVIDER_EFFECTIVE bundled)
+        set(_bitcask_tbb_why "TSan 需要插桩版")
+    elseif(WIN32)
+        set(BITCASK_TBB_PROVIDER_EFFECTIVE bundled)
+        set(_bitcask_tbb_why "Windows 无系统 TBB，且不引 vcpkg tbb→hwloc→msys2")
+    elseif(APPLE)
+        # 不去探测 Homebrew 的 TBB：链上它，dylib 里就是 /opt/homebrew/... 的绝对路径，换台机器装不上；
+        # 而且同一份源码的产物会随编译机装没装 TBB 而变。要用共享 TBB 就显式给 system / prefix。
+        set(BITCASK_TBB_PROVIDER_EFFECTIVE bundled)
+        set(_bitcask_tbb_why "macOS 无系统 TBB，缺省自带以便产物能换机器用")
+    else()
+        set(BITCASK_TBB_PROVIDER_EFFECTIVE system)
+    endif()
+elseif(BITCASK_TBB_PROVIDER MATCHES "^(system|bundled|prefix)$")
+    set(BITCASK_TBB_PROVIDER_EFFECTIVE ${BITCASK_TBB_PROVIDER})
+    if(DEFINED BITCASK_BUNDLED_TBB)
+        if((BITCASK_BUNDLED_TBB AND NOT BITCASK_TBB_PROVIDER STREQUAL "bundled") OR
+           (NOT BITCASK_BUNDLED_TBB AND BITCASK_TBB_PROVIDER STREQUAL "bundled"))
+            message(WARNING
+                "libbitcask: 旧开关 BITCASK_BUNDLED_TBB=${BITCASK_BUNDLED_TBB} 与 "
+                "BITCASK_TBB_PROVIDER=${BITCASK_TBB_PROVIDER} 矛盾，以后者为准"
+                "（旧开关多半是构建目录缓存里的旧值；可 -UBITCASK_BUNDLED_TBB 清掉）。")
+        endif()
+    endif()
+    if(BITCASK_TBB_PROVIDER STREQUAL "bundled")
+        set(_bitcask_tbb_why "BITCASK_TBB_PROVIDER=bundled")
+    endif()
+else()
+    message(FATAL_ERROR
+        "libbitcask: BITCASK_TBB_PROVIDER 只认 auto / system / bundled / prefix（收到 ${BITCASK_TBB_PROVIDER}）")
+endif()
+
+if(BITCASK_TBB_PROVIDER_EFFECTIVE STREQUAL "bundled")
     if(NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/oneTBB/CMakeLists.txt")
         message(FATAL_ERROR
-            "third_party/oneTBB 未初始化（本构建需要现编 TBB：${_bitcask_bundled_tbb_why}）。请运行:\n"
+            "third_party/oneTBB 未初始化（本构建需要现编 TBB：${_bitcask_tbb_why}）。请运行:\n"
             "  git submodule update --init third_party/oneTBB")
     endif()
     set(TBB_TEST OFF CACHE BOOL "" FORCE)
     set(TBB_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(TBB_STRICT OFF CACHE BOOL "" FORCE)
+    set(TBBMALLOC_BUILD OFF CACHE BOOL "" FORCE)
+    set(TBBMALLOC_PROXY_BUILD OFF CACHE BOOL "" FORCE)
+    # 不找 hwloc ⇒ 不编 tbbbind（运行期按名字找的可选组件，私有静态 TBB 用不上）。
+    set(TBB_DISABLE_HWLOC_AUTOMATIC_SEARCH ON CACHE BOOL "" FORCE)
+    # oneTBB 自己的 install 规则会装 TBBConfig / 头 / 一份「看起来能单独用」的 libtbb.a，
+    # 误导下游去链第二份。私有副本只在 libbitcask.a 的静态下游需要时由我们装（见安装段）。
+    set(TBB_INSTALL OFF CACHE BOOL "" FORCE)
+    # 恒静态：oneTBB 的 CMakeLists 只在「BUILD_SHARED_LIBS 未定义」时才缺省编共享
+    # （v2022.1.0 第 137 行），这里用普通变量压成 OFF，只作用于这次 add_subdirectory，
+    # 下面立刻还原——不影响本项目其它目标与上层。静态下 oneTBB 自己会关 IPO。
+    if(DEFINED BUILD_SHARED_LIBS)
+        set(_bitcask_saved_bsl "${BUILD_SHARED_LIBS}")
+    else()
+        unset(_bitcask_saved_bsl)
+    endif()
+    set(BUILD_SHARED_LIBS OFF)
     set(_bitcask_saved_cxx_flags "${CMAKE_CXX_FLAGS}")
     if(BITCASK_SANITIZE MATCHES "thread")
         # 只有 TSan 这条需要给 TBB 自身加插桩开关；Windows 那条不加任何东西。
@@ -292,46 +371,96 @@ if(BITCASK_BUNDLED_TBB)
     endif()
     add_subdirectory(third_party/oneTBB EXCLUDE_FROM_ALL)
     set(CMAKE_CXX_FLAGS "${_bitcask_saved_cxx_flags}")
-    # S37-5：oneTBB 把自己的产物放进 <build>/msvc_<ver>_cxx23_64_md_<cfg>/，
-    # 覆盖了上面给 WIN32 设的 CMAKE_RUNTIME_OUTPUT_DIRECTORY。Windows 没有
-    # RPATH，tbb12.dll 不与 exe 同目录就加载不到——**而且失败点在构建期**：
-    # gtest_discover_tests 会运行每个测试 exe 去枚举用例，exe 起不来直接
-    # 让构建失败（报「Error running test executable」，与 DLL 缺失毫无字面关联）。
-    # 逐目标把运行时产物拉回 bin/；per-config 变体一并设，多配置生成器下
-    # 只有它们生效。
-    #
-    # 另一件必须在这里补的事：把 oneTBB 的公开头改标 SYSTEM。
+    if(DEFINED _bitcask_saved_bsl)
+        set(BUILD_SHARED_LIBS "${_bitcask_saved_bsl}")
+    else()
+        unset(BUILD_SHARED_LIBS)
+    endif()
+    # 静态 tbb 要链进 libbitcask.so ⇒ 必须 PIC（全局 CMAKE_POSITION_INDEPENDENT_CODE
+    # 已开，这里对子工程再钉一次，防它自己的作用域改掉）。
+    set_target_properties(tbb PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # GCC 14 -O3 在 oneTBB 自己的源码上报 -Wstringop-overflow 误报（threading_control /
+    # concurrent_monitor 里 unique_ptr<…, cache_aligned_deleter> 析构内联后的原子写，11 条）。
+    # 第三方实现文件、不受 -Werror（TBB_STRICT OFF），只为构建日志干净，仅对 tbb 目标关这一条。
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(tbb PRIVATE -Wno-stringop-overflow)
+    endif()
+    # oneTBB 头在 MSVC 下会 #pragma comment(lib, "tbb12[_debug].lib") 自动链接：我们经
+    # CMake 目标显式链，关掉它（同 Keelson KeelsonRuntime.cmake 的处置）。
+    target_compile_definitions(tbb INTERFACE __TBB_NO_IMPLICIT_LINKAGE=1)
+    # 把 oneTBB 的公开头改标 SYSTEM。
     # 上面 BITCASK_WERROR 处写着「third_party 头已标 SYSTEM，-Werror 不作用于
     # 它们」——对 find_package(TBB) 这条为真（导入目标带 SYSTEM 语义），对
     # add_subdirectory 这条**为假**：源码构建的 tbb 目标只有普通
     # INTERFACE_INCLUDE_DIRECTORIES，于是 oneapi/tbb/*.h 里的 old-style cast 与
-    # 隐式符号转换全算进我们的 -Wold-style-cast / -Wsign-conversion。
-    # 平时只是刷屏，开 BITCASK_WERROR 就直接编不过——而 **FreeBSD / macOS 上
-    # 没有「系统 TBB」这一说，bundled 是唯一可选项**，等于在这些平台上
-    # -Werror 恒定不可用。Windows 与 TSan 构建同理。
-    foreach(_tbb_t tbb tbbmalloc tbbmalloc_proxy)
-        if(TARGET ${_tbb_t})
-            get_target_property(_tbb_inc ${_tbb_t} INTERFACE_INCLUDE_DIRECTORIES)
-            if(_tbb_inc)
-                set_target_properties(${_tbb_t} PROPERTIES
-                    INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_tbb_inc}")
-            endif()
-        endif()
-    endforeach()
-    foreach(_tbb_t tbb tbbmalloc tbbmalloc_proxy)
-        if(TARGET ${_tbb_t})
-            set_target_properties(${_tbb_t} PROPERTIES
-                RUNTIME_OUTPUT_DIRECTORY                "${PROJECT_BINARY_DIR}/bin"
-                RUNTIME_OUTPUT_DIRECTORY_DEBUG          "${PROJECT_BINARY_DIR}/bin"
-                RUNTIME_OUTPUT_DIRECTORY_RELEASE        "${PROJECT_BINARY_DIR}/bin"
-                RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${PROJECT_BINARY_DIR}/bin"
-                RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL     "${PROJECT_BINARY_DIR}/bin")
-        endif()
-    endforeach()
-    message(STATUS "libbitcask: bundled oneTBB from third_party/oneTBB (${_bitcask_bundled_tbb_why})")
-else()
-    find_package(TBB REQUIRED)
+    # 隐式符号转换全算进我们的 -Wold-style-cast / -Wsign-conversion，
+    # 开 BITCASK_WERROR 就直接编不过。
+    get_target_property(_tbb_inc tbb INTERFACE_INCLUDE_DIRECTORIES)
+    if(_tbb_inc)
+        set_target_properties(tbb PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_tbb_inc}")
+    endif()
+    if(NOT TARGET TBB::tbb)
+        add_library(TBB::tbb ALIAS tbb)
+    endif()
+    set(_bitcask_tbb_header "${PROJECT_SOURCE_DIR}/third_party/oneTBB/include/oneapi/tbb/version.h")
+elseif(BITCASK_TBB_PROVIDER_EFFECTIVE STREQUAL "system")
+    find_package(TBB ${BITCASK_TBB_MIN_VERSION} REQUIRED)
+elseif(BITCASK_TBB_PROVIDER_EFFECTIVE STREQUAL "prefix")
+    if(NOT BITCASK_TBB_PREFIX)
+        message(FATAL_ERROR
+            "libbitcask: BITCASK_TBB_PROVIDER=prefix 需要 -DBITCASK_TBB_PREFIX=<oneTBB 安装前缀>")
+    endif()
+    find_package(TBB ${BITCASK_TBB_MIN_VERSION} CONFIG REQUIRED
+        PATHS "${BITCASK_TBB_PREFIX}" NO_DEFAULT_PATH)
 endif()
+if(NOT TARGET TBB::tbb)
+    message(FATAL_ERROR "libbitcask: 没有得到 TBB::tbb 目标（来源 ${BITCASK_TBB_PROVIDER_EFFECTIVE}）")
+endif()
+
+# 是否私有：bundled 恒私有；其余看 TBB::tbb 实际是不是静态库（少见：某些前缀里只装了 .a）。
+get_target_property(_bitcask_tbb_type TBB::tbb TYPE)
+if(BITCASK_TBB_PROVIDER_EFFECTIVE STREQUAL "bundled" OR _bitcask_tbb_type STREQUAL "STATIC_LIBRARY")
+    set(BITCASK_TBB_PRIVATE ON)
+else()
+    set(BITCASK_TBB_PRIVATE OFF)
+endif()
+
+# 版本串：bundled 读子模块的头；其余读 TBB::tbb 的头目录。
+if(NOT _bitcask_tbb_header)
+    get_target_property(_tbb_inc TBB::tbb INTERFACE_INCLUDE_DIRECTORIES)
+    foreach(_d IN LISTS _tbb_inc)
+        if(EXISTS "${_d}/oneapi/tbb/version.h")
+            set(_bitcask_tbb_header "${_d}/oneapi/tbb/version.h")
+            break()
+        endif()
+    endforeach()
+endif()
+set(BITCASK_TBB_VERSION_STRING "unknown")
+if(_bitcask_tbb_header AND EXISTS "${_bitcask_tbb_header}")
+    file(STRINGS "${_bitcask_tbb_header}" _tbb_ver_lines
+        REGEX "^#define TBB_VERSION_(MAJOR|MINOR|PATCH) ")
+    foreach(_l IN LISTS _tbb_ver_lines)
+        if(_l MATCHES "TBB_VERSION_MAJOR ([0-9]+)")
+            set(_tbb_maj ${CMAKE_MATCH_1})
+        elseif(_l MATCHES "TBB_VERSION_MINOR ([0-9]+)")
+            set(_tbb_min ${CMAKE_MATCH_1})
+        elseif(_l MATCHES "TBB_VERSION_PATCH ([0-9]+)")
+            set(_tbb_pat ${CMAKE_MATCH_1})
+        endif()
+    endforeach()
+    if(DEFINED _tbb_maj AND DEFINED _tbb_min)
+        set(BITCASK_TBB_VERSION_STRING "${_tbb_maj}.${_tbb_min}.${_tbb_pat}")
+    endif()
+endif()
+if(BITCASK_TBB_PRIVATE)
+    set(_bitcask_tbb_kind "static, private")
+else()
+    set(_bitcask_tbb_kind "shared")
+endif()
+if(_bitcask_tbb_why)
+    set(_bitcask_tbb_why " — ${_bitcask_tbb_why}")
+endif()
+message(STATUS "libbitcask: oneTBB = ${BITCASK_TBB_PROVIDER_EFFECTIVE} ${BITCASK_TBB_VERSION_STRING} (${_bitcask_tbb_kind})${_bitcask_tbb_why}")
 
 # ---------------------------------------------------------------------------
 # Release 性能选项（-falign-functions=64 + LTO/IPO）。
@@ -633,6 +762,19 @@ target_link_libraries(bitcask_index_authority
     # PRIVATE 即可——索引权威自身的公开头不暴露 TBB。同为「被 /usr/include 掩盖」类。
     PRIVATE bitcask_warnings bitcask_sanitizers TBB::tbb
 )
+# S90：thread_limits.cpp 的 runtime_info() / configure_runtime() 要知道 TBB 的来源与是否私有
+# （私有静态 TBB 下 tbb_owner = HOST 报错，designs/tbb-provider-design-zh.md §4.1）。
+if(BITCASK_TBB_PRIVATE)
+    set(_bitcask_tbb_private_def 1)
+else()
+    set(_bitcask_tbb_private_def 0)
+endif()
+# 只给这一个 TU 加宏 ⇒ 跳过 PCH（clang 对 PCH 与命令行宏不一致较严）。
+set_source_files_properties(src/keydir/thread_limits.cpp PROPERTIES
+    COMPILE_DEFINITIONS
+        "BITCASK_TBB_PRIVATE=${_bitcask_tbb_private_def};BITCASK_TBB_PROVIDER_NAME=\"${BITCASK_TBB_PROVIDER_EFFECTIVE}\""
+    SKIP_PRECOMPILE_HEADERS ON)
+unset(_bitcask_tbb_private_def)
 
 # ---------------------------------------------------------------------------
 # bitcask_docmap — DocMap 宿主服务（ord↔ext/live/meta 身份表 + 组件 ckpt）。
@@ -983,6 +1125,50 @@ set_target_properties(bitcask_shared PROPERTIES
 )
 add_library(Bitcask::shared ALIAS bitcask_shared)
 
+# S90-7：私有静态 TBB（bundled，或找到的 TBB::tbb 是静态库）⇒ 本库自己藏掉它的符号，不靠下游
+# 记得加参数。只留 bitcask_*（C API）；Windows 本来只导出 BITCASK_API，不用改。
+# 共享 TBB（system / prefix / parent）时导出面保持 S90 之前的样子。
+# 下游拿 bitcask_static（.a）链自己的 .so 时，藏符号是下游最终链接那一步的事。
+if(BITCASK_TBB_PRIVATE AND NOT WIN32)
+    if(APPLE)
+        target_link_options(bitcask_shared PRIVATE
+            "LINKER:-exported_symbols_list,${PROJECT_SOURCE_DIR}/cmake/bitcask_shared.exp")
+    else()
+        target_link_options(bitcask_shared PRIVATE
+            "LINKER:--version-script=${PROJECT_SOURCE_DIR}/cmake/bitcask_shared.map"
+            "LINKER:--exclude-libs,ALL")
+        set_property(TARGET bitcask_shared APPEND PROPERTY
+            LINK_DEPENDS "${PROJECT_SOURCE_DIR}/cmake/bitcask_shared.map")
+    endif()
+endif()
+
+# S90-6：prefix / parent（共享 TBB 来自别人给的前缀或上层）⇒ 产物不带构建期绝对 RPATH。
+# CMake 缺省给构建树里的库写指向 TBB 前缀的绝对 RPATH，install 时才换掉；而 Keelson 直接从
+# 构建目录拷产物、不走 install ⇒ 编译机的路径会进发布件。这里构建树即用安装形态：只带
+# $ORIGIN / @loader_path（同目录的 libtbb；不同目录靠宿主按全路径预装，§2.2）。
+# 构建树里的测试要能装上 libbitcask.so 的 DT_NEEDED libtbb：把 TBB 的共享库拷到 libbitcask.so
+# 旁边——恰好就是 Keelson 平铺布局的样子。
+if(BITCASK_TBB_PROVIDER_EFFECTIVE MATCHES "^(prefix|parent)$" AND NOT BITCASK_TBB_PRIVATE)
+    if(APPLE)
+        set(_bitcask_origin "@loader_path")
+    else()
+        set(_bitcask_origin "$ORIGIN")
+    endif()
+    set_target_properties(bitcask_shared PROPERTIES
+        BUILD_WITH_INSTALL_RPATH ON
+        INSTALL_RPATH "${_bitcask_origin}"
+        INSTALL_RPATH_USE_LINK_PATH OFF)
+    if(UNIX)
+        add_custom_command(TARGET bitcask_shared POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:TBB::tbb>"
+                "$<TARGET_FILE_DIR:bitcask_shared>/$<TARGET_SONAME_FILE_NAME:TBB::tbb>"
+            COMMENT "S90-6：把 $<TARGET_SONAME_FILE_NAME:TBB::tbb> 放到 libbitcask 旁（构建树按平铺布局）"
+            VERBATIM)
+    endif()
+    unset(_bitcask_origin)
+endif()
+
 # ---------------------------------------------------------------------------
 # libbitcask.a / bitcask_static.lib — 合并全部第一方归档为单一静态库。
 #
@@ -1057,6 +1243,14 @@ install(TARGETS bitcask_static
 # ZLIB::ZLIB 是外部 imported target，不该也无法由我们安装。
 if(BITCASK_BUNDLED_ZLIB)
     install(TARGETS bitcask_zlib
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
+endif()
+# S90：bundled 的 oneTBB 恒为静态，已整份链进 libbitcask.so / bitcask.dll（藏了符号，运行
+# 时不再需要 tbb12.dll / libtbb.so）。但合并静态库 libbitcask.a 同样不含它，静态链接的
+# 下游还得拿到这一份——与 bitcask_zlib 同理装进 libdir。
+if(BITCASK_TBB_PROVIDER_EFFECTIVE STREQUAL "bundled")
+    install(TARGETS tbb
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     )
 endif()

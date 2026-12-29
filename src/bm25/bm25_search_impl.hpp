@@ -26,6 +26,8 @@
 #include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/parallel_for.h>  // phrase 候选评分并行
 
+#include "bitcask/detail/tbb_isolate.hpp"  // S90-3
+
 #include <functional>
 #include <limits>
 #include <unordered_map>
@@ -730,8 +732,11 @@ inline std::vector<SearchResult> phrase_search_impl(
     // 并行/串行**逐字节同果**（确定性）。
     std::vector<float> cand_scores(n_cand);
     if (n_cand >= kPhraseParallelThreshold) {
-        tbb::parallel_for(std::size_t{0}, n_cand,
-                          [&](std::size_t i) { cand_scores[i] = score_one(i); });
+        // S90-3：在调用方当前 arena 里隔离执行（detail/tbb_isolate.hpp）。
+        ::bitcask::detail::intra_query_parallel([&] {
+            tbb::parallel_for(std::size_t{0}, n_cand,
+                              [&](std::size_t i) { cand_scores[i] = score_one(i); });
+        });
     } else {
         for (std::size_t i = 0; i < n_cand; ++i) cand_scores[i] = score_one(i);
     }

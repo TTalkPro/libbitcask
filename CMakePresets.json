@@ -23,7 +23,8 @@
       "vendor": {
         "note": [
           "无外部包管理器：全部依赖走 third_party 子模块（zlib 与 oneTBB 现编，",
-          "见 CMakeLists 的 BITCASK_BUNDLED_ZLIB / BITCASK_BUNDLED_TBB）。",
+          "见 CMakeLists 的 BITCASK_BUNDLED_ZLIB / BITCASK_TBB_PROVIDER；oneTBB 为 bundled 私有静态副本，",
+          "已链进 bitcask.dll，运行期不需要 tbb12.dll）。",
           "配置前先 git submodule update --init --recursive。",
           "CLion 里在 Settings > Build > Toolchains 选 Visual Studio 工具链、",
           "Architecture=amd64。"

@@ -10,6 +10,8 @@
 
 #include <oneapi/tbb/parallel_for.h>       // S7-6：int8 路径 f32 精排距离批算并行
 
+#include "bitcask/detail/tbb_isolate.hpp"  // S90-3
+
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -1532,10 +1534,13 @@ std::vector<HnswIndex::Hit> HnswIndex::search_filtered(
             // 无共享可变态 → data-race-free；确定性，见 kRerankParallelThreshold）。
             if (found.size() >= kRerankParallelThreshold) {
                 auto* fp = found.data();
-                tbb::parallel_for(std::size_t{0}, found.size(),
-                                  [&, fp](std::size_t i) {
-                                      fp[i].first = dist_id(q, fp[i].second);
-                                  });
+                // S90-3：在调用方当前 arena 里隔离执行（detail/tbb_isolate.hpp）。
+                ::bitcask::detail::intra_query_parallel([&] {
+                    tbb::parallel_for(std::size_t{0}, found.size(),
+                                      [&, fp](std::size_t i) {
+                                          fp[i].first = dist_id(q, fp[i].second);
+                                      });
+                });
             } else {
                 for (auto& [d, id] : found) d = dist_id(q, id);
             }

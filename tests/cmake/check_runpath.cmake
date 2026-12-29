@@ -1,0 +1,25 @@
+# S90-6：prefix / parent 构建下 libbitcask.so 不得带构建期的绝对 RPATH / RUNPATH，只许 $ORIGIN；
+# 且 DT_NEEDED 里有共享的 libtbb（链的是给定前缀 / 上层那份共享 TBB）。
+#   cmake -DREADELF=<readelf> -DLIB=<libbitcask.so> -P check_runpath.cmake
+if(NOT READELF OR NOT LIB)
+  message(FATAL_ERROR "check_runpath：需要 -DREADELF= 与 -DLIB=")
+endif()
+execute_process(COMMAND "${READELF}" -d "${LIB}"
+  OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "readelf 失败（${rc}）：${err}")
+endif()
+string(REGEX MATCHALL "\\((RPATH|RUNPATH)\\)[^\n]*\\[([^]]*)\\]" rp "${out}")
+foreach(entry IN LISTS rp)
+  string(REGEX REPLACE ".*\\[([^]]*)\\].*" "\\1" paths "${entry}")
+  string(REPLACE ":" ";" paths "${paths}")
+  foreach(p IN LISTS paths)
+    if(p AND NOT p STREQUAL "$ORIGIN")
+      message(FATAL_ERROR "libbitcask.so 带了 $ORIGIN 以外的 RPATH/RUNPATH「${p}」（发布件会带上编译机路径）：${entry}")
+    endif()
+  endforeach()
+endforeach()
+if(NOT out MATCHES "\\(NEEDED\\)[^\n]*libtbb[^\n]*\\.so")
+  message(FATAL_ERROR "libbitcask.so 的 DT_NEEDED 里没有共享 libtbb：\n${out}")
+endif()
+message(STATUS "check_runpath：只有 $ORIGIN，NEEDED 含 libtbb（${LIB}）")

@@ -114,6 +114,114 @@ BITCASK_API bitcask_error_t bitcask_set_thread_limits(size_t index_workers,
     });
 }
 
+// S90：TBB 所有权约定 + 运行时信息。
+BITCASK_API void bitcask_runtime_options_init(bitcask_runtime_options_t* opts) {
+    if (!opts) return;
+    std::memset(opts, 0, sizeof(*opts));
+    opts->struct_size = sizeof(bitcask_runtime_options_t);
+    opts->tbb_owner = BITCASK_TBB_OWNER_LIBRARY;
+}
+
+BITCASK_API bitcask_error_t bitcask_runtime_configure(const bitcask_runtime_options_t* opts,
+                                                      bitcask_fault_t* fault) {
+    return guarded(fault, [&]() -> bitcask_error_t {
+    const auto bad = [&](const char* msg) {
+        if (fault) {
+            fault->code = BITCASK_ERR_INVALID_OPTION;
+            fault->errnum = 0;
+            snprintf(fault->detail, BITCASK_DETAIL_MAX, "runtime configure: %s", msg);
+        }
+        return BITCASK_ERR_INVALID_OPTION;
+    };
+    if (!opts) return bad("opts is NULL");
+    constexpr std::size_t kNeed = offsetof(bitcask_runtime_options_t, search_slots) +
+                                  sizeof(opts->search_slots);
+    if (opts->struct_size < kNeed) {
+        return bad("struct_size too small (call bitcask_runtime_options_init first)");
+    }
+    // C 调用方可往枚举字段里放任意 int：按 int 原样读再比（C++ 里直接读越界枚举值是 UB，UBSan 会抓）。
+    static_assert(sizeof(opts->tbb_owner) == sizeof(int));
+    int owner_raw = 0;
+    std::memcpy(&owner_raw, &opts->tbb_owner, sizeof(int));
+    if (owner_raw != BITCASK_TBB_OWNER_LIBRARY && owner_raw != BITCASK_TBB_OWNER_HOST) {
+        return bad("tbb_owner must be BITCASK_TBB_OWNER_LIBRARY or BITCASK_TBB_OWNER_HOST");
+    }
+    bitcask::RuntimeOptions ro;
+    ro.tbb_owner = owner_raw == BITCASK_TBB_OWNER_HOST ? bitcask::TbbOwner::Host
+                                                       : bitcask::TbbOwner::Library;
+    ro.limits = {opts->index_workers, opts->search_slots};
+    switch (bitcask::configure_runtime(ro)) {
+    case bitcask::RuntimeConfigStatus::Ok:
+        return BITCASK_OK;
+    case bitcask::RuntimeConfigStatus::HostNeedsSharedTbb: {
+        const auto info = bitcask::runtime_info();
+        if (fault) {
+            fault->code = BITCASK_ERR_INVALID_OPTION;
+            fault->errnum = 0;
+            snprintf(fault->detail, BITCASK_DETAIL_MAX,
+                     "runtime configure: tbb_owner = HOST, but this libbitcask carries a "
+                     "private static oneTBB (provider %s): the host's limits and finalize "
+                     "cannot reach it; use BITCASK_TBB_OWNER_LIBRARY, or a libbitcask built "
+                     "against a shared oneTBB (provider system / prefix)",
+                     info.tbb_provider);
+        }
+        return BITCASK_ERR_INVALID_OPTION;
+    }
+    case bitcask::RuntimeConfigStatus::Frozen:
+        break;
+    }
+    const auto info = bitcask::runtime_info();
+    if (fault) {
+        fault->code = BITCASK_ERR_INVALID_OPTION;
+        fault->errnum = 0;
+        snprintf(fault->detail, BITCASK_DETAIL_MAX,
+                 "runtime configure: already in effect (tbb_owner=%s, index_workers=%zu, "
+                 "search_slots=%zu; 0 = hardware_concurrency): call "
+                 "bitcask_runtime_configure before the first search-enabled open",
+                 info.tbb_owner == bitcask::TbbOwner::Host ? "HOST" : "LIBRARY",
+                 info.limits.index_workers, info.limits.search_slots);
+    }
+    return BITCASK_ERR_INVALID_OPTION;
+    });
+}
+
+BITCASK_API void bitcask_runtime_info_init(bitcask_runtime_info_t* info) {
+    if (!info) return;
+    std::memset(info, 0, sizeof(*info));
+    info->struct_size = sizeof(bitcask_runtime_info_t);
+}
+
+BITCASK_API bitcask_error_t bitcask_runtime_info(bitcask_runtime_info_t* info) {
+    try {
+    if (!info) return BITCASK_ERR_INVALID_OPTION;
+    constexpr std::size_t kNeed = offsetof(bitcask_runtime_info_t, tbb_provider) +
+                                  sizeof(info->tbb_provider);
+    if (info->struct_size < kNeed) return BITCASK_ERR_INVALID_OPTION;
+    const auto ri = bitcask::runtime_info();
+    bitcask_runtime_info_t r;
+    std::memset(&r, 0, sizeof(r));
+    r.tbb_provider = ri.tbb_provider;
+    r.tbb_private = ri.tbb_private ? 1 : 0;
+    r.tbb_interface_compiled = ri.tbb_interface_compiled;
+    r.tbb_interface_runtime = ri.tbb_interface_runtime;
+    r.tbb_runtime_version = ri.tbb_runtime_version;
+    r.tbb_owner = ri.tbb_owner == bitcask::TbbOwner::Host ? BITCASK_TBB_OWNER_HOST
+                                                          : BITCASK_TBB_OWNER_LIBRARY;
+    r.frozen = ri.frozen ? 1 : 0;
+    r.index_workers = ri.limits.index_workers;
+    r.search_slots = ri.limits.search_slots;
+    const std::size_t n = std::min(info->struct_size, sizeof(r));
+    constexpr std::size_t kHead = sizeof(r.struct_size);
+    if (n > kHead) {
+        std::memcpy(reinterpret_cast<char*>(info) + kHead,
+                    reinterpret_cast<const char*>(&r) + kHead, n - kHead);
+    }
+    return BITCASK_OK;
+    } catch (...) {
+        return BITCASK_ERR_IO;
+    }
+}
+
 // S55：不开库读 meta。
 BITCASK_API void bitcask_meta_info_free(bitcask_meta_info_t* info) {
     if (!info) return;
@@ -241,6 +349,22 @@ BITCASK_API bitcask_error_t bitcask_open_ex2(const char* dirname,
     return guarded(fault, [&]() -> bitcask_error_t {
     if (!out) return BITCASK_ERR_INVALID_OPTION;
     *out = nullptr;
+
+    // S90-5：进程里实际装上的 oneTBB 比编译时的头旧 ⇒ 开库前就拒，不运行到一半崩。
+    if (!bitcask::tbb_runtime_ok()) {
+        if (fault) {
+            const auto info = bitcask::runtime_info();
+            fault->code = BITCASK_ERR_TBB_TOO_OLD;
+            fault->errnum = 0;
+            snprintf(fault->detail, BITCASK_DETAIL_MAX,
+                     "oneTBB in this process (%s, interface %d) is older than the one "
+                     "libbitcask was built with (interface %d): another libtbb was "
+                     "loaded first (preload failed / system copy / host's own)",
+                     info.tbb_runtime_version, info.tbb_interface_runtime,
+                     info.tbb_interface_compiled);
+        }
+        return BITCASK_ERR_TBB_TOO_OLD;
+    }
 
     // 6.6.0：tuning 按 struct_size 读前缀（尾部追加字段不破 ABI）。连首个
     // 字段都没覆盖到 = 没经 init，拒绝而不是按缺省静默吞掉。
@@ -382,14 +506,56 @@ BITCASK_API bitcask_error_t bitcask_open_ex2(const char* dirname,
     });
 }
 
+BITCASK_API void bitcask_shutdown_report_init(bitcask_shutdown_report_t* report) {
+    if (!report) return;
+    std::memset(report, 0, sizeof(*report));
+    report->struct_size = sizeof(bitcask_shutdown_report_t);
+}
+
 BITCASK_API bitcask_error_t bitcask_shutdown(bitcask_fault_t* fault) {
+    return bitcask_shutdown_ex(nullptr, fault);
+}
+
+BITCASK_API bitcask_error_t bitcask_shutdown_ex(bitcask_shutdown_report_t* report,
+                                                bitcask_fault_t* fault) {
     return guarded(fault, [&]() -> bitcask_error_t {
+    // S90：report 按 struct_size 只写调用方认得的前缀（同 compact report）。
+    if (report) {
+        constexpr std::size_t kNeed = offsetof(bitcask_shutdown_report_t, tbb_state) +
+                                      sizeof(report->tbb_state);
+        if (report->struct_size < kNeed) {
+            if (fault) {
+                fault->code = BITCASK_ERR_INVALID_OPTION;
+                fault->errnum = 0;
+                snprintf(fault->detail, BITCASK_DETAIL_MAX,
+                         "shutdown report: struct_size = %zu (call "
+                         "bitcask_shutdown_report_init first)", report->struct_size);
+            }
+            return BITCASK_ERR_INVALID_OPTION;
+        }
+    }
+    bitcask_shutdown_report_t r;
+    std::memset(&r, 0, sizeof(r));
+    const auto emit = [&](bitcask_error_t rc) {
+        if (report) {
+            const std::size_t n = std::min(report->struct_size, sizeof(r));
+            constexpr std::size_t kHead = sizeof(r.struct_size);
+            if (n > kHead) {
+                std::memcpy(reinterpret_cast<char*>(report) + kHead,
+                            reinterpret_cast<const char*>(&r) + kHead, n - kHead);
+            }
+        }
+        return rc;
+    };
+
     // 串行化并发 shutdown。故意泄漏：卸载前的静态析构序与本函数无关。
     static std::mutex* mu = new std::mutex();
     std::lock_guard lk(*mu);
 
     const std::size_t open = c_api_registry().stop_index_pool_if_idle();
     if (open != 0) {
+        r.open_databases = open;
+        r.tbb_state = BITCASK_TBB_NOT_ATTEMPTED;
         if (fault) {
             fault->code = BITCASK_ERR_BUSY;
             fault->errnum = 0;
@@ -397,16 +563,26 @@ BITCASK_API bitcask_error_t bitcask_shutdown(bitcask_fault_t* fault) {
                      "bitcask_shutdown: %zu database(s) still open; "
                      "bitcask_close every handle first", open);
         }
-        return BITCASK_ERR_BUSY;
+        return emit(BITCASK_ERR_BUSY);
     }
+    r.index_pool_joined = 1;
 
     bitcask::search::release_search_arena();
+    r.arenas_released = 1;
+
+    // S90：所有权归宿主 ⇒ 不拿 handle、不 finalize。本库的线程已停、arena 已 terminate，
+    // TBB worker 里不再有本库代码，可以卸载；TBB 的拆除由宿主负责。
+    if (bitcask::tbb_owner() == bitcask::TbbOwner::Host) {
+        r.tbb_state = BITCASK_TBB_HOST_OWNED;
+        return emit(BITCASK_OK);
+    }
 
     // attach：TBB 尚未初始化时不为此去建运行时（finalize 直接成功）。
     // nothrow 版：仍有其它 public 引用（别的线程的 TBB 线程局部状态 / 别的
     // task_arena / 宿主的 handle）时返回 false 而非抛 unsafe_wait。
     oneapi::tbb::task_scheduler_handle handle{oneapi::tbb::attach{}};
     if (!oneapi::tbb::finalize(handle, std::nothrow)) {
+        r.tbb_state = BITCASK_TBB_STILL_REFERENCED;
         if (fault) {
             fault->code = BITCASK_ERR_BUSY;
             fault->errnum = 0;
@@ -414,11 +590,13 @@ BITCASK_API bitcask_error_t bitcask_shutdown(bitcask_fault_t* fault) {
                      "bitcask_shutdown: TBB runtime still referenced (another "
                      "live thread entered a TBB parallel region, or the host "
                      "uses the same TBB); worker threads not joined, do not "
-                     "unload the library");
+                     "unload the library (a host that owns TBB should declare "
+                     "BITCASK_TBB_OWNER_HOST)");
         }
-        return BITCASK_ERR_BUSY;
+        return emit(BITCASK_ERR_BUSY);
     }
-    return BITCASK_OK;
+    r.tbb_state = BITCASK_TBB_FINALIZED;
+    return emit(BITCASK_OK);
     });
 }
 

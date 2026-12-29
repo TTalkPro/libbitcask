@@ -851,6 +851,73 @@ target_link_libraries(bitcask_c_api_shutdown_test PRIVATE
 )
 gtest_discover_tests(bitcask_c_api_shutdown_test ${_bitcask_test_props})
 
+# S90：TBB 所有权约定（LIBRARY / HOST）+ bitcask_runtime_info + bitcask_shutdown_ex。
+# 所有权 / 冻结 / finalize 是进程级状态 ⇒ 靠 gtest_discover_tests 一个用例一个进程。
+# 只走 C API；TBB::tbb 让测试程序扮演「宿主也在用 TBB」（bundled 下是它自己的一份）。
+add_executable(bitcask_tbb_runtime_test tbb_runtime_test.cpp)
+target_link_libraries(bitcask_tbb_runtime_test PRIVATE
+    GTest::gtest_main
+    bitcask_shared
+    TBB::tbb
+    bitcask_warnings
+    bitcask_sanitizers
+)
+gtest_discover_tests(bitcask_tbb_runtime_test ${_bitcask_test_props})
+
+# S90-3 / S90-5：查询内并行不排到被占满的 Search 池后面；TBB 运行时版本比较。
+# C++ 内部接口（search_arena / thread_limits）⇒ 链 bitcask_cask。
+add_executable(bitcask_tbb_isolation_test tbb_isolation_test.cpp)
+target_link_libraries(bitcask_tbb_isolation_test PRIVATE
+    GTest::gtest_main
+    bitcask_cask
+    TBB::tbb
+    bitcask_warnings
+    bitcask_sanitizers
+)
+gtest_discover_tests(bitcask_tbb_isolation_test ${_bitcask_test_props})
+
+# S90：TBB_VERSION=1 数进程里初始化了几份 oneTBB——共享 TBB 恰好 1 份，私有静态 TBB 恰好 2 份
+# （测试程序一份 + libbitcask.so 藏起来的一份）。
+add_executable(bitcask_tbb_single_instance_probe tbb_single_instance_probe.cpp)
+target_link_libraries(bitcask_tbb_single_instance_probe PRIVATE
+    bitcask_shared
+    TBB::tbb
+    bitcask_warnings
+    bitcask_sanitizers
+)
+if(BITCASK_TBB_PRIVATE)
+    set(_bitcask_tbb_copies 2)
+else()
+    set(_bitcask_tbb_copies 1)
+endif()
+add_test(NAME TbbProvider.SingleInstance
+    COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:bitcask_tbb_single_instance_probe>
+            -DEXPECT=${_bitcask_tbb_copies}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_tbb_single_instance.cmake)
+
+# S90-7：私有静态 TBB 时 libbitcask.so / .dylib 只导出 bitcask_*（Windows 本就只导出
+# __declspec(dllexport)，不在此查）。
+if(BITCASK_TBB_PRIVATE AND UNIX AND CMAKE_NM)
+    add_test(NAME TbbProvider.NoTbbExports
+        COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DMACHO=$<BOOL:${APPLE}> -DLIB=$<TARGET_FILE:bitcask_shared>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_no_tbb_exports.cmake)
+endif()
+
+# S90-6：prefix / parent（共享 TBB）时 libbitcask.so 只带 $ORIGIN，NEEDED 里有 libtbb。
+if(BITCASK_TBB_PROVIDER_EFFECTIVE MATCHES "^(prefix|parent)$" AND NOT BITCASK_TBB_PRIVATE
+   AND UNIX AND NOT APPLE AND CMAKE_READELF)
+    add_test(NAME TbbProvider.RunpathOrigin
+        COMMAND ${CMAKE_COMMAND} -DREADELF=${CMAKE_READELF} -DLIB=$<TARGET_FILE:bitcask_shared>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_runpath.cmake)
+endif()
+# 同一件事的 Mach-O 版：LC_RPATH 只许 @loader_path，依赖里有 libtbb 且不是绝对路径。
+if(BITCASK_TBB_PROVIDER_EFFECTIVE MATCHES "^(prefix|parent)$" AND NOT BITCASK_TBB_PRIVATE AND APPLE)
+    find_program(BITCASK_OTOOL otool REQUIRED)
+    add_test(NAME TbbProvider.RunpathOrigin
+        COMMAND ${CMAKE_COMMAND} -DOTOOL=${BITCASK_OTOOL} -DLIB=$<TARGET_FILE:bitcask_shared>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_rpath_macho.cmake)
+endif()
+
 # S80：bitcask_analyze / bitcask_term_stats。只走 C API（链 bitcask_shared）；
 # bitcask_io 只为 support/test_paths.hpp 的 scratch_dir()（.so 不导出 io 符号）。
 add_executable(bitcask_s80_analyze_term_stats_test s80_analyze_term_stats_test.cpp)

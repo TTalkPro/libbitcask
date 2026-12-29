@@ -13,9 +13,9 @@ ICU 的来源（`BITCASK_ICU_PROVIDER`）与索引可复现性的关系见 [`tex
 | C++ 编译器 | GCC 13+ / Clang 17+ / **MSVC 19.4x+（VS 2022 17.6+）** | 需要 C++23 支持 | `gcc` `g++` |
 | CMake | **≥ 3.21** | 构建系统（合并静态库用 `$<TARGET_OBJECTS:>` 取 STATIC 目标对象，该用法自 3.21 起可用）| `cmake` |
 | ZLIB | v1.3.1（Windows 走子模块）| CRC32 / 数据压缩 | Linux/BSD `zlib1g-dev`；Windows 由 `third_party/zlib` 现编 |
-| oneTBB | — | 并发容器；普通构建用系统包 | `libtbb-dev` |
+| oneTBB | 编译时头 ≥ 运行时 | 并发容器与并行段；普通构建用系统包 | `libtbb-dev` |
 
-> 普通构建用系统的 `libtbb`（`find_package(TBB)`）；仅 TSan 构建会改用 `third_party/oneTBB` 源码编译插桩版——系统 libtbb 未插桩，TSan 下会漏报/误报。
+> 普通构建用系统的 `libtbb`（`find_package(TBB)`）；TSan 与 Windows 构建改用 `third_party/oneTBB`（v2022.1.0）源码现编的**私有静态**副本。四种来源与「谁管 TBB」的约定见下文「oneTBB 来源与所有权」。
 
 ## Windows（MSVC）
 
@@ -48,7 +48,7 @@ cmake --build --preset msvc-debug --target check
 [`designs/arm64-simd-design-zh.md`](../designs/arm64-simd-design-zh.md)。
 
 - **依赖**：与 Linux 同——系统 `zlib` 与 oneTBB；Windows 例外（走 submodule 现编）。OpenBSD 用 ports 的
-  `tbb` 系统包（子模块里的 oneTBB v2022.0.0 走 `syscall(SYS_futex)`，OpenBSD 7.5 起禁止该调用）。
+  `tbb` 系统包（子模块里的 oneTBB 走 `syscall(SYS_futex)`，OpenBSD 7.5 起禁止该调用）。
 - **构建选项由目标架构决定**：`CMakeLists.txt` 用 `check_cxx_source_compiles` 判定目标架构（判据与源码宏
   `BITCASK_X86_64` / `BITCASK_AARCH64` 逐字相同，不看 `CMAKE_SYSTEM_PROCESSOR`）。x86 档照旧加
   `-msse4.2 -mpclmul` / `-mavx2` 等；AArch64 档为 `neon`（基线，不加选项）/ `crc`（`-march=armv8-a+crc`）/
@@ -59,6 +59,17 @@ cmake --build --preset msvc-debug --target check
 - **运行时降档**：`BITCASK_SIMD_MAX` 按所在架构解释——x86 认 `scalar|sse42|avx2|avxvnni|avx512|avx512vnni`，
   AArch64 认 `scalar|neon|dotprod`；写错档名（或在 x86 上写 `neon`）直接 abort。两条梯子各自单调，
   跨梯子比较数值没有意义。
+
+### macOS
+
+- 需要 Xcode 命令行工具、CMake、Ninja。zlib 用 SDK 自带的。
+- **oneTBB 与 ICU 缺省都自带**（静态链进 libbitcask.dylib），产物只依赖系统库，可以拷到别的机器用。ICU 子模块约 380 MB，
+  缺省不随 `--recursive` 拉取，首次要单独拉：
+  `git -c submodule.third_party/icu.update=checkout submodule update --init --depth 1 third_party/icu`
+- 只在本机用、想省掉 ICU 的编译：`-DBITCASK_ICU_PROVIDER=system`（自动认 Homebrew 的 `icu4c`）、
+  `-DBITCASK_TBB_PROVIDER=system`。这样编出的 dylib 依赖 Homebrew 的绝对路径，不要分发。
+- **要支持旧系统**：加 `-DCMAKE_OSX_DEPLOYMENT_TARGET=<版本>`（会一并传给 ICU）；不给则最低版本 = 编译机的 SDK 版本。
+- **持久化**：同步用 `F_FULLFSYNC`，每次约 4 ms；全量测试里同步密集的用例因此要两三分钟，把 `TMPDIR` 指到内存盘可大幅缩短。
 
 ## Vendored 依赖（git submodule）
 
@@ -71,7 +82,7 @@ cmake --build --preset msvc-debug --target check
 | `third_party/limonp` | https://github.com/yanyiwu/limonp | cppjieba 的 header-only 依赖 |
 | `third_party/googletest` | https://github.com/google/googletest | 测试（`BUILD_TESTING=ON` 时编） |
 | `third_party/benchmark` | https://github.com/google/benchmark | 微基准（`BITCASK_BUILD_BENCHMARKS=ON` 时编） |
-| `third_party/oneTBB` | https://github.com/uxlfoundation/oneTBB | TSan 插桩版（`BITCASK_SANITIZE=thread` 时编） |
+| `third_party/oneTBB` | https://github.com/uxlfoundation/oneTBB | v2022.1.0；`BITCASK_TBB_PROVIDER=bundled` 时编私有静态副本（TSan / Windows / macOS 缺省） |
 | `third_party/unordered_dense` | https://github.com/martinus/unordered_dense | DocMap live/meta/delta 表使用的稠密哈希容器（header-only INTERFACE 库） |
 
 ## 获取代码与构建
@@ -105,7 +116,7 @@ cmake --build build --target check   # 并行 ctest，-j 照核数
 cmake -S . -B build/asan -DCMAKE_BUILD_TYPE=Debug \
     -DBITCASK_SANITIZE=address,undefined -DBUILD_TESTING=ON
 
-# TSan 构建改用 third_party/oneTBB 源码编译插桩版（系统 libtbb 未插桩）
+# TSan 构建自动改用 third_party/oneTBB 源码编译插桩版（bundled；系统 libtbb 未插桩）
 cmake -S . -B build/tsan -DCMAKE_BUILD_TYPE=Debug \
     -DBITCASK_SANITIZE=thread -DBUILD_TESTING=ON
 ```
@@ -204,6 +215,41 @@ buildtool 完成，**需要 Python 3**，找不到会告警并回落全量数据
 必须重跑 `bitcask_text_encoding_test` 与 `bitcask_analyzer_test`——它们是这份清单
 唯一的守门人。
 
+## oneTBB 来源与所有权（S90）
+
+设计与取舍：[`designs/tbb-provider-design-zh.md`](../designs/tbb-provider-design-zh.md)。
+
+**编译期选来源**（`BITCASK_TBB_PROVIDER`）：
+
+| 来源 | 怎么找 | 形态 | 典型用途 |
+|---|---|---|---|
+| `system` | `find_package(TBB)`（系统 / `CMAKE_PREFIX_PATH`） | 共享（发行版的 libtbb.so.12） | Linux / BSD 缺省 |
+| `bundled` | `third_party/oneTBB` 现编 | **恒为静态**，整份链进 libbitcask.so / bitcask.dll 且**藏符号**（只导出 `bitcask_*`） | TSan、Windows 缺省；想要「自带、不受进程里别的 TBB 干扰」时 |
+| `prefix` | 只在 `BITCASK_TBB_PREFIX` 下找 `TBBConfig.cmake`（`NO_DEFAULT_PATH`，找不到即报错，不会悄悄退到系统那份） | 共享 | 与某个运行时包（如 Keelson runtime）共用同一份 TBB |
+| `parent` | 上层工程 `add_subdirectory(libbitcask)` 前已定义 `TBB::tbb`，自动采用 | 随上层 | 超级构建 |
+
+- `auto`：上层有 `TBB::tbb` → `parent`；否则 TSan / Windows / macOS → `bundled`；其余 → `system`。
+- `prefix` / `parent` 时 libbitcask.so 的 RUNPATH 只有 `$ORIGIN`（macOS `@loader_path`）：发布件不带编译机路径，
+  运行时在 libbitcask.so 同目录找 `libtbb.so.12`；构建树里会把它拷到 libbitcask.so 旁边供测试加载。Windows 无
+  RPATH，`tbb12.dll` 须与 exe 同目录或由宿主先装入。
+- `bundled` 时运行期不再需要 `tbb12.dll` / `libtbb.so`；装出来的 `libbitcask.a` 静态下游另需 `cmake --install`
+  一并装上的 `libtbb.a`。
+- C++ 接口（`include/bitcask/*.hpp`）只经静态库 `libbitcask.a` 使用（libbitcask.so 只导出 C API），头里直接用 oneTBB
+  类型——下游与本库必须编进**同一份** TBB。下游把 `libbitcask.a` + `libtbb.a` 链进自己的 .so 时，要不要藏 TBB 符号是
+  下游最终链接那一步的事（照抄 `cmake/bitcask_shared.map` 的做法即可）。
+- 进程里实际装上的 TBB 比编译时的头旧（预装失败、撞了别人的旧库）时，`bitcask_open*` 直接返回
+  `BITCASK_ERR_TBB_TOO_OLD`，不运行到一半出错。`bitcask_runtime_info()` 报来源、是否私有、编译 / 运行两边版本。
+
+**运行期定所有权**（`bitcask_runtime_configure`，在首个带 search 的 `bitcask_open*` 之前调一次）：
+
+| | 本库建 `global_control`（`search_slots` 非 0 时） | `bitcask_shutdown` 调 `finalize` | 适用 |
+|---|---|---|---|
+| `BITCASK_TBB_OWNER_LIBRARY`（缺省） | 是 | 是（别人仍持 TBB 时返回 BUSY） | 只有本库在用 TBB；或 bundled 私有副本 |
+| `BITCASK_TBB_OWNER_HOST` | 否（总上限归宿主） | 否（宿主最后统一 finalize） | 宿主与本库共用一份共享 TBB 且自己也在用 |
+
+私有静态 TBB（`bundled`，或找到的 TBB 本身是静态库）只认 `LIBRARY`——宿主的上限与 finalize 管不到它；传
+`HOST` 返回 `BITCASK_ERR_INVALID_OPTION`。
+
 ## 主要 CMake 选项
 
 | 选项 | 默认 | 说明 |
@@ -218,7 +264,10 @@ buildtool 完成，**需要 Python 3**，找不到会告警并回落全量数据
 | `BITCASK_ICU_PROVIDER` | `auto`（macOS：`vendored`） | ICU 来源：`auto` / `system` / `vendored`，见上一节 |
 | `BITCASK_ICU_TRIM_DATA` | OFF | vendored ICU 只留归一化与编码转换的数据（约 31 MB → 5.5 MB），见上一节 |
 | `BITCASK_BUNDLED_ZLIB` | Windows ON，其余 OFF | 从 `third_party/zlib` 现编，而非 `find_package(ZLIB)` |
-| `BITCASK_BUNDLED_TBB` | Windows / TSan ON，其余 OFF | 从 `third_party/oneTBB` 现编，而非 `find_package(TBB)` |
+| `BITCASK_TBB_PROVIDER` | `auto` | oneTBB 来源：`auto` / `system` / `bundled` / `prefix`（上层已有 `TBB::tbb` 时自动为 `parent`），见「oneTBB 来源与所有权」 |
+| `BITCASK_TBB_PREFIX` | 空 | `prefix` 模式的 oneTBB 安装前缀（含 `lib/cmake/TBB/TBBConfig.cmake`） |
+| `BITCASK_TBB_MIN_VERSION` | 空 | `find_package(TBB <ver>)` 的最低版本；空 = 不限 |
+| `BITCASK_BUNDLED_TBB` | 未定义 | **旧开关**，只在 `BITCASK_TBB_PROVIDER=auto` 时被采纳（ON = bundled，OFF = system）；与显式来源矛盾时告警、以来源为准 |
 
 版本信息由 `CMakeLists.txt` 的 `project(libbitcask VERSION …)` 单一真源派生：`libbitcask.so` 的 `SOVERSION` = major，`VERSION` = 完整版本，C 端 `bitcask_version_{major,minor,patch,string}()` 同步。当前版本见 [`CHANGELOG.md`](../CHANGELOG.md) 顶部。
 

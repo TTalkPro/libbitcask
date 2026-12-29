@@ -1,0 +1,26 @@
+# S90-6 的 Mach-O 版：prefix / parent 构建下 libbitcask.dylib 的 LC_RPATH 只许 @loader_path，
+# 共享 libtbb 的依赖名不得是构建机上的绝对路径。
+#   cmake -DOTOOL=<otool> -DLIB=<libbitcask.dylib> -P check_rpath_macho.cmake
+if(NOT OTOOL OR NOT LIB)
+  message(FATAL_ERROR "check_rpath_macho：需要 -DOTOOL= 与 -DLIB=")
+endif()
+execute_process(COMMAND "${OTOOL}" -l "${LIB}"
+  OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "otool 失败（${rc}）：${err}")
+endif()
+string(REGEX MATCHALL "cmd LC_RPATH\n[^\n]*\n *path [^\n]*" rps "${out}")
+foreach(r IN LISTS rps)
+  string(REGEX REPLACE ".*\n *path (.*) \\(offset [0-9]+\\)$" "\\1" p "${r}")
+  if(NOT p MATCHES "^@loader_path/?$")
+    message(FATAL_ERROR "libbitcask.dylib 带了 @loader_path 以外的 LC_RPATH「${p}」（发布件会带上编译机路径）")
+  endif()
+endforeach()
+string(REGEX MATCH "\n *name ([^\n]*libtbb[^\n]*\\.dylib)" dep "${out}")
+if(NOT dep)
+  message(FATAL_ERROR "libbitcask.dylib 的依赖里没有共享 libtbb：\n${out}")
+endif()
+if(CMAKE_MATCH_1 MATCHES "^/")
+  message(FATAL_ERROR "libtbb 的依赖名是绝对路径「${CMAKE_MATCH_1}」")
+endif()
+message(STATUS "check_rpath_macho：只有 @loader_path，依赖 ${CMAKE_MATCH_1}（${LIB}）")

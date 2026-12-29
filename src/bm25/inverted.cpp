@@ -12,6 +12,8 @@
 #include <oneapi/tbb/parallel_for.h>       // S7-5：短语候选评分并行
 #include <oneapi/tbb/parallel_reduce.h>
 
+#include "bitcask/detail/tbb_isolate.hpp"  // S90-3
+
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -699,7 +701,8 @@ auto InvertedIndex::search_wildcard(
     // V6.3.1：每 shard 取排序 vocab_ 替代 hash_map 全扫 + sort——读路径吃
     // shared_lock（fast path）零分配，binary search 区间再经 lit + wildcard_match
     // 二次过滤。
-    std::vector<TermPostings> tps = tbb::parallel_reduce(
+    // S90-3：在调用方当前 arena 里隔离执行（detail/tbb_isolate.hpp）。
+    std::vector<TermPostings> tps = ::bitcask::detail::intra_query_parallel([&] { return tbb::parallel_reduce(
         tbb::blocked_range<std::size_t>(0, kShardCount),
         std::vector<TermPostings>{},
         [&](const tbb::blocked_range<std::size_t>& range, std::vector<TermPostings> local) {
@@ -745,7 +748,7 @@ auto InvertedIndex::search_wildcard(
         [](std::vector<TermPostings> a, const std::vector<TermPostings>& b) {
             a.insert(a.end(), b.begin(), b.end());
             return a;
-        });
+        }); });
 
     if (tps.empty()) return {};
 
@@ -849,7 +852,8 @@ auto InvertedIndex::search_fuzzy(
     // matchers[].within 需可变内部态？MyersMatcher 是 per-查询词只读 Peq 表 +
     // 局部 DP——within 为 const 纯计算，跨线程并发安全。
     // V6.3.1：排序 vocab_ 线性扫（编辑距离不保序，不能 binary search）。
-    tps = tbb::parallel_reduce(
+    // S90-3：在调用方当前 arena 里隔离执行（detail/tbb_isolate.hpp）。
+    tps = ::bitcask::detail::intra_query_parallel([&] { return tbb::parallel_reduce(
         tbb::blocked_range<std::size_t>(0, kShardCount),
         std::vector<TermPostings>{},
         [&](const tbb::blocked_range<std::size_t>& range,
@@ -887,7 +891,7 @@ auto InvertedIndex::search_fuzzy(
         [](std::vector<TermPostings> a, const std::vector<TermPostings>& b) {
             a.insert(a.end(), b.begin(), b.end());
             return a;
-        });
+        }); });
     // 评分一致性：score_bow_topk 对 tps 排序不敏感？——与 wildcard 同一前提
     // （tps 集合相同、每 term 恰一份；BM25 贡献按 term 求和，顺序无关）。
 
