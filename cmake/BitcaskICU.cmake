@@ -709,6 +709,18 @@ else()
     if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
         set(_icu_osx_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
     endif()
+    # 目标架构同理：不传的话 ICU 总按编译机的架构编，-DCMAKE_OSX_ARCHITECTURES=x86_64 链接时架构不符。
+    # 一次只编一种：本库按架构选 SIMD 编译单元，编不了 universal，要就各编一份再 lipo 合并。
+    set(_icu_arch_flags "")
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        list(LENGTH CMAKE_OSX_ARCHITECTURES _icu_n_arch)
+        if(_icu_n_arch GREATER 1)
+            message(FATAL_ERROR
+                "不支持一次编多种架构（CMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}）。"
+                "请每种架构各编一份，再用 lipo -create 合并。")
+        endif()
+        set(_icu_arch_flags " -arch ${CMAKE_OSX_ARCHITECTURES}")
+    endif()
     ExternalProject_Add(icu_vendored
         SOURCE_DIR        "${PROJECT_SOURCE_DIR}/third_party/icu"
         CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env ${_icu_filter_env} ${_icu_osx_env}
@@ -717,8 +729,9 @@ else()
                           --enable-static --disable-shared
                           --disable-extras --disable-tests --disable-samples
                           --with-data-packaging=static
-                          "CFLAGS=-fPIC -O2"
-                          "CXXFLAGS=-fPIC -O2 -std=c++17"
+                          "CFLAGS=-fPIC -O2${_icu_arch_flags}"
+                          "CXXFLAGS=-fPIC -O2 -std=c++17${_icu_arch_flags}"
+                          "LDFLAGS=${_icu_arch_flags}"
         BUILD_COMMAND     ${CMAKE_COMMAND} -E env ${_icu_osx_env} ${BITCASK_ICU_MAKE} -j${_icu_jobs}
         INSTALL_COMMAND   ${CMAKE_COMMAND} -E env ${_icu_osx_env} ${BITCASK_ICU_MAKE} install
         BUILD_BYPRODUCTS  "${_icu_uc_lib}" "${_icu_data_lib}"

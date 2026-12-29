@@ -1282,7 +1282,8 @@ install(DIRECTORY include/bitcask
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     FILES_MATCHING PATTERN "*.hpp"
 )
-install(FILES c_api/bitcask_c.h
+# bitcask_c.h 是伞头，包含另外三个，须一起装。
+install(FILES c_api/bitcask_c.h c_api/bitcask_kv.h c_api/bitcask_text.h c_api/bitcask_vec.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 

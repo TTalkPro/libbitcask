@@ -295,7 +295,9 @@ using PosixFile = File;
 // **实测（Windows 10.0.26200）推翻了该前提**——只要所有句柄都带
 // FILE_SHARE_DELETE（本库的 CreateFileW 全部如此）：
 //   - DeleteFile 一个正被映射的文件**成功**，且名字**立刻**从目录消失
-//     （Win10 1709+ 的 POSIX 语义删除），同名可立即重建；
+//     （POSIX 语义删除），同名可立即重建。**较旧的系统会拒绝**（Server 2022
+//     的 CI runner 上实测），由 Cask::drain_retired_files 的重试队列兜住：
+//     映射解除后的下一次排水再删；
 //   - MoveFileEx(..., REPLACE_EXISTING) 覆盖一个正被映射的文件**成功**；
 //   - 上述两种情况下，**已建立的视图完整保持旧内容**（含覆盖后才首次
 //     触碰的页）——与 POSIX unlink-while-mapped 逐条等价。
@@ -495,7 +497,7 @@ void prefetch_range(const void* addr, std::size_t len) noexcept;
 //
 // ⚠️ POSIX 下删除仍被打开的文件是合法的（inode 延迟回收）；**Windows 下
 // 除非所有句柄都以 FILE_SHARE_DELETE 打开，否则报 ERROR_SHARING_VIOLATION，
-// 且被 section 映射持有的文件即便如此也删不掉**（设计稿 C2）。调用方须
+// 较旧的系统上被 section 映射持有的文件即便如此也删不掉**。调用方须
 // 容忍失败——Cask::drain_retired_files 的重试队列即为此存在。
 [[nodiscard]] bool remove_file(const std::string& path) noexcept;
 

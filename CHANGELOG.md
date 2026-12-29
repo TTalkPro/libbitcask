@@ -15,6 +15,27 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ---
 
+## [Unreleased]
+
+> 盘上格式与 C API 不变。C++ 侧 `Cask` 在类尾追加了一个私有成员（既有成员偏移不变，对象只由 `Cask::open` 创建）。
+
+### 修复
+
+- **同进程开多个库时读失败**：自动档的读句柄上限此前是每个库各取 `RLIMIT_NOFILE` 的一半，两个文件多的库就把 fd 用光，
+  之后读取失败、应用自己也开不了文件（macOS 缺省软上限只有 256，最容易碰到）。现在自动档的库**平分**这一半，库开关时重算，
+  先开的库当场让出超额的空闲句柄；读路径开文件撞 `EMFILE` / `ENFILE` 时，先回收本进程各库的空闲句柄再试。
+  只开一个库时上限与此前相同；显式上限 / 不限的语义不变。
+- **安装树缺 C 头文件**：`bitcask_c.h` 包含的 `bitcask_kv.h` / `bitcask_text.h` / `bitcask_vec.h` 没有装，用安装包的 C 程序编不过。
+- **macOS 上按 `CMAKE_OSX_ARCHITECTURES` 交叉编译链接失败**：目标架构没有传给自带的 ICU。一次指定多种架构会直接报错
+  （各编一份再 `lipo -create`）。
+- **Windows：迁移工具在非中文系统上打不开中文目录**（`vec_engine_migrate` / `bitcask_migrate`）：窄命令行参数在系统代码页表示不了时
+  已经变成 `?`，现在改取宽字符命令行。
+- 测试：`FileLifecycle.DeleteWhileMappedKeepsViewContent` 接受 Windows Server 2022 拒绝删除被映射文件的行为，
+  改为验证「在途视图不受影响、映射解除后删得掉」（库的退休队列本就会重试，行为不变）。
+- C 头文件注释：`max_read_handles = 0` 是自动，不是不限。
+
+---
+
 ## [15.4.1] - 2026-12-29（CI 修复：macOS（Apple 芯片）列、工具链与构建期超时）
 
 > **版本语义**：PATCH **15.4.1**。**库代码零改动**——C API 与 C++ 接口零增删改，类布局与盘上格式不变，

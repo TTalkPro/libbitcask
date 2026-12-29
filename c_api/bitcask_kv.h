@@ -148,7 +148,7 @@ typedef struct {
     // --- KV 基础 ---
     int       read_write;        // 0 = 只读，1 = 读写
     uint64_t  max_file_size;     // 单 data file 上限（默认 2 GiB）
-    size_t    max_read_handles;  // read 句柄缓存上限（0 = 不限）
+    size_t    max_read_handles;  // read 句柄缓存上限（0 = 自动，按 RLIMIT_NOFILE 推导、同进程各库平分；SIZE_MAX = 不限）
     int       o_sync;            // 每条写 durable（O_SYNC）
     uint32_t  sync_every_n;      // 每 N 次写 group-commit 一次（0 = 关闭）
     uint32_t  expiry_secs;       // 过期秒数（0 = 禁用）

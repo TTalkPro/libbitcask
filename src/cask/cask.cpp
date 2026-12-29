@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>   // EMFILE / ENFILE
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -334,6 +335,7 @@ Cask::open(std::string_view dirname, const CaskOptions& opts,
         cask->opts_.max_read_handles =
             resolve_read_handle_cap(opts.max_read_handles, nofile);
     }
+    cask->join_read_handle_pool(/*auto_cap=*/opts.max_read_handles == 0);
 
     // 目录不存在就建（mkdir -p 语义）。已存在不报错。
     std::error_code ec;
@@ -870,6 +872,8 @@ void Cask::close() noexcept {
     // S11-W3：置 closed_ 标志（兼作幂等门——二次 close 直接返回）。后续公共方法
     // 入口 is_closed() 检查 → fail-fast 返回错误码而非解引用已释放状态。
     if (closed_.exchange(true)) return;
+    // 先退出进程级句柄登记：返回后别的库不会再来碰本库的读句柄缓存。
+    leave_read_handle_pool();
     // H1：等在途写操作退出（含其 write_mu_ 外的索引提交尾段）再拆资源。
     // 契约上 close 时刻不应有在途写调用（closed_ 注释），此处防御性收敛：
     // 违约时 close 阻塞等待而非 UAF。被队列背压挡住的写者也会收敛——池由
@@ -1394,6 +1398,58 @@ std::expected<void, CaskFault> Cask::close_write_file() {
     return {};
 }
 
+// 见 cask.hpp「进程级读句柄预算」。
+struct Cask::ReadHandlePool {
+    // 每库至少留几个句柄；库多到连这都超预算时，靠撞上限后的回收兜底。
+    static constexpr std::size_t kMinShare = 8;
+
+    struct Member {
+        Cask* cask;
+        bool  auto_cap;
+    };
+    std::mutex          mu;
+    std::vector<Member> members;
+
+    // 前置：持 mu。按当前自动档库数重算各库上限，并立即收掉超额的空闲句柄
+    // （不等它下次开文件——闲置的库可能再也不开）。
+    void rebalance_locked() {
+        const auto n = static_cast<std::size_t>(std::count_if(
+            members.begin(), members.end(),
+            [](const Member& m) { return m.auto_cap; }));
+        if (n == 0) return;
+        std::size_t share = 0;  // 0 = 不必平分，用各库自己解析出的值
+        if (n > 1) {
+            std::size_t nofile = 1024;
+            if (const auto lim = io::max_open_files()) {
+                nofile = static_cast<std::size_t>(*lim);
+            }
+            share = std::max(nofile / 2 / n, kMinShare);
+        }
+        for (const auto& m : members) {
+            if (!m.auto_cap) continue;
+            const std::size_t own = m.cask->opts_.max_read_handles;
+            const std::size_t cap = share == 0 ? own : std::min(own, share);
+            if (m.cask->read_handle_cap_.exchange(
+                    cap, std::memory_order_relaxed) <= cap) {
+                continue;  // 没变小，不用收
+            }
+            std::unique_lock lk(m.cask->read_cache_mu_);
+            m.cask->evict_read_handles_locked();
+        }
+    }
+
+    // 回收全体的空闲句柄：all=false 每库收掉较旧的一半，true 全收。显式上限 /
+    // 不限的库也参与——句柄只是缓存，收掉的代价是再开一次，好过读失败。
+    void reclaim_idle(bool all) {
+        std::lock_guard<std::mutex> g(mu);
+        for (const auto& m : members) {
+            std::unique_lock lk(m.cask->read_cache_mu_);
+            m.cask->evict_idle_down_to_locked(
+                all ? 0 : m.cask->read_files_.size() / 2);
+        }
+    }
+};
+
 // ---- 按 file_id 缓存的 read 句柄 -------------------------------------------
 // get / fold 频繁通过 file_id 拿 DataFile 来 pread。每次都 open 太重，
 // 这里维护一个 unordered_map 做 lazy open；read_cache_mu_ 保护 map 本身，
@@ -1424,25 +1480,67 @@ std::shared_ptr<fileops::DataFile> Cask::read_file(std::uint32_t file_id) {
         }
     }
 
-    std::unique_lock lk(read_cache_mu_);
-    // 双检:释放共享锁到拿独占锁之间可能有人已 open。
-    auto it = read_files_.find(file_id);
-    if (it != read_files_.end()) return it->second.df;
+    const auto path = fileops::mk_data_filename(dirname_, file_id);
+    // fd 用光（EMFILE / ENFILE）时回收空闲句柄再试：先收一半，再不够就全收。
+    constexpr int kMaxAttempts = 3;
+    for (int attempt = 1;; ++attempt) {
+        {
+            std::unique_lock lk(read_cache_mu_);
+            // 双检:没持锁的间隙可能有人已 open。
+            auto it = read_files_.find(file_id);
+            if (it != read_files_.end()) return it->second.df;
 
-    // active writer 也能给自己当 reader 用——pread 不影响 append 写入位置。
-    if (active_data_ && file_id == active_file_id_) {
-        return active_data_;
+            // active writer 也能给自己当 reader 用——pread 不影响 append 写入位置。
+            if (active_data_ && file_id == active_file_id_) {
+                return active_data_;
+            }
+
+            auto df = fileops::DataFile::open(path, fileops::DataFile::Mode::kRead);
+            if (df) {
+                auto sp = std::make_shared<fileops::DataFile>(std::move(*df));
+                read_files_.try_emplace(
+                    file_id, sp,
+                    read_clock_.fetch_add(1, std::memory_order_relaxed));
+                // P9:刚插入的 sp 本地仍持有(use_count==2)→ 淘汰会跳过它(只淘空闲)。
+                evict_read_handles_locked();
+                return sp;
+            }
+            const int e = df.error().errnum;
+            if ((e != EMFILE && e != ENFILE) || attempt == kMaxAttempts) {
+                return nullptr;
+            }
+        }
+        // 必须已放开 read_cache_mu_（锁序：登记表锁 → read_cache_mu_）。
+        read_handle_pool().reclaim_idle(/*all=*/attempt > 1);
     }
+}
 
-    auto path = fileops::mk_data_filename(dirname_, file_id);
-    auto df = fileops::DataFile::open(path, fileops::DataFile::Mode::kRead);
-    if (!df) return nullptr;
-    auto sp = std::make_shared<fileops::DataFile>(std::move(*df));
-    read_files_.try_emplace(
-        file_id, sp, read_clock_.fetch_add(1, std::memory_order_relaxed));
-    // P9:刚插入的 sp 本地仍持有(use_count==2)→ 淘汰会跳过它(只淘空闲)。
-    evict_read_handles_locked();
-    return sp;
+Cask::ReadHandlePool& Cask::read_handle_pool() {
+    // 有意不析构：宿主可能在静态析构期才 close。
+    static auto* pool = new ReadHandlePool;
+    return *pool;
+}
+
+void Cask::join_read_handle_pool(bool auto_cap) {
+    read_handle_cap_.store(opts_.max_read_handles, std::memory_order_relaxed);
+    auto& pool = read_handle_pool();
+    std::lock_guard<std::mutex> g(pool.mu);
+    pool.members.push_back({this, auto_cap});
+    if (auto_cap) pool.rebalance_locked();
+}
+
+void Cask::leave_read_handle_pool() noexcept {
+    // 从未 open 的 Cask 析构也会走到这里：不在表里就什么都不做。
+    auto& pool = read_handle_pool();
+    std::lock_guard<std::mutex> g(pool.mu);
+    const auto it = std::find_if(
+        pool.members.begin(), pool.members.end(),
+        [this](const ReadHandlePool::Member& m) { return m.cask == this; });
+    if (it == pool.members.end()) return;
+    const bool auto_cap = it->auto_cap;
+    pool.members.erase(it);
+    // 剩下的库份额只会变大，不触发淘汰（不分配内存）。
+    if (auto_cap) pool.rebalance_locked();
 }
 
 std::size_t Cask::read_handle_count() const {
@@ -1467,13 +1565,17 @@ std::size_t Cask::resolve_read_handle_cap(std::size_t opt,
     return derived > kAutoReadHandleCeiling ? kAutoReadHandleCeiling : derived;
 }
 
-// P9:read_files_ 超 max_read_handles 时,淘汰 atime 最旧的**空闲**句柄
+// P9:read_files_ 超上限(read_handle_cap_)时,淘汰 atime 最旧的**空闲**句柄
 // (use_count==1:仅 map 持有,无在途读者)。在途句柄(use_count>1)跳过——
 // 其 fd 正被使用,erase 也不能立即释放,留到下次;故 cap 是软上限。
 // 调用方须持 read_cache_mu_ 独占锁。
 void Cask::evict_read_handles_locked() {
-    const std::size_t cap = opts_.max_read_handles;
-    if (cap == 0 || read_files_.size() <= cap) return;
+    const std::size_t cap = read_handle_cap_.load(std::memory_order_relaxed);
+    if (cap != 0) evict_idle_down_to_locked(cap);
+}
+
+void Cask::evict_idle_down_to_locked(std::size_t keep) {
+    if (read_files_.size() <= keep) return;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> idle;  // {atime,file_id}
     idle.reserve(read_files_.size());
     for (auto& [fid, h] : read_files_) {
@@ -1481,7 +1583,7 @@ void Cask::evict_read_handles_locked() {
             idle.emplace_back(h.atime.load(std::memory_order_relaxed), fid);
         }
     }
-    const std::size_t over = read_files_.size() - cap;
+    const std::size_t over = read_files_.size() - keep;
     if (idle.size() <= over) {
         for (auto& [at, fid] : idle) read_files_.erase(fid);  // 全部空闲都淘汰
         return;

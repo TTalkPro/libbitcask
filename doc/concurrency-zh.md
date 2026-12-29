@@ -662,7 +662,7 @@ ord 记账）要求删除必须精确命中特定版本。详见 `src/keydir/key
 
 | 取值                              | 行为 |
 |---|---|
-| `0`（默认）                       | 由 `RLIMIT_NOFILE` 软上限推导安全上限（约一半，下限 64）。详见 `Cask::resolve_read_handle_cap`。 |
+| `0`（默认）                       | 由 `RLIMIT_NOFILE` 软上限推导安全上限（约一半，夹在 [64, 1024]，见 `Cask::resolve_read_handle_cap`）；同进程开了多个自动档的库时**平分**这一半，库开关时重算。 |
 | `kUnlimitedReadHandles`           | 不限（旧默认行为：最大吞吐、无淘汰 churn，caller 自负 fd 预算） |
 | 其它 N                            | 显式上限 |
 
@@ -670,6 +670,10 @@ ord 记账）要求删除必须精确命中特定版本。详见 `src/keydir/key
 的**空闲**句柄（`use_count() == 1`）——在途读者的 `shared_ptr` 引用计数
 让 fd/mmap 随最后引用析构才释放。`cap` 是**软上限**（仅当有空闲句柄可
 淘汰时才收缩；满载时允许超额）。
+
+**fd 用光时**：`read_file` 开文件撞 `EMFILE` / `ENFILE` 会回收本进程所有库的空闲
+句柄再试（先收一半，不够再全收）。登记表 `Cask::ReadHandlePool` 的锁序是
+**登记表锁 → `read_cache_mu_`**，持 `read_cache_mu_` 时不得碰登记表。
 
 ---
 

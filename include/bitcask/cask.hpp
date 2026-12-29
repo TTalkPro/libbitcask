@@ -82,7 +82,8 @@ struct CaskOptions {
     //                            （约一半，**夹在 [64, 1024]**——S33-6 加的绝对
     //                            上限：rlimit 一大时"一半"等于没有上限），开箱即
     //                            防大库无界累积 fd/mmap 撞 `ulimit -n` /
-    //                            `vm.max_map_count`；
+    //                            `vm.max_map_count`。同进程开多个库时，自动档的库
+    //                            平分 RLIMIT_NOFILE 的一半（每库仍不超过 1024）；
     //   kUnlimitedReadHandles → 不限（旧默认行为：最大吞吐、无淘汰 churn，caller 自负 fd 预算）；
     //   其它 N                → 显式上限。
     // 超额时近似 LRU 淘汰**空闲**句柄（在途读者持 shared_ptr 续命，随最后引用析构才释放）。
@@ -2066,6 +2067,21 @@ public:
     [[nodiscard]] std::expected<std::span<const float>, CaskFault>
     prepare_vector(std::span<const float> input,
                    std::vector<float>& norm_buf) const;
+
+    // ---- 进程级读句柄预算（fd 是进程级资源，单库各算各的会合起来撞上限）----
+    //
+    // 登记本进程所有打开的 Cask：自动档的库平分 RLIMIT_NOFILE 的一半；任何库开
+    // 读句柄撞 EMFILE / ENFILE 时，可回收全体的空闲句柄。锁序：登记表锁 →
+    // read_cache_mu_，持 read_cache_mu_ 时不得碰登记表。成员放在类尾，不挪动
+    // 既有成员的偏移。
+    struct ReadHandlePool;
+    static ReadHandlePool& read_handle_pool();
+    void join_read_handle_pool(bool auto_cap);
+    void leave_read_handle_pool() noexcept;
+    // 前置：持 read_cache_mu_ 独占锁。淘汰最旧空闲句柄直到不超过 keep 个。
+    void evict_idle_down_to_locked(std::size_t keep);
+    // 生效中的上限（0 = 不限）；自动档随同进程库数变化。
+    std::atomic<std::size_t> read_handle_cap_{0};
 };
 
 }  // namespace bitcask

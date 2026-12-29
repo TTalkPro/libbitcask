@@ -24,6 +24,9 @@
 #include <sstream>   // S33 hintord 迁移测试
 #include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/resource.h>  // 压低 RLIMIT_NOFILE（读句柄预算用例）
+#endif
 
 namespace {
 
@@ -3306,6 +3309,116 @@ TEST_F(CaskDocValueTest, P9ReadHandleCapEvictsAndRereads) {
     EXPECT_GT((*c2)->read_handle_count(), 4u);
     (*c2)->close();
 }
+
+#if !defined(_WIN32)
+namespace {
+// 作用域内压低 fd 软上限，离开时恢复。
+class ScopedNofile {
+public:
+    explicit ScopedNofile(rlim_t soft) {
+        ok_ = ::getrlimit(RLIMIT_NOFILE, &old_) == 0;
+        rlimit lim = old_;
+        lim.rlim_cur = soft;
+        ok_ = ok_ && ::setrlimit(RLIMIT_NOFILE, &lim) == 0;
+    }
+    ~ScopedNofile() { (void)::setrlimit(RLIMIT_NOFILE, &old_); }
+    ScopedNofile(const ScopedNofile&) = delete;
+    ScopedNofile& operator=(const ScopedNofile&) = delete;
+    [[nodiscard]] bool ok() const { return ok_; }
+
+private:
+    rlimit old_{};
+    bool   ok_ = false;
+};
+
+std::vector<std::byte> nofile_key(int i) {
+    return {std::byte{'k'}, static_cast<std::byte>(i >> 8),
+            static_cast<std::byte>(i & 0xFF)};
+}
+
+// 建一个每条记录各占一个 data 文件的库。
+void make_many_files(const std::filesystem::path& dir, int n) {
+    CaskOptions w;
+    w.read_write = true;
+    w.max_file_size = 64;
+    auto c = Cask::open(dir.string(), w, &test_registry());
+    ASSERT_TRUE(c);
+    const std::vector<std::byte> val(40, std::byte{7});
+    for (int i = 0; i < n; ++i) {
+        ASSERT_TRUE((*c)->put(nofile_key(i), val, 1000));
+    }
+    (*c)->close();
+}
+
+int count_read_failures(Cask& c, int n) {
+    int bad = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!c.get_owned(nofile_key(i))) ++bad;
+    }
+    return bad;
+}
+}  // namespace
+
+// fd 是进程级资源：各库各按「RLIMIT_NOFILE 的一半」缓存，两个库就用光（macOS
+// 缺省软上限只有 256）。自动档须平分，先开的库也要当场让出来；关掉后还回去。
+TEST_F(CaskDocValueTest, ReadHandleBudgetSharedAcrossCasks) {
+    constexpr int kFiles = 200;
+    constexpr int kCasks = 3;
+    for (int m = 0; m < kCasks; ++m) {
+        make_many_files(tmpdir_ / std::to_string(m), kFiles);
+    }
+    ScopedNofile lim(256);
+    ASSERT_TRUE(lim.ok());
+
+    std::vector<std::unique_ptr<Cask>> cs;
+    for (int m = 0; m < kCasks; ++m) {
+        auto c = Cask::open((tmpdir_ / std::to_string(m)).string(), CaskOptions{},
+                            &test_registry());
+        ASSERT_TRUE(c);
+        cs.push_back(std::move(*c));
+        EXPECT_EQ(count_read_failures(*cs.back(), kFiles), 0) << "cask " << m;
+        std::size_t total = 0;
+        for (auto& x : cs) total += x->read_handle_count();
+        EXPECT_LE(total, 128u) << "open casks " << cs.size();
+    }
+    // 留给应用自己的 fd 还在。
+    if (auto* f = std::fopen("/dev/null", "r")) {
+        std::fclose(f);
+    } else {
+        ADD_FAILURE() << "no fd left for the application";
+    }
+    cs[2]->close();
+    cs[1]->close();
+    EXPECT_EQ(count_read_failures(*cs[0], kFiles), 0);
+    EXPECT_GT(cs[0]->read_handle_count(), 64u);  // 份额已还给剩下的库
+}
+
+// 显式「不限」的库把 fd 用光后，自己和别的库都不该读失败：回收空闲句柄重试。
+TEST_F(CaskDocValueTest, ReadHandleReclaimOnFdExhaustion) {
+    constexpr int kFiles = 200;
+    make_many_files(tmpdir_ / "a", kFiles);
+    make_many_files(tmpdir_ / "b", kFiles);
+    ScopedNofile lim(128);
+    ASSERT_TRUE(lim.ok());
+    CaskOptions o;
+    o.max_read_handles = CaskOptions::kUnlimitedReadHandles;
+    auto a = Cask::open((tmpdir_ / "a").string(), o, &test_registry());
+    auto b = Cask::open((tmpdir_ / "b").string(), o, &test_registry());
+    ASSERT_TRUE(a);
+    ASSERT_TRUE(b);
+    std::atomic<int> bad{0};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 4; ++t) {
+        ts.emplace_back([&, t] {
+            for (int r = 0; r < 3; ++r) {
+                bad += count_read_failures(t % 2 ? **a : **b, kFiles);
+            }
+        });
+    }
+    for (auto& t : ts) t.join();
+    EXPECT_EQ(bad.load(), 0);
+}
+#endif  // !_WIN32
 
 // S12-1：read 句柄上限解析（纯函数，确定性）。
 TEST(ReadHandleCap, ResolveSemantics) {

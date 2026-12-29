@@ -725,10 +725,9 @@ bool remove_file(const std::string& path) noexcept {
     auto wp = native_path(path);
     if (!wp) return false;
     // ⚠️ 仍被打开的文件：只有当**所有**持有者都以 FILE_SHARE_DELETE 开档
-    // 时才能删（本后端的 CreateFileW 全部如此），且**被 section 映射持有的
-    // 文件即便如此也删不掉**（设计稿 C2）。调用方须容忍失败——
-    // Cask::drain_retired_files 的重试队列即为此存在；把映射逐出后再删
-    // 是 S37-6 要新增的不变量。
+    // 时才能删（本后端的 CreateFileW 全部如此），且**较旧的系统上被 section
+    // 映射持有的文件即便如此也删不掉**（见 io.hpp MappedFile 头注）。调用方须
+    // 容忍失败——Cask::drain_retired_files 的重试队列即为此存在。
     return ::DeleteFileW(wp->c_str()) != FALSE;
 }
 

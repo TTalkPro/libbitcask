@@ -286,6 +286,9 @@ hnsw ×3 / docmap ckpt / search ckpt / oki run）都走这两条路径
 > | 被映射的文件不能被 `MoveFileEx(REPLACE_EXISTING)` 覆盖 | **假**（前提是目标没有打开的文件句柄）|
 > | 覆盖/删除后旧视图是否仍读旧内容 | **是**，含之后才首次触碰的页 —— 与 POSIX unlink-while-mapped **逐条等价** |
 >
+> **补充（2026-12-29）**：Windows Server 2022（CI runner）上删除被映射的文件**会被拒绝**，第一条只对较新的系统成立；
+> 重试队列兜住这种情况（映射解除后再删），结论不变。
+>
 > 因此：`retire_files`/`drain_retired_files` 的重试队列在 Windows 上**会正常
 > 排空**，本节要求的 `evict_mappings(file_id)` 新不变量、以及与
 > `epoch_reclaim` 的协调，**都不需要做**。本项不是架构改动。

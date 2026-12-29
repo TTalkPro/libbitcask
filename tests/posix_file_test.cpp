@@ -248,9 +248,24 @@ TEST(FileLifecycle, DeleteWhileMappedKeepsViewContent) {
     ASSERT_TRUE(m.valid());
     r->close_quiet();  // 只留映射（Windows 上「仍开着的句柄」才是限制项）
 
-    // 删除一个正被映射的文件必须成功。
-    ASSERT_TRUE(bitcask::io::remove_file(path))
-        << "被映射的文件删不掉 ⇒ merge 退休队列会无限增长";
+    const bool removed = bitcask::io::remove_file(path);
+#if defined(_WIN32)
+    if (!removed) {
+        // 较旧的 Windows 拒绝删除正被映射的文件（CI 的 Server 2022 即是；
+        // 10.0.26200 上能删）。库靠退休队列重试，成立的前提是：拒绝时在途视图
+        // 不受影响，映射一解除就删得掉、同名可重建。
+        EXPECT_TRUE(fs::exists(path));
+        EXPECT_EQ(0, std::memcmp(m.data(), "OLDDATA", 7));
+        m = bitcask::io::MappedFile{};
+        ASSERT_TRUE(bitcask::io::remove_file(path))
+            << "映射解除后仍删不掉 ⇒ merge 退休队列会无限增长";
+        EXPECT_FALSE(fs::exists(path));
+        EXPECT_TRUE(PosixFile::open(path, OpenFlag::kCreate))
+            << "删除后同名新建应立刻成功";
+        return;
+    }
+#endif
+    ASSERT_TRUE(removed) << "被映射的文件删不掉 ⇒ merge 退休队列会无限增长";
     EXPECT_FALSE(fs::exists(path)) << "删除后名字应立刻从目录消失";
 
     // 旧视图仍读到旧内容——在途读者的正确性基础。
