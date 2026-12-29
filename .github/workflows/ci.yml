@@ -15,6 +15,7 @@ concurrency:
 #   · Linux：缺省用系统包。镜像自带 libicu-dev / zlib，**不带 oneTBB** ⇒ 每个 job 装 libtbb-dev。
 #   · Windows / macOS：ICU 走 third_party/icu，而它标了 update = none，checkout 的 submodules: recursive
 #     会静默跳过（打印 Skipping submodule、退出码 0）⇒ 单独拉一步。
+#   · 换编译器时 C 与 C++ 要一起换：测试里有 .c 文件，gcc 13 的 LTO 对象喂给 g++-14 链接会直接报版本不符。
 #   · clang 用 19：Ubuntu 24.04 默认的 18 报 __cpp_concepts = 201907，libstdc++ 因此不提供 std::expected，
 #     全库编不过；19 起才行。
 jobs:
@@ -43,7 +44,8 @@ jobs:
   # ---------------------------------------------------------------------------
   build-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 每个测试程序各做一遍 LTO 链接（ccache 管不到），4 核 runner 上光编译就 20 分钟以上，再加四遍全量 ctest。
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,7 +64,7 @@ jobs:
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=ON \
-            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
         run: cmake --build build -j$(nproc)
@@ -114,7 +116,7 @@ jobs:
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=ON \
-            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build kernel test groups
         run: |
@@ -306,7 +308,7 @@ jobs:
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Debug \
             -DBUILD_TESTING=ON \
-            -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
         run: cmake --build build -j$(nproc)
@@ -339,7 +341,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
             -DBITCASK_WERROR=ON \
-            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build library (first-party warnings = errors)
         run: cmake --build build -j$(nproc) --target bitcask_static bitcask_shared
@@ -474,7 +476,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
             -DBITCASK_BUILD_BENCHMARKS=ON \
-            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build bench
         run: cmake --build build-bench -j$(nproc) --target bitcask_bench
