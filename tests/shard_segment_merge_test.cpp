@@ -39,6 +39,9 @@ bitcask::CaskOptions text_opts() {
     o.enable_search = true;
     bitcask::search::SearchLayerConfig s;
     s.analyzer_config.type = bitcask::text::AnalyzerType::Whitespace;
+    // S92 起 RAM 预算缺省开(16 MiB):本文件验的是 checkpoint 路径的分片段打包(S45-7),
+    // 要求写入期不就地封口 ⇒ 显式关预算(缺省开的语义见 checkpoint_recovery_test SealBudgetTest)。
+    s.seal_ram_budget_bytes = 0;
     o.search_config = s;
     o.sync_every_n = 0;
     return o;

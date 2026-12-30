@@ -39,10 +39,17 @@ struct TextPluginConfig {
     bool                 seal_v2_segments = true;
     // S30-P2:building 段 RAM 预算(字节,近似记账见
     // SealedSegment::approx_ram_bytes)。>0 时 apply 路径超预算**就地封口**
-    // (不等 checkpoint)→ 写入期 RSS ≈ 预算 × (1+builder_threads);
-    // 0(默认)= 关闭,沿用 64K 文档阈值 + ckpt 封口。段数随之增长,
-    // 收敛依赖段 merge(S30-P3)。
-    std::size_t          seal_ram_budget_bytes = 0;
+    // (不等 checkpoint),段数随之增长,收敛依赖段 merge(S30-P3)。
+    // S92:① 预算是**整个插件**(全部分片 building 段合计)的,每段的封口线 =
+    // 预算 / 分片数(S45-4 起每个索引分片一个 building 段;此前按段计,分片数
+    // 多时写入期常驻 ≈ 预算 × 分片数)。② 缺省由 0(关)改为 kDefaultSealRamBudget:
+    // 关掉时 building 段只按 64K 篇 / 自动 ckpt(同样 64K 篇)/ close 封口,
+    // flush_index 只管可见——句柄打开期间新写的每篇文档的倒排一直留在堆上
+    // (下游实测:n-gram 分析、约 300 字节的邮件摘要 5 万篇 ≈ 150 MB,带正文
+    // 时按正文量放大;feedbacks/2026-12-30-building-segment-unbounded-ram.md)。
+    // 0 = 关闭(回到旧行为)。
+    static constexpr std::size_t kDefaultSealRamBudget = std::size_t{16} << 20;
+    std::size_t          seal_ram_budget_bytes = kDefaultSealRamBudget;
     // S30-P3:段合并扇入。checkpoint 静止点触发 tiered merge:① 死点占比
     // ≥1/2 的段(物理回收——mmap 段不可原地压实,merge 是唯一回收路径)
     // ② 同量级(log2 doc_count 层)段数 ≥ fan_in → 合并该层最老 fan_in 个。

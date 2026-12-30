@@ -609,6 +609,9 @@ private:
     void apply_job_impl_in(BuildingSlot& slot, const search::ReduceJob& job,
                            std::string&& doc_text);
     void flush_building_slot(BuildingSlot& slot);
+    // S92:apply 路径的就地封口判据——文档数到 kBuildingFlushDocThreshold,或近似 RAM
+    // 到「预算 / 分片数」(seal_ram_budget_bytes 是全部分片合计的预算)。
+    [[nodiscard]] bool building_needs_seal(const search::SealedSegment& bld) const;
     // S45-7：flush_building 的组合并（若干分片 building 段 → 一个段文件）。
     bool merge_building_slots(const std::vector<BuildingSlot*>& group);
     // S30-P3:checkpoint 静止点的段合并(策略见 text_plugin_config.hpp

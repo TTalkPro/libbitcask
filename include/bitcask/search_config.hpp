@@ -99,10 +99,10 @@ struct SearchLayerConfig {
     std::size_t builder_threads = 0;
 
     // S30-P2:封口段格式(true=v2 mmap,封口即出内存;false=v1 全量驻留回退)
-    // 与 building 段 RAM 预算(>0 超预算就地封口;0=关)。语义详见
-    // text_plugin_config.hpp。
+    // 与 building 段 RAM 预算(全部分片合计;>0 超预算就地封口;0=关;S92 起
+    // 缺省开)。语义详见 text_plugin_config.hpp。
     bool        seal_v2_segments = true;
-    std::size_t seal_ram_budget_bytes = 0;
+    std::size_t seal_ram_budget_bytes = text::TextPluginConfig::kDefaultSealRamBudget;
     std::size_t merge_fan_in = 8;
     bool        mmap_verify_crc = true;
 

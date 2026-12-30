@@ -271,9 +271,18 @@ typedef struct {
            加速；盘上损坏会读出错误数据而不是报错，风险自担）。
        只影响 BM25 段；向量磁盘段（IVF / DiskANN）不受此格控制。 */
     int       segment_verify_crc;
+    /* S92：检索库在建 BM25 段的 RAM 预算（字节，近似记账，全部索引分片合计）。
+       新写的文档先进堆上的在建段，flush_index 只让它可见、不落盘；超过预算就地封口成
+       盘上 mmap 段、交还堆内存。缺省 16 MiB（init 填）；0 = 关闭，回到 15.x 及以前的
+       行为——在建段只在攒满 65536 篇 / 自动 checkpoint / close 时封口，句柄打开期间
+       写入的每篇文档的倒排一直留在堆上。预算越小段越碎（checkpoint 静止点的 tiered
+       merge 收敛），查询要归并的段越多。只对 enable_search 的库生效。
+       调用方按旧头文件编译（struct_size 不覆盖本格）⇒ 取缺省。 */
+    size_t    seal_ram_budget_bytes;
 } bitcask_open_tuning_t;
 
-// 初始化为缺省（struct_size = sizeof(bitcask_open_tuning_t)，segment_verify_crc = 1）
+// 初始化为缺省（struct_size = sizeof(bitcask_open_tuning_t)，segment_verify_crc = 1，
+// seal_ram_budget_bytes = 16 MiB）
 BITCASK_API void bitcask_open_tuning_init(bitcask_open_tuning_t* tuning);
 
 /* ===========================================================================

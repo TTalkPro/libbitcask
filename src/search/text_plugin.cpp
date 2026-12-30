@@ -218,10 +218,8 @@ void TextPlugin::apply_text_in(BuildingSlot& slot, std::string_view key,
         } else if (!displaced.tomb && displaced.seg) {
             (void)displaced.seg->mark_dead(displaced.docid);
         }
-        if (bld->doc_count() >= kBuildingFlushDocThreshold ||
-            (config_.seal_ram_budget_bytes > 0 &&
-             bld->approx_ram_bytes() >= config_.seal_ram_budget_bytes)) {
-            flush_building_slot(slot);  // S30-P2:RAM 预算就地封口
+        if (building_needs_seal(*bld)) {
+            flush_building_slot(slot);  // S30-P2 / S92:RAM 预算就地封口
         }
     } else {
         // 无在建段 / 无可索引词项(向量-only、全停用词):没有 LSN 守卫可查,原文照进 LRU。
@@ -409,10 +407,8 @@ void TextPlugin::apply_job_impl_in(BuildingSlot& slot, const ReduceJob& job,
             } else if (!displaced.tomb && displaced.seg) {
                 (void)displaced.seg->mark_dead(displaced.docid);
             }
-            if (bld->doc_count() >= kBuildingFlushDocThreshold ||
-                (config_.seal_ram_budget_bytes > 0 &&
-                 bld->approx_ram_bytes() >= config_.seal_ram_budget_bytes)) {
-                flush_building_slot(slot);  // S30-P2:RAM 预算就地封口
+            if (building_needs_seal(*bld)) {
+                flush_building_slot(slot);  // S30-P2 / S92:RAM 预算就地封口
             }
         }
     } else {
@@ -2149,6 +2145,18 @@ void TextPlugin::on_merge_commit(const plugin::MergeCommitEvent&) {
     } else {
         compact(kMergeCompactDeadRatio);  // 无宿主（standalone 测试）：直跑
     }
+}
+
+// S92:apply 路径的就地封口判据——文档数到 kBuildingFlushDocThreshold,或近似 RAM
+// 到「预算 / 分片数」(seal_ram_budget_bytes 是全部分片 building 段合计的预算)。
+bool TextPlugin::building_needs_seal(const search::SealedSegment& bld) const {
+    if (bld.doc_count() >= kBuildingFlushDocThreshold) return true;
+    if (config_.seal_ram_budget_bytes == 0) return false;
+    // shard_slots_ 的结构 open 后不变(set_shards 只在 open 调),各分片线程读安全。
+    // 空 = 单分片(building_)。每段至少 1 字节,免得预算小于分片数时退化成「永不封口」。
+    const std::size_t slots = shard_slots_.empty() ? 1 : shard_slots_.size();
+    const std::size_t per_slot = std::max<std::size_t>(1, config_.seal_ram_budget_bytes / slots);
+    return bld.approx_ram_bytes() >= per_slot;
 }
 
 // S27-3 Slice B1：Building 段阈值封口。S27-4 P3 泛化为「槽」:inline 的

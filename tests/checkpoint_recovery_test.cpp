@@ -2,6 +2,7 @@
 
 #include <bitcask/cask.hpp>
 #include <bitcask/index_registry.hpp>
+#include <bitcask/thread_pool.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -701,4 +702,121 @@ TEST_F(CheckpointRecoveryTest, DISABLED_S40KeyRssProbe) {
                  delta / kN);
     (*c)->close();
 #endif
+}
+
+// ---- S92:building 段 RAM 预算缺省开、按插件合计(全部分片)--------------------------
+// 反馈 2026-12-30-building-segment-unbounded-ram:预算缺省 0 时 building 段只按 64K 篇 /
+// 自动 ckpt / close 封口,flush_index 不封口——句柄打开期间新写的每篇倒排一直在堆上;
+// 预算按段计时分片越多常驻越大。判据:flush_index 之后、任何 checkpoint / close 之前,
+// 「未封口篇数 = 写入篇数 − Σ 已封口段 doc_count」受预算约束。
+namespace {
+
+// 白空格分析下文档的 approx_ram_bytes 记账(segment.hpp SealedSegment::add):key + 行摊销
+// + 每个词(词长 + posting 摊销 + 1 个位置 × 4)。kWords 个互不相同、等长的词。
+constexpr int kS92Words = 40;
+std::string s92_text(int i) {
+    std::string t;
+    char w[16];
+    for (int j = 0; j < kS92Words; ++j) {
+        std::snprintf(w, sizeof(w), "%c%c%06d ", 'a' + j % 26, 'a' + j / 26, i);
+        t += w;
+    }
+    return t;
+}
+// 96 / 40 = SealedSegment::kApproxRowBytes / kApproxPostingBytes(私有常量,改了这里同改)。
+constexpr std::size_t s92_doc_approx(std::size_t key_len) {
+    return key_len + 96 + kS92Words * (8 + 40 + 4);
+}
+
+}  // namespace
+
+class SealBudgetTest : public CheckpointRecoveryTest {
+ protected:
+  static CaskOptions whitespace_options() {
+    CaskOptions opts;
+    opts.read_write = true;
+    opts.enable_search = true;
+    SearchLayerConfig cfg;
+    cfg.analyzer_config.type = AnalyzerType::Whitespace;
+    opts.search_config = cfg;
+    return opts;
+  }
+
+  // 写 n 篇、flush_index,返回未封口篇数(不 checkpoint、不 close)。
+  static std::uint64_t write_and_count_unsealed(Cask& c, int n) {
+    for (int i = 0; i < n; ++i) {
+      const std::string text = s92_text(i);
+      bitcask::DocInput doc;
+      doc.text = sv_bytes(text);
+      EXPECT_TRUE(c.put_doc(sv_bytes(key_for(i)), doc, static_cast<std::uint32_t>(i)));
+    }
+    c.flush_index();
+    auto stats = c.segment_stats();
+    EXPECT_TRUE(stats);
+    std::uint64_t sealed = 0;
+    for (const auto& s : *stats) sealed += s.doc_count;
+    return static_cast<std::uint64_t>(n) - sealed;
+  }
+};
+
+TEST_F(SealBudgetTest, S92DefaultBudgetIsOn) {
+  EXPECT_EQ(SearchLayerConfig{}.seal_ram_budget_bytes,
+            bitcask::text::TextPluginConfig::kDefaultSealRamBudget);
+  EXPECT_GT(bitcask::text::TextPluginConfig::kDefaultSealRamBudget, 0u);
+  EXPECT_EQ(SearchLayerConfig{}.text_config().seal_ram_budget_bytes,
+            bitcask::text::TextPluginConfig::kDefaultSealRamBudget);
+}
+
+// 缺省配置下写满约 2.5 倍预算:没有 checkpoint 也必须已经封口,未封口部分 ≤ 预算(+ 每分片一篇)。
+TEST_F(SealBudgetTest, S92DefaultBudgetSealsWithoutCheckpoint) {
+  const auto opts = whitespace_options();
+  const std::size_t budget = opts.search_config->seal_ram_budget_bytes;
+  const std::size_t d = s92_doc_approx(key_for(0).size());
+  const int n = static_cast<int>(budget * 5 / 2 / d);
+  ASSERT_LT(n, 65536) << "要让判据只来自 RAM 预算,不来自 64K 篇阈值";
+  auto c = Cask::open(tmpdir_.string(), opts, &test_registry());
+  ASSERT_TRUE(c) << c.error().detail;
+  const unsigned shards = test_registry().index_pool()->shard_count();
+  const std::uint64_t unsealed = write_and_count_unsealed(**c, n);
+  EXPECT_LE(unsealed * d, budget + shards * d)
+      << "n=" << n << " unsealed=" << unsealed << " shards=" << shards;
+  EXPECT_LT(unsealed, static_cast<std::uint64_t>(n));
+  auto r = (*c)->search_text("aa000017", 10);  // 封口段照样可搜
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->hits.size(), 1u);
+  (*c)->close();
+}
+
+// 预算是全部分片合计的:每段封口线 = 预算 / 分片数(此前按段计 ⇒ 常驻 ≈ 预算 × 分片数)。
+TEST_F(SealBudgetTest, S92BudgetSpansAllShards) {
+  auto opts = whitespace_options();
+  constexpr std::size_t kBudget = 256u << 10;
+  opts.search_config->seal_ram_budget_bytes = kBudget;
+  const std::size_t d = s92_doc_approx(key_for(0).size());
+  auto c = Cask::open(tmpdir_.string(), opts, &test_registry());
+  ASSERT_TRUE(c) << c.error().detail;
+  const unsigned shards = test_registry().index_pool()->shard_count();
+  if (shards < 2) {
+    std::fprintf(stderr, "[s92] 单分片环境:本条只验预算上界,不区分按段 / 按插件计\n");
+  }
+  const std::uint64_t unsealed = write_and_count_unsealed(**c, 4000);
+  EXPECT_LE(unsealed * d, kBudget + shards * d)
+      << "unsealed=" << unsealed << " shards=" << shards << " d=" << d;
+  (*c)->close();
+}
+
+// 0 = 关:回到旧行为(64K 篇以内只有 checkpoint / close 才封口)。
+TEST_F(SealBudgetTest, S92ZeroBudgetDisables) {
+  auto opts = whitespace_options();
+  opts.search_config->seal_ram_budget_bytes = 0;
+  auto c = Cask::open(tmpdir_.string(), opts, &test_registry());
+  ASSERT_TRUE(c) << c.error().detail;
+  EXPECT_EQ(write_and_count_unsealed(**c, 3000), 3000u);
+  ASSERT_TRUE((*c)->checkpoint());
+  auto stats = (*c)->segment_stats();
+  ASSERT_TRUE(stats);
+  std::uint64_t sealed = 0;
+  for (const auto& s : *stats) sealed += s.doc_count;
+  EXPECT_EQ(sealed, 3000u) << "checkpoint 照旧全量封口";
+  (*c)->close();
 }

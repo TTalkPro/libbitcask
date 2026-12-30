@@ -90,6 +90,7 @@ BITCASK_API void bitcask_open_tuning_init(bitcask_open_tuning_t* tuning) {
     const search::SearchLayerConfig d{};
     tuning->struct_size        = sizeof(bitcask_open_tuning_t);
     tuning->segment_verify_crc = d.mmap_verify_crc ? 1 : 0;
+    tuning->seal_ram_budget_bytes = d.seal_ram_budget_bytes;  // S92
 }
 
 BITCASK_API bitcask_error_t bitcask_set_thread_limits(size_t index_workers,
@@ -369,6 +370,7 @@ BITCASK_API bitcask_error_t bitcask_open_ex2(const char* dirname,
     // 6.6.0：tuning 按 struct_size 读前缀（尾部追加字段不破 ABI）。连首个
     // 字段都没覆盖到 = 没经 init，拒绝而不是按缺省静默吞掉。
     bool segment_verify_crc = search::SearchLayerConfig{}.mmap_verify_crc;
+    std::size_t seal_ram_budget = search::SearchLayerConfig{}.seal_ram_budget_bytes;  // S92
     if (tuning) {
         constexpr std::size_t kNeed =
             offsetof(bitcask_open_tuning_t, segment_verify_crc) +
@@ -385,6 +387,11 @@ BITCASK_API bitcask_error_t bitcask_open_ex2(const char* dirname,
             return BITCASK_ERR_INVALID_OPTION;
         }
         segment_verify_crc = tuning->segment_verify_crc != 0;
+        // S92：尾部追加的格——旧调用方的 struct_size 不覆盖它 ⇒ 保持缺省。
+        if (tuning->struct_size >= offsetof(bitcask_open_tuning_t, seal_ram_budget_bytes) +
+                                       sizeof(tuning->seal_ram_budget_bytes)) {
+            seal_ram_budget = tuning->seal_ram_budget_bytes;
+        }
     }
 
     bitcask::CaskOptions cpp_opts;
@@ -470,6 +477,7 @@ BITCASK_API bitcask_error_t bitcask_open_ex2(const char* dirname,
                 }
             }
             search_cfg.mmap_verify_crc = segment_verify_crc;  // 6.6.0
+            search_cfg.seal_ram_budget_bytes = seal_ram_budget;  // S92
             cpp_opts.search_config = search_cfg;
             cpp_opts.enable_search = true;
             // 同义词词典：open 时一次性加载（不可变、并发安全）。文件无法打开 →

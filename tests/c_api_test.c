@@ -59,6 +59,9 @@ static const char* const kAllTestDirs[] = {
     TDIR("status"),
     TDIR("statusex"),
     TDIR("tuning"),
+    TDIR("seal_old"),
+    TDIR("seal_small"),
+    TDIR("seal_off"),
     TDIR("txn"),
     TDIR("condbatch"),
     TDIR("veng"),
@@ -2007,6 +2010,114 @@ static int test_thread_limits_and_tuning(void) {
     return 0;
 }
 
+/* S92（反馈 2026-12-30-building-segment-unbounded-ram）：tuning 尾部追加的
+ * seal_ram_budget_bytes。在建 BM25 段超预算就地封口成 seg-N.seg，不等 checkpoint /
+ * close；0 = 关（旧行为）。判据：flush_index 之后、close 之前 bm25_segments/ 下有没有
+ * .seg 文件（只在 POSIX 上数目录；Windows 只验缺省值与旧 struct_size）。 */
+#if !defined(_WIN32)
+#  include <dirent.h>
+static int sb_count_segments(const char* dir) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/bm25_segments", dir);
+    DIR* d = opendir(path);
+    if (d == NULL) return 0;
+    int n = 0;
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        const size_t len = strlen(e->d_name);
+        if (len > 4 && strcmp(e->d_name + len - 4, ".seg") == 0) ++n;
+    }
+    closedir(d);
+    return n;
+}
+#endif
+
+static int sb_write_docs(bitcask_t* cask, int n) {
+    bitcask_fault_t fault;
+    char kbuf[32];
+    char tbuf[96];
+    for (int i = 0; i < n; i++) {
+        const int klen = snprintf(kbuf, sizeof(kbuf), "sb_%05d", i);
+        snprintf(tbuf, sizeof(tbuf), "budget seal w%05d x%05d y%05d z%05d", i, i, i, i);
+        bitcask_doc_input_t doc;
+        memset(&doc, 0, sizeof(doc));
+        doc.text.data = tbuf;
+        doc.text.size = strlen(tbuf);
+        bitcask_slice_t key = {kbuf, (size_t)klen};
+        if (bitcask_put_doc(cask, key, &doc, 0, &fault) != BITCASK_OK) return 1;
+    }
+    bitcask_flush_index(cask);
+    return 0;
+}
+
+#define SB_CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "FAIL test_open_tuning_seal_budget: line %d: %s\n", __LINE__, #cond); \
+    return 1; } } while (0)
+
+static int test_open_tuning_seal_budget(void) {
+    bitcask_fault_t fault;
+    bitcask_t* cask = NULL;
+    bitcask_open_tuning_t tuning;
+    bitcask_open_tuning_init(&tuning);
+    SB_CHECK(tuning.seal_ram_budget_bytes == ((size_t)16 << 20));
+
+    bitcask_options_t opts;
+    bitcask_options_init(&opts);
+    opts.read_write = 1;
+    opts.enable_search = 1;
+    opts.analyzer_type = BITCASK_ANALYZER_WHITESPACE;
+
+    /* ① 旧调用方：struct_size 只覆盖到 segment_verify_crc ⇒ 照开、取缺省。 */
+    rmrf(TDIR("seal_old"));
+    {
+        bitcask_open_tuning_t old = tuning;
+        old.struct_size = offsetof(bitcask_open_tuning_t, segment_verify_crc) +
+                          sizeof(old.segment_verify_crc);
+        old.seal_ram_budget_bytes = 1;  /* 不在前缀里：必须被忽略 */
+        SB_CHECK(bitcask_open_ex2(TDIR("seal_old"), &opts, NULL, &old, &cask, &fault) ==
+                 BITCASK_OK);
+        SB_CHECK(sb_write_docs(cask, 200) == 0);
+#if !defined(_WIN32)
+        SB_CHECK(sb_count_segments(TDIR("seal_old")) == 0);  /* 缺省 16 MiB 远没到 */
+#endif
+        bitcask_close(cask);
+    }
+    rmrf(TDIR("seal_old"));
+
+    /* ② 小预算：没 checkpoint、没 close 就已封口；数据照样可搜。 */
+    rmrf(TDIR("seal_small"));
+    tuning.seal_ram_budget_bytes = 8 << 10;
+    SB_CHECK(bitcask_open_ex2(TDIR("seal_small"), &opts, NULL, &tuning, &cask, &fault) ==
+             BITCASK_OK);
+    SB_CHECK(sb_write_docs(cask, 400) == 0);
+#if !defined(_WIN32)
+    SB_CHECK(sb_count_segments(TDIR("seal_small")) > 0);
+#endif
+    {
+        bitcask_search_result_t* r = NULL;
+        SB_CHECK(bitcask_search_text(cask, "budget", 1000, &r, &fault) == BITCASK_OK);
+        SB_CHECK(r != NULL && r->count == 400);
+        bitcask_search_result_free(r);
+    }
+    bitcask_close(cask);
+    rmrf(TDIR("seal_small"));
+
+    /* ③ 0 = 关：close 之前没有段文件（旧行为）。 */
+    rmrf(TDIR("seal_off"));
+    tuning.seal_ram_budget_bytes = 0;
+    SB_CHECK(bitcask_open_ex2(TDIR("seal_off"), &opts, NULL, &tuning, &cask, &fault) ==
+             BITCASK_OK);
+    SB_CHECK(sb_write_docs(cask, 400) == 0);
+#if !defined(_WIN32)
+    SB_CHECK(sb_count_segments(TDIR("seal_off")) == 0);
+#endif
+    bitcask_close(cask);
+    rmrf(TDIR("seal_off"));
+
+    printf("PASS test_open_tuning_seal_budget\n");
+    return 0;
+}
+
 /* 下游反馈 2026-10-06：其余文本检索的 *_filtered（补取到 k）+ 迭代器
  * *_start_ex / *_next_ex（want_meta + filter）。200 篇全含 "apple pie"，
  * key 末位为 '0' 的 20 篇 tag=keep。改前严 filter 只多取 64 个候选，K=10
@@ -3730,6 +3841,7 @@ int main(void) {
     int failures = 0;
     failures += test_version();
     failures += test_thread_limits_and_tuning();  /* 须先于其它 search 用例（见用例注释） */
+    failures += test_open_tuning_seal_budget();
     failures += test_kv_basic();
     failures += test_status_and_merge();
     failures += test_iteration();
