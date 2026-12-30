@@ -608,6 +608,95 @@ std::expected<void, CaskFault> Cask::load_authority_from_disk() {
     // 重放要拿 OKI 做 key + LSN 裁决。
     finish_oki_recovery(snap_loaded, recovery->snap_next_ord);
     if (!search_on) return {};
+    return replay_search_from_data(*entries, *recovery, /*shared_dir=*/false,
+                                   /*scan=*/nullptr);
+}
+
+std::expected<void, CaskFault> Cask::load_search_for_shared_authority() {
+    // merge_only 旁车不拥有索引（S58）：只要一条车道，不装载。
+    if (opts_.merge_only) {
+        register_index_lane();
+        return {};
+    }
+    // 本次打开若回收了陈旧写锁，证据已由共享权威的创建者处理不到——取走，别留给本
+    // 线程下一次打开别的库。
+    (void)detail::take_stale_writer_evidence();
+    // 权威可能由 merge_only 旁车创建（没有折叠 data，next_ord 还是 0）。登记车道前先
+    // 建好：否则之后的受控重建会把 next_ord 推过一段没人完成的 LSN，读屏障挂住。
+    if (opts_.read_write) {
+        (void)ensure_oki_for_write();
+    } else if (!authority_->state().point_query_enabled()) {
+        (void)run_controlled_rebuild(/*wait=*/true, /*force=*/false);
+    }
+    // 顺序：① 装 checkpoint 并打开插件；② 登记车道，此后的写入实时送达；③ 列目录、
+    // 从 data 重放。登记前已写的都在 data 里，之后的走车道，两者重叠由 key+LSN 判重。
+    // 全程不让同进程的合并删旧文件，须先于 ①：否则装载的是合并前的 checkpoint，而合并
+    // 随后把墓碑连同旧文件一起删掉，checkpoint 里那篇已删除的文档就没有东西来抵消。
+    const std::shared_lock keep_files(authority_->unlink_mutex());
+    auto recovery = load_recovery_snapshots();
+    if (!recovery) return std::unexpected(recovery.error());
+    register_index_lane();
+    // 登记前已分配、还在途的写入可能尚未落到 data / 主键索引：等同目录的车道都完成到
+    // 起始 LSN，之后的扫描就能看全。轮询、不持登记表的锁；有界（写线程可能已死）。
+    if (index_lane_) {
+        const std::uint64_t base = index_pool_->coverage(index_lane_);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        for (;;) {
+            bool settled = true;
+            authority_->index_lanes().for_each([&](IndexLane* l) {
+                if (l != index_lane_ && index_pool_->coverage(l) < base) settled = false;
+            });
+            if (settled) break;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                log_warn("open: in-flight writes of another handle did not settle "
+                         "within 30s; some may be missing from this handle's search");
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+    // 别的进程的旁车合并仍可能删旧文件（活记录已搬进新文件）：跳过它、扫完其余的，再列
+    // 一次目录补扫新出现或变大的文件。每趟只剩合并新产出的部分，很快收敛。
+    constexpr int kMaxRescans = 100;
+    SharedDirScan scan;
+    for (int i = 0;; ++i) {
+        auto entries = fileops::scan_dir(dirname_);
+        if (!entries) {
+            return std::unexpected(io_fault(entries.error().errnum, dirname_));
+        }
+        scan.vanished = false;
+        if (auto r = replay_search_from_data(*entries, *recovery,
+                                             /*shared_dir=*/true, &scan); !r) {
+            return r;
+        }
+        if (!scan.vanished) return {};
+        if (i >= kMaxRescans) {
+            return std::unexpected(err(CaskError::kIo,
+                "open: data files kept disappearing while loading the search index"));
+        }
+    }
+}
+
+std::expected<void, CaskFault> Cask::replay_search_from_data(
+    const std::vector<fileops::DataFileEntry>& entries,
+    const RecoverySnapshots& recovery, bool shared_dir, SharedDirScan* scan) {
+    const bool snap_loaded = recovery.snap_loaded;
+    auto wm_of = [&](std::uint32_t fid) -> std::uint64_t {
+        for (auto& [id, off] : recovery.snap_wms) {
+            if (id == fid) return off;
+        }
+        return 0;
+    };
+    // 可能正被追加的文件：写锁里记的活跃文件与 id 最大的那个。其末尾读不出记录不是
+    // 损坏，读到为止（没写完的记录随后经车道送达）。
+    std::uint32_t live_active = 0;
+    std::uint32_t max_id = 0;
+    if (shared_dir) {
+        live_active = detail::peek_live_writer_active(dirname_).value_or(0);
+        for (const auto& e : entries) {
+            max_id = std::max(max_id, static_cast<std::uint32_t>(e.tstamp));
+        }
+    }
 
     // pass 2（S45-5）：search 恢复重放。按文件序 fold，任务经与在线写相同的
     // 分片执行器应用（同 key 按 fold 序串行、不同 key 并行 prepare+apply，
@@ -615,12 +704,14 @@ std::expected<void, CaskFault> Cask::load_authority_from_disk() {
     // 当前版本由 docmap / 倒排 / 向量各自的 key+LSN 守卫判重（重叠区与乱序
     // 完成皆幂等）。起点：replay_floor 之下的记录必已在各组件 ckpt 里，直接
     // 跳过（S45 之前每次重开都全量重新分词）。
-    const std::uint64_t replay_floor = search_on ? recovery->replay_floor : 0;
+    const std::uint64_t replay_floor = recovery.replay_floor;
+    // 重放用自己的分发器：shared_dir 时在线车道（dispatcher_）已在并行接收写入。
+    IndexDispatcher replay;
     IndexPool* rpool = nullptr;
     IndexLane* replay_lane = nullptr;
-    if (search_on) {
-        dispatcher_.set_plugins(plugins_);
-        dispatcher_.docmap = docmap_.get();
+    {
+        replay.set_plugins(plugins_);
+        replay.docmap = docmap_.get();
         // S45：规则 R（严格版）——本 pass 在 finish_oki_recovery 之后执行，
         // OKI 已补齐 tail，是**终态**：只有「OKI 命中、非墓碑、LSN 恰好相等」
         // 的版本才是当前版本，其余（已删除 / 已被覆盖 / OKI 不认的）一律丢弃
@@ -631,7 +722,7 @@ std::expected<void, CaskFault> Cask::load_authority_from_disk() {
         // 状态正确、LSN 偏旧），按旧规则会把中间版本放进来变成死节点，向量
         // 定位表快照又不存墓碑，下一次重开再插一遍。
         // OKI 不可判定（重建失败降级）时放行，退由各结构的 key+LSN 守卫兜底。
-        dispatcher_.is_current = [this](std::string_view k, std::uint64_t o) {
+        replay.is_current = [this](std::string_view k, std::uint64_t o) {
             if (!index_arbitration_.load(std::memory_order_relaxed) || !authority_) {
                 return true;
             }
@@ -640,15 +731,15 @@ std::expected<void, CaskFault> Cask::load_authority_from_disk() {
             if (r.status == LS::kUnavailable) return true;
             return r.status == LS::kHit && !r.tomb && r.ord == o;
         };
-        dispatcher_.on_error = [this] { on_index_worker_error(); };
+        replay.on_error = [this] { on_index_worker_error(); };
         if (registry_) {
             rpool = registry_->index_pool();
             LaneCallbacks cb;
-            cb.shard_apply = [this](IndexTask& t, unsigned sh) {
-                return dispatcher_.shard_apply(t, sh);
+            cb.shard_apply = [&replay](IndexTask& t, unsigned sh) {
+                return replay.shard_apply(t, sh);
             };
-            if (dispatcher_.has_serial()) {
-                cb.serial_apply = [this](IndexTask& t) { dispatcher_.serial_apply(t); };
+            if (replay.has_serial()) {
+                cb.serial_apply = [&replay](IndexTask& t) { replay.serial_apply(t); };
             }
             cb.on_error = [this] { on_index_worker_error(); };
             replay_lane = rpool->register_lib(std::move(cb), 0);
@@ -676,9 +767,9 @@ std::expected<void, CaskFault> Cask::load_authority_from_disk() {
         }
         // 无共享池（理论不可达：search 模式 open 强制 registry）：调用线程直跑。
         try {
-            if (dispatcher_.shard_apply(t, index_shard_of(t.key())) ==
+            if (replay.shard_apply(t, index_shard_of(t.key())) ==
                 ApplyResult::kForwardSerial) {
-                dispatcher_.serial_apply(t);
+                replay.serial_apply(t);
             }
         } catch (...) {
             on_index_worker_error();
@@ -691,12 +782,25 @@ std::expected<void, CaskFault> Cask::load_authority_from_disk() {
     // 窗口：intern 只 fflush 未 fsync，schema 尾条映射可能晚于数据丢失）。
     // 跳过该字段（与"丢弃"同级的降级）+ 循环后聚合告警，可观测不刷屏。
     std::size_t dangling_field_ids = 0;
-    for (const auto& e : *entries) {
+    for (const auto& e : entries) {
         auto df = fileops::DataFile::open(e.data_path,
                                            fileops::DataFile::Mode::kRead,
                                            /*sync*/ false, /*mmap_enabled*/ false);
         if (!df) {
+            std::error_code ec;
+            if (scan && !fs::exists(bitcask::detail::from_utf8(e.data_path), ec) && !ec) {
+                scan->vanished = true;
+                continue;
+            }
             return std::unexpected(io_fault(df.error().errnum, e.data_path));
+        }
+        if (scan) {
+            const auto [it, first] = scan->done.try_emplace(
+                static_cast<std::uint32_t>(e.tstamp), df->size());
+            if (!first) {
+                if (it->second == df->size()) continue;
+                it->second = df->size();
+            }
         }
         auto apply_rec = [&](const codec::DataRecordView& view,
                              std::uint64_t offset, std::uint32_t total_size) {
@@ -705,7 +809,7 @@ std::expected<void, CaskFault> Cask::load_authority_from_disk() {
                     // on_delete 按 ord 判重）。同 key 与其文档同分片 FIFO，
                     // 相对序天然保持（原「墓碑前 flush 攒批」不再需要）。
                     // S43-9：权威账本随后用 rebuild_from_data 从同一份 data 重建。
-                    if (search_on && view.ord >= replay_floor) {
+                    if (view.ord >= replay_floor) {
                         submit_replay(IndexTask::make(
                             IndexOp::Delete,
                             std::string_view(
@@ -715,7 +819,7 @@ std::expected<void, CaskFault> Cask::load_authority_from_disk() {
                     }
                     return;
                 }
-                if (search_on && view.ord >= replay_floor) {
+                if (view.ord >= replay_floor) {
                     auto dv = codec::decode_doc_value(std::span<const std::byte>(view.value));
                     // V3.3:带向量的文档即使 text 为空也要恢复(否则
                     // Index 无该 ord,live 过滤会把它当死文档)。
@@ -785,14 +889,15 @@ std::expected<void, CaskFault> Cask::load_authority_from_disk() {
         fopts.start_offset =
             snap_loaded ? wm_of(static_cast<std::uint32_t>(e.tstamp)) : 0;
         fopts.heal_gaps =   // S67：与 pass 1 / OKI 重建同一口径
-            !authority_->may_have_torn_tail(static_cast<std::uint32_t>(e.tstamp));
+            !authority_->may_have_torn_tail(static_cast<std::uint32_t>(e.tstamp)) &&
+            !(shared_dir && (static_cast<std::uint32_t>(e.tstamp) == live_active ||
+                             static_cast<std::uint32_t>(e.tstamp) == max_id));
         if (!fileops::fold_committed(*df, apply_rec, {}, fopts)) {
             return std::unexpected(err(CaskError::kBadCrc, e.data_path));
         }
         df->close();
     }
     replay_guard.finish();  // 排空重放车道（全部重放任务已应用）
-    dispatcher_.is_current = nullptr;  // 在线车道注册时重新装配
     if (dangling_field_ids > 0) {
         log_warn("recovery: skipped " + std::to_string(dangling_field_ids) +
                  " field value(s) with dangling field id "
@@ -936,6 +1041,7 @@ Cask::load_recovery_snapshots() {
                 // S45-4：分片数 = 共享索引池的分片线程数（分片插件据此预建
                 // 每分片单写者结构；恢复重放同样按 key 哈希落分片）。
                 ctx.shards = index_shard_count();
+                ctx.read_only = !opts_.read_write || opts_.merge_only;
                 ctx.committed_base_watermark  = entry.base_watermark;
                 ctx.committed_chain_watermark = entry.chain_watermark;
                 ctx.committed_chain_seq       = entry.chain_seq;

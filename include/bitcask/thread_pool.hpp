@@ -141,6 +141,19 @@ struct IndexTask {
         return t;
     }
 
+    // 深拷贝（同目录多句柄分发用）。不能用默认拷贝：fields 的视图借自本对象的
+    // fields_store，拷贝后须改指新对象的缓冲。
+    [[nodiscard]] IndexTask clone() const {
+        IndexTask t(*this);
+        const char* from = fields_store.data();
+        const char* to   = t.fields_store.data();
+        for (auto& [name, value] : t.fields) {
+            name  = std::string_view(to + (name.data() - from), name.size());
+            value = std::string_view(to + (value.data() - from), value.size());
+        }
+        return t;
+    }
+
     static IndexTask sentinel() {
         IndexTask t;
         t.op = IndexOp::Sentinel;

@@ -269,6 +269,15 @@ target_link_libraries(bitcask_s59_cross_process_sidecar_test PRIVATE
     bitcask_sanitizers
 )
 
+# 15.4.2：同进程多句柄检索（各句柄自载 + 写入送达全部句柄）
+add_executable(bitcask_multi_handle_search_test multi_handle_search_test.cpp)
+target_link_libraries(bitcask_multi_handle_search_test PRIVATE
+    GTest::gtest_main
+    bitcask_cask
+    bitcask_warnings
+    bitcask_sanitizers
+)
+
 # S58：检索库 merge_only 旁车合并不再挂死、不改写写者的 search.ckpt
 add_executable(bitcask_s58_merge_only_search_test s58_merge_only_search_test.cpp)
 target_link_libraries(bitcask_s58_merge_only_search_test PRIVATE
@@ -590,6 +599,7 @@ gtest_discover_tests(bitcask_search_segment_fallback_test ${_bitcask_test_props}
 gtest_discover_tests(bitcask_search_highlight_cold_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_search_fields_scoring_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_s57_feedback_test ${_bitcask_test_props})
+gtest_discover_tests(bitcask_multi_handle_search_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_s58_merge_only_search_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_s59_cross_process_sidecar_test ${_bitcask_test_props})
 gtest_discover_tests(bitcask_s60_s61_doc_ops_test ${_bitcask_test_props})

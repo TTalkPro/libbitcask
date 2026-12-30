@@ -1934,6 +1934,11 @@ public:
 
     // 内部辅助
     [[nodiscard]] std::expected<void, CaskFault> load_authority_from_disk();
+    // 15.4.2：同目录已有句柄时，键值权威直接共用，检索侧仍须自己装载（checkpoint +
+    // 从 data 重放）。期间别的句柄可以照常读写、合并。
+    [[nodiscard]] std::expected<void, CaskFault> load_search_for_shared_authority();
+    // 向共享索引池注册本库车道，并登记到同目录的车道表。
+    void register_index_lane();
     [[nodiscard]] std::expected<void, CaskFault> ensure_active_writer();
 
     // P4：组提交。每次写后调用；sync_every_n>0 且累计写数达阈值时 fsync 一次
@@ -1981,6 +1986,18 @@ public:
     };
     [[nodiscard]] std::expected<RecoverySnapshots, CaskFault>
     load_recovery_snapshots();
+    struct SharedDirScan {
+        std::unordered_map<std::uint32_t, std::uint64_t> done;
+        bool vanished = false;
+    };
+    // 检索侧恢复重放（原 load_authority_from_disk 的 pass 2）。shared_dir = 同目录
+    // 有别的句柄开着：文件可能正被追加，活跃文件的末尾按「没写完」处理。
+    // scan 非空时（shared_dir）：列目录之后被并发合并删掉的文件跳过并置 scan->vanished，
+    // 调用方重新列目录再来；scan->done 记各文件已读到的大小，没再变大的不重读。
+    [[nodiscard]] std::expected<void, CaskFault>
+    replay_search_from_data(const std::vector<fileops::DataFileEntry>& entries,
+                            const RecoverySnapshots& recovery, bool shared_dir,
+                            SharedDirScan* scan);
 
     // checkpoint delta 链重放钩子——把 delta 行/删除/authority 元数据应用到
     // authority，推进恢复水位。S18-2：类型换 index::（docmap 持久化归宿主，
@@ -2082,6 +2099,16 @@ public:
     void evict_idle_down_to_locked(std::size_t keep);
     // 生效中的上限（0 = 不限）；自动档随同进程库数变化。
     std::atomic<std::size_t> read_handle_cap_{0};
+
+    // 15.4.2（同上，放在类尾）：open 期间检索侧还在装载。插件此时提交的独占维护
+    // （自动压实等）推迟到装载完成——重放任务不走本库车道，暂停车道挡不住它们。
+    void begin_search_load();
+    void finish_search_load();
+    std::mutex search_load_mu_;
+    bool search_loading_ = false;
+    std::vector<std::function<void()>> deferred_maintenance_;
+    // 检索侧已完整装载。为假时（open 中途失败）close 不得把残缺的索引存成 checkpoint。
+    std::atomic<bool> search_loaded_{false};
 };
 
 }  // namespace bitcask

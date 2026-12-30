@@ -1995,6 +1995,7 @@ std::vector<SegmentStat> TextPlugin::segment_stats() const {
 
 plugin::PluginStatus TextPlugin::open(const plugin::OpenContext& ctx) {
     dir_.assign(ctx.dir);
+    read_only_ = ctx.read_only;
     host_ = ctx.host;
     auto r = load_component(dir_, ctx.committed_base_watermark,
                             ctx.committed_chain_seq);
@@ -2157,6 +2158,7 @@ void TextPlugin::on_merge_commit(const plugin::MergeCommitEvent&) {
 // 并发封口互相安全。空槽 / 无 segment_set_ 直接 no-op。失败兜底:add 失败
 // (盘错误等)→ 段物归原主,下次再试;不抛异常(builder/reducer 不能挂)。
 void TextPlugin::flush_building_slot(BuildingSlot& slot) {
+    if (read_only_) return;  // 不拥有目录：段留在内存（段文件名会与写者的相撞）
     auto sealed = slot.load(std::memory_order_acquire);
     if (!sealed || sealed->doc_count() == 0) return;
     if (!segment_set_) return;
@@ -2217,6 +2219,7 @@ void TextPlugin::flush_building_slot(BuildingSlot& slot) {
 // 经 merge_segments_v2 直接合成一个段文件再登记;单段组走原封口路径。
 // 合并失败则该组退回逐段封口,不丢数据。
 void TextPlugin::flush_building() {
+    if (read_only_) return;  // 同 flush_building_slot
     std::vector<BuildingSlot*> slots;
     slots.reserve(shard_slots_.size() + 1);
     const auto nonempty = [](BuildingSlot& s) {

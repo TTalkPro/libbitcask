@@ -15,6 +15,7 @@
 #include "bitcask/detail/scanner.hpp"
 #include "bitcask/detail/committed_fold.hpp"
 #include "bitcask/oki_run.hpp"
+#include "bitcask/thread_pool.hpp"  // IndexLane::tracker
 
 namespace bitcask::oki {
 namespace {
@@ -24,9 +25,18 @@ constexpr std::uint32_t kMaxFileId = std::numeric_limits<std::uint32_t>::max();
 
 void IndexAuthority::advance_ord(std::uint64_t ord) noexcept {
     auto cur = next_ord_.load(std::memory_order_relaxed);
-    while (cur < ord + 1 &&
-           !next_ord_.compare_exchange_weak(cur, ord + 1,
-                                            std::memory_order_relaxed)) {}
+    while (cur < ord + 1) {
+        if (!next_ord_.compare_exchange_weak(cur, ord + 1,
+                                             std::memory_order_relaxed)) {
+            continue;
+        }
+        // 跳过的 [cur, ord] 不是本进程分配的（别的进程写的，受控重建时从 data 读到），
+        // 不会有索引任务来完成它们。替各检索车道记完成，否则读屏障永远等不到。
+        index_lanes_.for_each([&](IndexLane* l) {
+            for (auto o = cur; o <= ord; ++o) l->tracker.done(o);
+        });
+        return;
+    }
 }
 
 void IndexAuthority::advance_fold_epoch() noexcept {

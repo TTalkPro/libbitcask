@@ -1726,6 +1726,7 @@ BITCASK_API bitcask_error_t bitcask_merge(bitcask_t* cask,
 ```
 
 执行 merge（内部自动调 `needs_merge` 决定；`needs=0` 时什么都不做、返回 `BITCASK_OK`）。与读写并发，不阻塞 writer。
+只读句柄 ⇒ `BITCASK_ERR_READ_ONLY`（15.4.2 起，`bitcask_merge_files` 同）。
 
 ### 12.5b `bitcask_merge_files`（6.4.0：调用方指定文件）
 

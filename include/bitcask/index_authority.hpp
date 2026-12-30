@@ -17,6 +17,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -25,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "bitcask/index_lane_set.hpp"
 #include "bitcask/oki_state.hpp"
 
 namespace bitcask::oki {
@@ -232,6 +234,12 @@ public:
     [[nodiscard]] std::uint64_t background_flushes() const noexcept;
     void wait_background_flush_idle() noexcept;
 
+    // 同目录各检索句柄的索引车道（见 index_lane_set.hpp）。
+    [[nodiscard]] IndexLaneSet& index_lanes() noexcept { return index_lanes_; }
+    // 同目录有句柄正从 data 装载检索索引（持共享锁）时，合并退休的旧文件先不删
+    // （删除方 try_lock 独占，拿不到就留到下一次）。
+    [[nodiscard]] std::shared_mutex& unlink_mutex() noexcept { return unlink_mu_; }
+
 private:
     struct Ledger {
         std::uint64_t active_keys = 0;
@@ -286,6 +294,9 @@ private:
     // S70（同上，放在末尾）：后台落段线程的状态对象（定义在 index_authority.cpp；
     // shared_ptr<void> 自带停线程的删除器，头文件不必知道它的类型）。
     std::shared_ptr<void> bg_flush_;
+    // 15.4.2（同上，放在末尾）：同目录检索句柄的车道登记表。
+    IndexLaneSet index_lanes_;
+    std::shared_mutex unlink_mu_;
 };
 
 } // namespace bitcask::oki

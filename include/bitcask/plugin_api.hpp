@@ -217,6 +217,9 @@ struct OpenContext {
     std::uint32_t committed_chain_seq       = 0;
     // S45-4：应用分片数（kSharded 插件据此预建每分片单写者结构；≥ 1）。
     unsigned      shards = 1;
+    // 15.4.2：句柄不拥有目录的写权（只读 / merge_only）。插件不得在目录里建、改、
+    // 删任何文件——同目录可能有写者正用着同名文件；索引只留在内存。
+    bool          read_only = false;
 };
 
 // KV 存储层插件接口。线程/顺序/错误契约见头注释。

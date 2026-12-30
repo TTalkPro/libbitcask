@@ -60,8 +60,11 @@ public:
     // 返回 false = **硬失败**（magic 有但 version 未知，或某条 entry CRC 不符 = 真损坏）→
     // caller 应中止 open。返回 true = 可用（含 legacy 兼容读、只读目录无法升级等软路径）。
     // 只读路径只需 name_of（映射已加载），不会 intern。
-    bool open(const std::string& path) {
+    // writable = false（句柄不拥有目录）：不建、不升级、不截断文件，也不持久化；写者
+    // 之后新增的名字由 name_of 按需补读。
+    bool open(const std::string& path, bool writable = true) {
         std::unique_lock lk(mu_);
+        follow_ = !writable;
         path_ = path;
         name_to_id_.clear();
         id_to_name_.clear();
@@ -104,7 +107,7 @@ public:
         }
         // 文件不存在 → fresh 保持 true，空注册表。
 
-        if (need_upgrade && upgrade_legacy_to_new_()) {
+        if (need_upgrade && writable && upgrade_legacy_to_new_()) {
             legacy_ = false;  // 升级成功：文件现已是带头新格式
             // 文件被整体重写了，load_legacy_ 记下的 valid_end_ 是**旧格式**的
             // 偏移，对新文件无意义（照它截断会把刚升级好的文件切掉一截）。
@@ -116,6 +119,7 @@ public:
         wf_.close_quiet();
         woff_ = 0;
         persist_failed_ = false;
+        if (!writable) return true;
         // 这里曾是**全库唯一长期持有的 std::FILE***。P3 把它退成内核句柄，
         // 于是本类不再碰 CRT 的流层，`detail::adopt_stream` 也随之退役。
         //
@@ -225,7 +229,20 @@ public:
 
     // id → 字段名；越界返回 nullopt。
     [[nodiscard]] std::optional<std::string> name_of(std::uint32_t id) const {
-        std::shared_lock lk(mu_);
+        {
+            std::shared_lock lk(mu_);
+            if (id < id_to_name_.size()) return id_to_name_[id];
+            if (!follow_) return std::nullopt;
+        }
+        // 只读句柄：写者在本句柄打开之后新增了字段名。整份重读（文件很小、只追加），
+        // 只在读到更多条目时换入——已知 id 的含义不会变。
+        FieldSchema fresh;
+        if (!fresh.open(path_, /*writable=*/false)) return std::nullopt;
+        std::unique_lock lk(mu_);
+        if (fresh.id_to_name_.size() > id_to_name_.size()) {
+            id_to_name_.swap(fresh.id_to_name_);
+            name_to_id_.swap(fresh.name_to_id_);
+        }
         if (id >= id_to_name_.size()) return std::nullopt;
         return id_to_name_[id];
     }
@@ -355,8 +372,9 @@ private:
     }
 
     mutable std::shared_mutex mu_;
-    std::unordered_map<std::string, std::uint32_t> name_to_id_;
-    std::vector<std::string> id_to_name_;  // id == 下标
+    // mutable：只读句柄在 name_of 里补读（持 mu_ 独占）。
+    mutable std::unordered_map<std::string, std::uint32_t> name_to_id_;
+    mutable std::vector<std::string> id_to_name_;  // id == 下标
     std::string path_;
     // P3：内核句柄 + 自记偏移，取代原先长期持有的 std::FILE*。
     io::File      wf_;                  // append-only 写句柄（best-effort）
@@ -366,6 +384,7 @@ private:
     std::uint64_t valid_end_ = 0;
     bool persist_failed_ = false;       // 写挂过 → 已停止持久化，见 intern
     bool legacy_ = false;  // true = 该文件为无头 legacy 且升级失败 → intern 按旧格式追加
+    bool follow_ = false;  // 只读打开：name_of 未命中时补读文件（占用尾部填充，不改类大小）
 };
 
 }  // namespace bitcask

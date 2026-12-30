@@ -647,6 +647,9 @@ private:
                            const KeyLocation& loc);
     // 清空 key 定位与墓碑背衬(持 key_loc_mu_ unique)。
     void k2l_clear_locked() noexcept;
+
+    // OpenContext::read_only：不封段（封段要写文件）。放在类尾，不挪动既有成员的偏移。
+    bool read_only_ = false;
 };
 
 }  // namespace bitcask::text

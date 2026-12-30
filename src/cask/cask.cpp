@@ -345,7 +345,9 @@ Cask::open(std::string_view dirname, const CaskOptions& opts,
     fs::create_directories(bitcask::detail::from_utf8(cask->dirname_), ec);
 
     // 字段名 ↔ id 注册表（#1）：加载已有 + 打开追加句柄。
-    if (!cask->field_schema_.open(bitcask::detail::to_utf8(bitcask::detail::from_utf8(cask->dirname_) / "field.schema"))) {
+    if (!cask->field_schema_.open(
+            bitcask::detail::to_utf8(bitcask::detail::from_utf8(cask->dirname_) / "field.schema"),
+            /*writable=*/opts.read_write && !opts.merge_only)) {
         return std::unexpected(err(CaskError::kIo,
             "field.schema corrupt or incompatible version"));
     }
@@ -399,49 +401,24 @@ Cask::open(std::string_view dirname, const CaskOptions& opts,
         cask->registry_    = registry;
         cask->authority_name_ = std::move(authority_name);
         cask->authority_ = a.authority;
+        cask->begin_search_load();
         if (a.status == oki::AcquireStatus::kCreated) {
             if (auto r = cask->load_authority_from_disk(); !r) return std::unexpected(r.error());
+            // 先登记车道再放行同目录的其他句柄：否则它们在这中间的写入既不在本
+            // 句柄的恢复范围里，也送不到本句柄的车道。
+            cask->register_index_lane();
             cask->authority_->mark_ready();
+        } else if (cask->text_) {
+            if (auto r = cask->load_search_for_shared_authority(); !r) {
+                return std::unexpected(r.error());
+            }
         }
     } else {
         cask->authority_ = std::make_shared<oki::IndexAuthority>();
         if (auto r = cask->load_authority_from_disk(); !r) return std::unexpected(r.error());
         cask->authority_->mark_ready();
     }
-    // S6-P3: 仅 search 模式注册车道（KV 模式无 search_）。索引池由 registry
-    // 共享所有——本库向其注册一条 lane，拿到稳定句柄 index_lane_。线程数与
-    // 库数解耦（G2）：所有同 registry 的库共用一组分片/串行/维护线程。
-    //
-    // 起始 LSN 对齐 keydir 当前水位——[0, peek_next_ord) 已由恢复期建好索引，
-    // 车道的 LSN 完成跟踪视为已完成（S45-4）。必须在 authority_/registry_
-    // 就绪后（create_search_infra 早于此装配）。
-    //
-    // S15-3：闭包按 CaskPlugin 接口分发（捕获 plugins_ 快照 by value；P1 恒
-    // = {TextPlugin, VectorPlugin}，S18-5）。生命周期见 close()：先 unregister_lib（flush
-    // 排空 ⇒ 闭包不再被调用）再 reset adapter/search_/docmap_。
-    if (cask->text_ && cask->registry_) {
-        cask->index_pool_ = cask->registry_->index_pool();
-        // S45-4：分片执行器车道。分发语义集中在 IndexDispatcher（规则 R
-        // 裁决 + docmap + 分片/串行插件扇出），回调退化为薄委托。
-        auto* c = cask.get();
-        c->dispatcher_.set_plugins(c->plugins_);
-        c->dispatcher_.docmap = c->docmap_.get();
-        c->dispatcher_.is_current = [c](std::string_view k, std::uint64_t o) {
-            return c->index_put_is_current(k, o);
-        };
-        c->dispatcher_.on_error = [c] { c->on_index_worker_error(); };
-        LaneCallbacks cb;
-        cb.shard_apply = [c](IndexTask& t, unsigned s) {
-            return c->dispatcher_.shard_apply(t, s);
-        };
-        if (c->dispatcher_.has_serial()) {
-            cb.serial_apply = [c](IndexTask& t) { c->dispatcher_.serial_apply(t); };
-        }
-        cb.on_error = [c] { c->on_index_worker_error(); };
-        // 起始 LSN：之前的 LSN 已由恢复期建好索引，视为已完成。
-        cask->index_lane_ = cask->index_pool_->register_lib(
-            std::move(cb), cask->authority_->peek_next_ord());
-    }
+    cask->finish_search_load();
     // S14-1：自动 ckpt 增量基线 = 当前水位（open 恢复路径①已按需回存，
     // 从零起算会导致老库首个 roll 必触发一次全量 ckpt）。
     cask->last_ckpt_ord_.store(cask->authority_->peek_next_ord(),
@@ -453,6 +430,62 @@ Cask::open(std::string_view dirname, const CaskOptions& opts,
         cask->authority_->start_background_flush([c] { return c->commit_oki_cut(); });
     }
     return cask;
+}
+
+void Cask::begin_search_load() {
+    std::lock_guard<std::mutex> lk(search_load_mu_);
+    search_loading_ = true;
+}
+
+void Cask::finish_search_load() {
+    std::vector<std::function<void()>> todo;
+    {
+        std::lock_guard<std::mutex> lk(search_load_mu_);
+        search_loading_ = false;
+        todo.swap(deferred_maintenance_);
+    }
+    for (auto& fn : todo) plugin_host_.run_serialized(std::move(fn));
+    search_loaded_.store(true, std::memory_order_release);
+}
+
+void Cask::register_index_lane() {
+    if (!text_ || !registry_) return;
+    // S6-P3: 仅 search 模式注册车道（KV 模式无 search_）。索引池由 registry
+    // 共享所有——本库向其注册一条 lane，拿到稳定句柄 index_lane_。线程数与
+    // 库数解耦（G2）：所有同 registry 的库共用一组分片/串行/维护线程。
+    //
+    // 起始 LSN 对齐 keydir 当前水位——[0, peek_next_ord) 已由恢复期建好索引，
+    // 车道的 LSN 完成跟踪视为已完成（S45-4）。必须在 authority_/registry_
+    // 就绪后（create_search_infra 早于此装配）。
+    //
+    // S15-3：闭包按 CaskPlugin 接口分发（捕获 plugins_ 快照 by value；P1 恒
+    // = {TextPlugin, VectorPlugin}，S18-5）。生命周期见 close()：先 unregister_lib（flush
+    // 排空 ⇒ 闭包不再被调用）再 reset adapter/search_/docmap_。
+    index_pool_ = registry_->index_pool();
+    // S45-4：分片执行器车道。分发语义集中在 IndexDispatcher（规则 R
+    // 裁决 + docmap + 分片/串行插件扇出），回调退化为薄委托。
+    auto* c = this;
+    c->dispatcher_.set_plugins(c->plugins_);
+    c->dispatcher_.docmap = c->docmap_.get();
+    c->dispatcher_.is_current = [c](std::string_view k, std::uint64_t o) {
+        return c->index_put_is_current(k, o);
+    };
+    c->dispatcher_.on_error = [c] { c->on_index_worker_error(); };
+    LaneCallbacks cb;
+    cb.shard_apply = [c](IndexTask& t, unsigned s) {
+        return c->dispatcher_.shard_apply(t, s);
+    };
+    if (c->dispatcher_.has_serial()) {
+        cb.serial_apply = [c](IndexTask& t) { c->dispatcher_.serial_apply(t); };
+    }
+    cb.on_error = [c] { c->on_index_worker_error(); };
+    // 起始 LSN：之前的 LSN 由恢复期建好索引（或登记之后从 data 扫到），视为已完成。
+    // 在登记表的独占锁内取，见 index_lane_set.hpp。
+    const auto make = [&] {
+        return index_pool_->register_lib(std::move(cb), authority_->peek_next_ord());
+    };
+    // merge_only 旁车没有自己的索引（S58），不接收别的句柄的写入，读屏障对它是空操作。
+    index_lane_ = opts_.merge_only ? make() : authority_->index_lanes().attach(make);
 }
 
 // T2.4:open 阶段一——锁分配:
@@ -777,6 +810,13 @@ void Cask::CaskPluginHost::run_serialized(std::function<void()> fn) {
     // S45-4：维护线程独占执行（按库暂停应用）。不再分配 LSN、不再排进数据
     // 任务流。无池（纯 KV / 理论不可达）：调用线程直跑。
     Cask* c = cask_;
+    {
+        std::lock_guard<std::mutex> lk(c->search_load_mu_);
+        if (c->search_loading_) {
+            c->deferred_maintenance_.push_back(std::move(fn));
+            return;
+        }
+    }
     if (c->index_pool_ && c->index_lane_) {
         c->index_pool_->run_exclusive(c->index_lane_, std::move(fn));
     } else {
@@ -906,7 +946,10 @@ void Cask::close() noexcept {
     }
     // S70：先停后台落段线程（等在途的那次提交做完）——它调 commit_oki_cut，用到
     // 下面要拆的 active_data_ / authority_。之后 close 自己的提交照常同步进行。
-    if (authority_) authority_->stop_background_flush();
+    // 只有写者启动过它；只读 / 旁车句柄关闭时不得停掉同目录写者的线程。
+    if (authority_ && opts_.read_write && !opts_.merge_only) {
+        authority_->stop_background_flush();
+    }
     // close 内部步骤（save_ckpt/snapshot 的 vector 操作）可能抛 bad_alloc；
     // noexcept 函数抛出 → std::terminate。整个 body 包 try/catch 兜底：吞掉
     // 异常让后续资源释放仍能执行，优于进程硬死。错误可见性靠 index_errors_
@@ -956,6 +999,8 @@ void Cask::close() noexcept {
         // peek_next_ord 会冒充未应用的 LSN）。无车道 = 纯 KV，不用。
         std::uint64_t close_coverage = authority_ ? authority_->peek_next_ord() : 0;
         if (index_pool_ && index_lane_) {
+            // 先退出登记表：返回后同目录的写者不会再往本车道投递。
+            if (authority_) authority_->index_lanes().detach(index_lane_);
             // P6-DL-1：unregister_lib 内含 30s 有界 flush。超时 = 索引车道未
             // 排空（写线程被 kill 于 submit 中途，或 in_flight 泄漏）——此时
             // lane 仍被 erase，与在途 map worker 可能竞态。取舍同上方
@@ -968,7 +1013,8 @@ void Cask::close() noexcept {
             index_lane_ = nullptr;
             index_pool_ = nullptr;  // 仅清借用指针，不动共享池本体
         }
-        if (text_ && opts_.read_write && authority_) {
+        if (text_ && opts_.read_write && authority_ &&
+            search_loaded_.load(std::memory_order_acquire)) {
             // P14e:统一分段 search.ckpt（docmap + bm25 + hnsw 单文件）。
             // S14-4：close 强制全量 base——干净关闭收敛为单一 base，
             // .prev 代际刷新、delta 链坍缩（链不跨干净重启累积）。
@@ -1147,6 +1193,12 @@ void Cask::retire_files(std::vector<std::string> paths) noexcept {
 }
 
 void Cask::drain_retired_files() noexcept {
+    // 同目录有句柄正在按目录列表扫描 data：这次不删，队列留到下一次。
+    std::unique_lock<std::shared_mutex> no_loader;
+    if (authority_) {
+        no_loader = std::unique_lock(authority_->unlink_mutex(), std::try_to_lock);
+        if (!no_loader) return;
+    }
     std::vector<std::string> batch;
     {
         std::lock_guard<std::mutex> lk(retired_mu_);
@@ -1217,7 +1269,10 @@ void Cask::maybe_flush_oki_unlocked() noexcept {
 // WriteOpGate 与 close() 的排空等待同步（见 cask.hpp）。
 void Cask::complete_index_ord(std::uint64_t ord) noexcept {
     // S45-4：直接记 LSN 完成（不排队、不阻塞、不分配——可在析构里调用）。
-    if (index_pool_ && index_lane_) index_pool_->complete(index_lane_, ord);
+    // 同目录的全部检索句柄都要记（它们的读屏障等同一个 next_ord）。
+    if (!index_pool_ || !index_lane_) return;
+    authority_->index_lanes().for_each(
+        [&](IndexLane* l) { index_pool_->complete(l, ord); });
 }
 
 unsigned Cask::index_shard_count() const {
@@ -1241,6 +1296,21 @@ void Cask::submit_index_task(IndexTask task) {
         thread_local std::minstd_rand rng(std::random_device{}());
         std::this_thread::sleep_for(std::chrono::microseconds(rng() % (j + 1)));
     }
+    // 同目录的其他检索句柄各收一份（各自的 docmap / 倒排 / 向量）。给它们的投递失败
+    // （内存不足）只影响那个句柄：记完成以免其读屏障挂住，并计入索引错误。
+    const std::uint64_t ord = task.ord;
+    authority_->index_lanes().for_each([&](IndexLane* l) {
+        if (l == index_lane_) return;
+        bool handed_over = false;
+        try {
+            IndexTask copy = task.clone();
+            handed_over = true;  // submit 自己补偿它的失败
+            index_pool_->submit(l, std::move(copy));
+        } catch (...) {
+            if (!handed_over) index_pool_->complete(l, ord);
+            on_index_worker_error();
+        }
+    });
     index_pool_->submit(index_lane_, std::move(task));
 }
 
@@ -4327,6 +4397,10 @@ void Cask::maybe_submit_auto_checkpoint() {
 std::expected<merge::MergeStats, CaskFault>
 Cask::merge(std::vector<std::string> files, std::uint64_t now_sec) {
     if (is_closed()) return std::unexpected(err(CaskError::kClosed, "cask is closed"));  // S11-W3
+    if (!opts_.read_write && !opts_.merge_only) {
+        // 只读句柄不拥有目录：合并收尾会用它的检索索引覆盖写者的 checkpoint。
+        return std::unexpected(err(CaskError::kReadOnly, "merge: read-only cask"));
+    }
     drain_retired_files();  // B4：上一代退休文件此刻删除（在途读者早已完成）
     if (files.empty()) {
         auto n = needs_merge(now_sec);

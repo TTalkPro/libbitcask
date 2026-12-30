@@ -2065,6 +2065,8 @@ struct OpenContext {
     std::uint64_t committed_base_watermark  = 0;
     std::uint64_t committed_chain_watermark = 0;
     std::uint32_t committed_chain_seq       = 0;
+    unsigned      shards    = 1;      // 应用分片数（≥ 1）
+    bool          read_only = false;  // 句柄不拥有目录：插件不得建、改、删目录里的文件
 };
 
 class CaskPlugin {
