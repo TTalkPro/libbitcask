@@ -64,7 +64,9 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 - 修复代码（ae96112）全量 `ctest`：Linux x86_64 **1108 / 1108**、macOS（Apple 芯片）**1111 / 1111** 通过。
 - 反复 `kill -9` 后重开逐键核对：macOS 410 轮、Linux 650 轮，失败 0；边写边压缩的压力测试错值 0、出错 0。
 - Linux TSan（压力 + 相关测试）无报告；ASan + UBSan 无报告（在最后一处原子批修复之前跑的）。
-- Windows 尚未实测。
+- Windows 实测全部通过。
+- 新增压力 + 强杀测试程序 `bitcask_torture`（`tests/stress/`，三平台同一份源码，手工运行，不进 ctest）：
+  Linux 上本版四组全过，15.4.1 四组全部失败。
 
 ---
 
