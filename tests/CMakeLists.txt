@@ -1047,3 +1047,15 @@ if(MSVC)
     target_compile_options(bitcask_c_api_test PRIVATE /experimental:c11atomics)
 endif()
 add_test(NAME CApi.SmokeTest COMMAND bitcask_c_api_test)
+
+# ---------------------------------------------------------------------------
+# bitcask_torture — 压力 + 强杀测试（手工运行，不进 ctest）。只走 C API；
+# 三个平台同一份源码，用法见文件头。
+# ---------------------------------------------------------------------------
+add_executable(bitcask_torture stress/bitcask_torture.cpp)
+target_include_directories(bitcask_torture PRIVATE "${PROJECT_SOURCE_DIR}/tools")
+target_link_libraries(bitcask_torture PRIVATE
+    bitcask_shared
+    bitcask_warnings
+    bitcask_sanitizers
+)
