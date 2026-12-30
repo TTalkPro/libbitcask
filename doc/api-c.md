@@ -17,7 +17,7 @@ C API 是 C++ `bitcask::Cask` 的薄 `extern "C"` 包装，编译产物：
 
 1. [设计原则](#1-设计原则)
 2. [头文件与链接](#2-头文件与链接)
-   - [2.1 为什么跨模块只能用 C API（Windows）](#21-为什么跨模块只能用-c-api-windows)
+   - [2.1 为什么跨模块只能用 C API（Windows）](#21-为什么跨模块只能用-c-apiwindows)
 3. [版本信息](#3-版本信息)
 4. [基础类型](#4-基础类型)
 5. [错误处理](#5-错误处理)
@@ -29,7 +29,7 @@ C API 是 C++ `bitcask::Cask` 的薄 `extern "C"` 包装，编译产物：
 11. [迭代与并行扫描](#11-迭代与并行扫描)
 12. [状态与合并管理](#12-状态与合并管理)
 13. [BM25 文本检索](#13-bm25-文本检索)
-14. [HNSW 向量检索与 RRF 混合检索](#14-hnsw-向量检索与-rrf-混合检索)
+14. [向量检索（HNSW / IVF-RaBitQ / DiskANN）与 RRF 混合检索](#14-向量检索hnsw--ivf-rabitq--diskann与-rrf-混合检索)
 15. [内存管理：ownership 配对](#15-内存管理ownership-配对)
 16. [线程安全模型](#16-线程安全模型)
 17. [完整 C 示例](#17-完整-c-示例)
@@ -207,7 +207,7 @@ NIF host 语义一致。
 | `3`  | `BITCASK_ERR_NOT_FOUND`     | key 不存在 |
 | `4`  | `BITCASK_ERR_KEY_TOO_LARGE` | key 超长 |
 | `5`  | `BITCASK_ERR_VALUE_TOO_LARGE` | value 超长 |
-| `6`  | `BITCASK_ERR_ALREADY_EXISTS`  | CAS 竞态 |
+| `6`  | `BITCASK_ERR_ALREADY_EXISTS`  | 写入连续撞上合并领取的文件号，自动重试 16 次仍不成功；该条字节可能已在数据文件里，重写同样内容即可 |
 | `7`  | `BITCASK_ERR_READ_ONLY`       | 对只读 cask 写 |
 | `8`  | `BITCASK_ERR_WRITE_LOCKED`    | 锁被占 |
 | `9`  | `BITCASK_ERR_INVALID_OPTION`  | 选项非法 / 迭代器快照过期（见下注）|
@@ -829,7 +829,7 @@ BITCASK_API bitcask_error_t bitcask_set_thread_limits(size_t index_workers,
 
 | 参数 | 管什么 | 0 = |
 |---|---|---|
-| `index_workers` | 索引池 map worker 数（首个 search 库 open 时建池，外加 1 条 reducer） | `hardware_concurrency`（至少 2） |
+| `index_workers` | 索引池分片线程数（首个 search 库 open 时建池；另有 1 条串行道线程和 1 条维护线程） | `hardware_concurrency`（至少 2） |
 | `search_slots` | 批量查询并发池（`task_arena`）槽数；**非 0 且 TBB 所有权为 `LIBRARY`（缺省）时顺带**用 `tbb::global_control` 把本库经 TBB 跑的并行段（查询内短语 / 通配 / 模糊 / HNSW 重排）的 worker 总数封到 `search_slots - 1`；所有权为 `HOST` 时只定池大小（§8.1f） | `hardware_concurrency`（至少 2），且不装 `global_control` |
 
 两格都是 0 即 6.5.0 及以前的行为。
@@ -946,8 +946,8 @@ BITCASK_API void bitcask_close(bitcask_t* cask);
 BITCASK_API bitcask_error_t bitcask_shutdown(bitcask_fault_t* fault);
 ```
 
-本库在进程里留有常驻后台线程：索引池（`index_workers` 条 map worker + 1 条 reducer，
-首个 search 库 open 时建）、Search 池（`task_arena`）与 TBB worker。宿主要在进程存活
+本库在进程里留有常驻后台线程：索引池（`index_workers` 条分片线程 + 1 条串行道线程 +
+1 条维护线程，首个 search 库 open 时建）、Search 池（`task_arena`）与 TBB worker。宿主要在进程存活
 期间卸载动态库（`dlclose` / `FreeLibrary` / JVM FFM 关闭 `Arena` / .NET
 `NativeLibrary.Free`）时，先调本函数把它们拆掉。不调就卸载：这些线程仍在跑本库的
 代码——Linux/glibc 上实测表现为库**卸不掉**（`dlclose` 后仍驻留映射），其它平台 /
@@ -1763,7 +1763,7 @@ BITCASK_API bitcask_error_t bitcask_checkpoint(bitcask_t* cask,
 C API 只能靠 `bitcask_close`（多一次重开）或下一次 merge 才回收那些盘。
 
 - 只读 / merge-only 句柄 → `BITCASK_ERR_READ_ONLY`。
-- 阻塞：大库序列化可达秒级；期间 reducer 停摆、写者可能被背压。
+- 阻塞：大库序列化可达秒级；期间本库暂停应用索引事件，写者可能被背压。
 - 线程安全：是（内部 `ckpt_mu_` 串行；与 put/get 并发安全；与 merge 收尾并发时最后写者赢，
   建议与 merge 同一运维线程串行调度）。
 
@@ -1795,6 +1795,9 @@ BITCASK_API bitcask_error_t bitcask_compact(bitcask_t* cask,
                                             bitcask_compact_report_t* report,        /* 可 NULL */
                                             bitcask_fault_t* fault);
 ```
+
+`BITCASK_COMPACT_ALL_FILES` 覆盖全部已封口的数据文件，包括空文件和只剩墓碑的文件。输入文件按需打开、用完即关，
+打开的文件数不随输入数增长。同一目录同时只能有一个 merge / compact，由调用方保证。
 
 对应 C++ `Cask::compact(const CompactOptions&)`。**库不会自动压缩**（见 `doc/merge-policy-zh.md` §1）；以前要回收空间，
 下游得自己编排 `bitcask_close_write_file` → `bitcask_needs_merge` → `bitcask_merge` → `bitcask_checkpoint`，漏一步就不回收
@@ -1941,6 +1944,31 @@ BITCASK_API bitcask_error_t bitcask_search_fields(bitcask_t* cask,
                                                   bitcask_search_result_t** out,
                                                   bitcask_fault_t* fault);
 ```
+
+### 13.6a `bitcask_search_fields_ex` / `_ex_filtered`（带命中字段名）
+
+```c
+typedef struct {
+    char*    key;           /* NUL 结尾 */
+    uint64_t ord;
+    double   score;         /* 同 bitcask_search_fields */
+    char**   fields;        /* 命中的字段名；空串 = 默认字段 */
+    size_t   fields_count;
+} bitcask_search_hit_fields_t;
+
+BITCASK_API bitcask_error_t bitcask_search_fields_ex(
+    bitcask_t* cask, const char* query, size_t k,
+    bitcask_search_fields_result_t** out, bitcask_fault_t* fault);
+BITCASK_API bitcask_error_t bitcask_search_fields_ex_filtered(
+    bitcask_t* cask, const char* query, size_t k,
+    const bitcask_meta_filter_t* filter,
+    bitcask_search_fields_result_t** out, bitcask_fault_t* fault);
+BITCASK_API void bitcask_search_fields_result_free(
+    bitcask_search_fields_result_t* result);
+```
+
+命中与打分同 `bitcask_search_fields`，另外给出每条命中落在哪些字段。结果为 `{hits, count}`，用
+`bitcask_search_fields_result_free` 一次释放。还要片段时用 §13.13c。
 
 ### 13.6b `bitcask_search_fields_bm25f`（BM25F 多字段，S83）
 

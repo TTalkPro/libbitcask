@@ -8,7 +8,7 @@
 - 通用常量与 record / hint / DocValue 布局：`include/bitcask/format.hpp`
 - 编解码：`src/fileops/codec.cpp`
 - 文件抽象：`include/bitcask/data_file.hpp` + `src/fileops/data_file.cpp`、
-  `include/bitcask/hint_file.hpp` + `src/fileops/hint_file.cpp`
+  （hint 文件已停写，历史格式见 §六）
 - Meta 文件：`include/bitcask/meta_file.hpp` + `src/cask/meta_file.cpp`
 - 字段名注册表：`include/bitcask/field_schema.hpp`
 - DocMap / Index：`include/bitcask/index.hpp` + `src/keydir/index.cpp`
@@ -27,25 +27,26 @@ CRC 多项式统一为 zlib / IEEE 802.3，与 `erlang:crc32/1` bit-identical，
 
 - **数据 / 元数据**（不可丢）：`bitcask.meta`、`<tstamp>.bitcask.data`、
   `bitcask.write.lock`、`bitcask.merge.lock`、`field.schema`
-- **派生缓存**（可 fold 重建）：`<tstamp>.bitcask.hint`、各 `*.ckpt` /
-  `*.prev` / `*.d<seq>`、`index.manifest`、`kv.keydir.ckpt`、`search.vec`、
+- **派生缓存**（可 fold 重建）：各 `*.ckpt` /
+  `*.prev` / `*.d<seq>`、`index.manifest`、`search.vec`、
   `search.qc8`、`kv.oki.seg-<gen>` / `kv.oki.manifest`（OKI 有序 key 索引）
 
 派生缓存的校验失败一律丢弃 → 退全量 fold，不会影响正确性。
 
-### 1.1 数据 / hint 文件
+> **已停用的文件**：7.0.0 起不再写 `<tstamp>.bitcask.hint` 与 `kv.keydir.ckpt`。旧目录里留下的 hint 文件在
+> 首次可写打开时删除。下文涉及它们的内容（§六、§7.3、§15.4 的 BCKS）只用来识别旧目录。
+
+### 1.1 数据文件
 
 | 角色 | 文件名 | 创建方 | 模式 |
 |------|--------|--------|------|
 | 数据 record 流 | `<tstamp>.bitcask.data` | writer | append-only |
-| 数据并行索引 | `<tstamp>.bitcask.hint` | writer | append-only |
 
-`tstamp` 是单调递增的全局 counter（不是 wall clock），由 `KeyDirRegistry` 跨
-open/close 持久化分配。解析与拼装见 `fileops::mk_data_filename` /
-`mk_hint_filename` / `parse_data_tstamp`（位于 `src/fileops/data_file.cpp`）：
+`tstamp` 是单调递增的全局 counter（不是 wall clock），由 `IndexAuthority` 分配，
+`IndexRegistry` 在同一进程内跨 close / open 保留最大值。解析与拼装见 `fileops::mk_data_filename` /
+`parse_data_tstamp`（位于 `src/fileops/data_file.cpp`）：
 
 - `mk_data_filename(dir, tstamp)` → `<dir>/<tstamp>.bitcask.data`
-- `mk_hint_filename(data_path)` → 把 `.bitcask.data` 后缀替换为 `.bitcask.hint`
 - `parse_data_tstamp(filename)` → 从 `<tstamp>.bitcask.data` 末尾抠出 tstamp
 
 数据文件生命周期：
@@ -53,12 +54,9 @@ open/close 持久化分配。解析与拼装见 `fileops::mk_data_filename` /
 1. **创建**：`Cask::open` 首次以 `Mode::kCreate` 打开；对应 `DataFile::open`。
 2. **追加**：`write()` 推进 `current_offset_`；writer 单线程串行（接口在头
    `bitcask/data_file.hpp` 注释中明确「写不可并发」）。
-3. **封口**：merge 把 sealed 文件 rename 为 `<tstamp>.bitcask.merged`，再
-   atomic rename 覆盖回 `<tstamp>.bitcask.data`。
-4. **删除**：merge 完成或失败回滚后由后台清理。
-
-Hint 文件与数据文件一一对应；hint 是可重建的派生索引，崩溃丢失只会让恢复
-回退到 `fold(data)` 重建 keydir。
+3. **封口**：写满 `max_file_size`、关库或压缩时同步落盘，此后只读。
+4. **删除**：merge 把活记录写进新编号的数据文件，新位置落盘后再删旧文件；
+   仍被读者占用的旧文件留到之后删。
 
 ### 1.2 目录级元数据与锁
 
@@ -70,9 +68,9 @@ Hint 文件与数据文件一一对应；hint 是可重建的派生索引，崩�
 | `field.schema` | 字段名 ↔ field id 注册表（schema interning） |
 
 `bitcask.write.lock` 与 `bitcask.merge.lock` 由 `lock::FileLock` 提供进程间
-互斥语义（头 `bitcask/file_lock.hpp`），通过 fcntl(F_SETLK) 实现。锁本身含
-stale 检测（写入者 PID）+ PID 行 + 持锁文件 fd 三要素。路径字面量在
-`cask.cpp::acquire_writer_lock` / `acquire_merge_lock` 处拼装。
+互斥语义（头 `bitcask/file_lock.hpp`）：靠「锁文件已存在就创建失败」互斥，释放时删除，不用 flock / fcntl。
+文件里记持有者 PID，持有进程已死时由后来者接管。路径字面量在
+`cask.cpp` 的 `Cask::acquire_open_locks` 处拼装。
 
 `bitcask.meta` 由 `meta::read_meta` / `write_meta` 在 open / 首次配置时创建。
 `field.schema` 在 `cask_recovery.cpp` 与 cask 构造路径分别调
@@ -90,12 +88,11 @@ stale 检测（写入者 PID）+ PID 行 + 持锁文件 fd 三要素。路径字
 | `docmap.ckpt` / `.prev` / `.d<seq>` | 文档身份表组件（kDocmapDeltaV3 段） |
 | `search.ckpt` / `.prev` / `.d<seq>` | legacy 单文件 ckpt（S17-5 起迁移路径） |
 | `index.manifest` | 三组件 ckpt 的提交点 + 链长 |
-| `kv.keydir.ckpt` | keydir 快照（BCKS v3 全量；**v4 = Level B 缓存子集**，S36） |
 | `search.vec` | HNSW f32 payload（BCVP） |
 | `search.qc8` | HNSW int8 量化码字 payload（BCQ8） |
-| `kv.oki.seg-<gen>` | OKI run：有序 key 索引段（BCOK v1/**v2**，见 §十五） |
+| `kv.oki.seg-<gen>` | OKI run：有序 key 索引段（BCOK，现行写 v3，见 §十五） |
 | `kv.oki.spill-<gen>-<n>` | OKI 外排重建的临时分段（崩溃残件由 sweep 清理） |
-| `kv.oki.manifest` | OKI 提交点：run 集合 + 覆盖水位 + 模式戳（BCOM v1-v3，见 §十五） |
+| `kv.oki.manifest` | OKI 提交点：run 集合 + 覆盖水位 + 模式戳（BCOM，现行写 v4，见 §十五） |
 
 `*.ckpt` 走 `SearchCheckpoint` 容器（见 §九）；`*.d<seq>` 是组件 delta 文件，
 链校验三元组（base_gen / prev_wm / seq）由 `CkptSectionType::kDeltaInfo` 段承
@@ -111,18 +108,11 @@ stale 检测（写入者 PID）+ PID 行 + 持锁文件 fd 三要素。路径字
 扫描器按 tstamp 升序排列 sealed 数据文件（`src/fileops/scanner.cpp`）；当前
 active 文件另由 cask 独占持有（`Cask::active_data_`），不参与扫描。
 
-`DocSlot::loc.file_id` 取的就是 tstamp 的低 32 位（`std::uint32_t`），恰好填
-满 hint v2 record 的 32-bit offset 字段旁路——`file_id` 与 data file 的 offset
+`DocSlot::loc.file_id` 取的就是 tstamp 的低 32 位（`std::uint32_t`），`file_id` 与 data file 的 offset
 一起构成 `DocLoc`。
 
-文件 rename 顺序（merge 收尾）：
-
-1. sealed data `<tstamp>.bitcask.data` → `<tstamp>.bitcask.merged`
-2. merger 产出 `<new_tstamp>.bitcask.data` 与 `<new_tstamp>.bitcask.hint`
-3. atomic rename `merged` → 删，new → 占位
-4. 清旧 hint 文件（unlink）
-
-任何中间崩溃保留 sealed 旧文件 + 新文件，下次 open 走恢复路径（fold 重建）。
+merge 收尾的顺序：先让新数据文件与新位置（OKI run + manifest）落盘，再删旧数据文件。任何一步崩溃，
+旧文件或新文件里至少有一份完整的数据，下次 open 按 manifest 恢复。
 
 ## 二、公共常量与字节序
 
@@ -146,9 +136,6 @@ active 文件另由 cask 独占持有（`Cask::active_data_`），不参与扫�
 | `kCrcOffset` / `kTypeOffset` / `kTstampOffset` / `kOrdOffset` / `kKeySzOffset` / `kValueSzOffset` | header 内各字段的字节偏移 |
 | `RecordType::kDoc` / `kTombstone` | record type u8 取值 |
 | `kMaxKeySize` / `kMaxValueSize` | Key / Value 字段上限 |
-| `kHintHeader` / `kHintTrailer` | hint 文件头/trailer 字节数 |
-| `kHintMagicV5` / `kHintTrailerMagic` | hint v5（"BCH5"）头部/trailer magic；v5 记录含 vbyte ord 差分（S33 flag-day，布局详注见 format.hpp） |
-| `kHintMagicV4` | 旧纪元（"BCH4"）识别用——库内无读端，仅拒收/工具 |
 | `kDocValueVersion` | DocValue 二进制格式版本（当前 = 4：ExpiryAt u64） |
 | `kDocValueHeaderSize` | DocValue 头字节数（Ver + Flags = 2） |
 | `kFlagHasVector` / `kFlagHasText` / `kFlagHasMeta` / `kFlagVecQuantized` / `kFlagHasFields` / `kFlagHasExpiry` | DocValue Flags 位 |
@@ -163,7 +150,6 @@ Hint CRC32 与 data CRC32 用同一多项式（zlib/IEEE 802.3），由 `bitcask
 | 文件族 | 用到的 format 常量 |
 |--------|-------------------|
 | `<tstamp>.bitcask.data` | `kHeaderSize`、`kMaxKeySize`、`kMaxValueSize`、`RecordType::*` |
-| `<tstamp>.bitcask.hint` | `kHintMagicV5`、`kHintTrailerMagic`、`kHintHeader` + `kHintTrailer`（仅 v5；旧纪元无读端） |
 | DocValue（嵌在 data record value 段） | `kDocValueVersion`、`kDocValueHeaderSize`、`kFlag*`、`kQuantizedVersion` |
 | `bitcask.meta` | 用自己的 `kMetaMagicSize` 等（见 §三） |
 | `field.schema` | 用自己的 `kMagic` / `kVersion` / `kHeaderSize`（见 §八） |
@@ -187,7 +173,7 @@ Hint CRC32 与 data CRC32 用同一多项式（zlib/IEEE 802.3），由 `bitcask
 查表实现——两者输出 bit-identical，保证现有 data file / hint file 的 on-disk
 CRC 与历史数据兼容。
 
-## 三、`bitcask.meta` v5/v6
+## 三、`bitcask.meta` v5/v6/v7
 
 目录级配置文件，定位库运行模式与向量配置。本节对应头 `bitcask/meta_file.hpp`
 与 `src/cask/meta_file.cpp` 的 `kMetaFileSize = 18`。
@@ -197,7 +183,7 @@ CRC 与历史数据兼容。
 ```
 偏移 字节  字段           编码         含义
  0   4    magic           ASCII       4 字节 "BCME"（无 null 终止符）
- 4   1    Version         u8          = 5（kMetaVersion）或 6（S35 原子批纪元，懒升级）
+ 4   1    Version         u8          = 5（kMetaVersion）、6（S35 原子批纪元）或 7（S62 meta 字符串数组纪元，蕴含 v6）；6 / 7 懒升级
  5   1    Mode            u8          0 = kKV / 1 = kIndex
  6   1    VecMetric       u8          见下表
  7   2    VecDim          u16 LE      向量维度，0 = 无向量
@@ -218,8 +204,8 @@ CRC 与历史数据兼容。
 - `kMetaVecMetricOffset = 6` / `kMetaVecDimOffset = 7` / `kMetaVecQuantOffset = 9`
   / `kMetaVecInmemInt8Offset = 10`
 - `kMetaReservedSize = 12` / `kMetaCrcOffset = 14` / `kMetaCrcCoverLen = 14`
-- `kMetaVersion = 5` / `kMetaVersionBatch = 6`（写端按 `MetaConfig::version`
-  写 5 或 6；目录创建恒 5，首次 `put_batch_atomic` 前懒升 6——见 §4.5）
+- `kMetaVersion = 5` / `kMetaVersionBatch = 6` / `kMetaVersionMultiValue = 7`（写端按 `MetaConfig::version`
+  写；首次写入字符串数组 meta 前升 7；目录创建恒 5，首次 `put_batch_atomic` 前懒升 6——见 §4.5）
 
 ### 3.1b 可选尾段（6.6.0，C1：analyzer 配置指纹）
 
@@ -268,12 +254,12 @@ config"}`。
 | 1 | 大端 legacy 格式 → 干净拒绝（错误码 `0`, message 提示重建） |
 | 2/3 | u32-tstamp 纪元（record 布局不兼容）→ 干净拒绝，message 提示重建 |
 | 4 | ord-less-hint 纪元（data 布局相同，仅 hint 无 ord）→ 干净拒绝，message 提示 `bitcask_migrate hintord`（离线迁移即可，无需重建） |
-| 5/6 | 校验 CRC32（前 14 字节覆盖）→ 不匹配返回「CRC mismatch (corrupt)」；v6 = v5 + 目录可能含 `kBatchHeader` 记录（S35） |
+| 5/6/7 | 校验 CRC32（前 14 字节覆盖）→ 不匹配返回「CRC mismatch (corrupt)」；v6 = v5 + 目录可能含 `kBatchHeader` 记录（S35）；v7 = v6 + meta 段可能含字符串数组（S62） |
 
 字段校验顺序：
 
 1. magic（4 字节 `BCME`）
-2. Ver ∈ {5, 6}，拒绝 1/2/3（u32 纪元）/4（ord-less-hint 纪元）与未知版本
+2. Ver ∈ {5, 6, 7}，拒绝 1/2/3（u32 纪元）/4（ord-less-hint 纪元）与未知版本
 3. CRC32 必须匹配 `kMetaCrcCoverLen = 14`
 4. Mode ∈ {0, 1}，未知返回 `unknown mode`
 5. VecMetric ∈ {0, 1, 2, 3}，未知返回 `unknown vector metric`
@@ -296,7 +282,6 @@ config"}`。
   大端 meta 文件混淆。
 - Ver=1 显式拒绝并提示 rebuild——绝不静默把大端字节按小端读坏（设计意图
   见 `meta_file.cpp` 的注释与错误消息）。
-- 旧 v2 文件（无 CRC）继续可读，但写端恒写 v3；下次成功 save 即升级。
 
 跨目录迁移工具 `tools/migrate_le` 同时迁 `bitcask.meta` 与所有
 `.bitcask.data` / `.bitcask.hint`，对每文件独立大小端读 + 重写写。
@@ -566,11 +551,12 @@ ExpiryAt : u64 LE    绝对 unix 秒；0 = 永不（不写段）（v4 起 u64）
 - `expiry_at = 0` 不写 expiry 段（等价于「永不过期」，与解码端的 0 默认值
   一致）。
 
-## 六、Hint 文件：v5（BCH5）
+## 六、Hint 文件：v5（BCH5，历史格式）
+
+> 7.0.0 起不再读写 hint 文件，相关代码已删除；本节只供识别旧目录。
 
 Hint 是 data file 的并行索引：fold(hint) 重建 keydir 只读 key + 元数据，省
-掉绝大部分 I/O。本节对应头 `bitcask/hint_file.hpp` 与 `format.hpp` 的 hint
-注释。
+掉绝大部分 I/O。各常量曾在 `format.hpp`，现已随代码删除。
 
 **纪元**：S33 flag-day 起写端恒写 v5、读端**只认 v5**。v2（18B 定宽）/ v3
 （BCH3）/ v4（BCH4）的编解码已整体删除——`kHintMagicV4` 只保留作旧纪元的
@@ -668,7 +654,7 @@ magic 字符串。读端看见 `RecordType::kTombstone` 即按墓碑处理。
 ```
 目的：告诉 merger「我是因为 file_id=N 的那条 entry 才存在；如果那条 entry
      已经不存在（被其他 tombstone 移除），我这条墓碑也失去意义」。
-回退：若 key 不在 keydir，或当前 entry 的 file_id == 0，则降级为 v0（空 value）。
+回退：若 key 不在索引里，或当前 entry 的 file_id == 0，则降级为 v0（空 value）。
 ```
 
 实现细节（`cask.cpp::remove`）：用 `tombstone_version == 2` 时，从 keydir
@@ -679,7 +665,7 @@ magic 字符串。读端看见 `RecordType::kTombstone` 即按墓碑处理。
 merge 时把 shadow file_id 当 hint 信息用于决定「这条墓碑能否随原 entry 一同
 回收」。
 
-### 7.3 hint 侧墓碑标记
+### 7.3 hint 侧墓碑标记（历史格式）
 
 hint 文件独立标记墓碑（与 data file 的 v0/v2 编码正交）：
 
@@ -691,20 +677,6 @@ hint 文件独立标记墓碑（与 data file 的 v0/v2 编码正交）：
 `fold(hint)` 重建 keydir 时，墓碑记录触发 `keydir_->remove(key, tstamp)` 而
 非 `put`。
 
-### 7.4 keydir 内存墓哨
-
-keydir 内部另外维护两类内存墓碑（与磁盘 record 无关，见头
-`bitcask/keydir.hpp` 及 `src/keydir/keydir.cpp`）：
-
-- `sibling tombstone`：fold 期间删除已存在 key 时，往 sibling 链头部插入
-  的墓哨 revision。三个 sentinel 字段同时取 `kMaxFileId / kMaxSize /
-  kMaxOffset` —— `make_sibling_tombstone` / `is_sibling_tombstone` 检测。
-- `pending tombstone`：写入 `pending_` map 的墓碑标记。仅以
-  `offset == kMaxOffset` 一个字段判别（`is_pending_tombstone`）。
-
-两类墓碑都是为了把「fold 期间临时 key」与「持久墓碑 record」在 keydir 内
-部统一表达，避免 fold 期间 keydir 半边写坏。`CaskIter::next(include_tombstones
-= true)` 时两类墓碑都作为带 `is_tombstone = true` 的 `EntryProxy` 返回。
 
 ## 八、Schema 注册表（field.schema）
 
@@ -1103,14 +1075,14 @@ HNSW 每访问一个节点过滤时调用一次（热路径）——`meta_lookup
 ### 13.1 bitcask.write.lock
 
 `Cask::open(opts_.read_write == true)` 路径创建。文件内容：写入者 PID（ASCII
-十进制 + '\n'）。`lock::FileLock` 提供进程间互斥（fcntl F_SETLK），位于头
+十进制 + '\n'）。`lock::FileLock` 提供进程间互斥（见 §1.2），位于头
 `bitcask/file_lock.hpp`。
 
 语义：
 
-- 持锁者写入 PID；释放即 fclose。
+- 锁文件一出现就带着 PID（先写临时文件再不覆盖地改名）；释放时关闭并删除。
 - stale 检测：若锁文件存在但持锁 PID 已死（kill(pid, 0) == ESRCH），caller
-  可回收并重抢（实现见 `acquire_writer_lock`）。
+  可回收并重抢（实现见 `cask.cpp` 的 `acquire_lock_file`）。
 - 多进程不允许同持此锁；merger 不抢（由 §13.2 独立）。
 
 ### 13.2 bitcask.merge.lock
@@ -1121,7 +1093,7 @@ HNSW 每访问一个节点过滤时调用一次（热路径）——`meta_lookup
 文件内容同样是 PID 行；stale 检测同样由 `FileLock` 提供。
 
 持锁者由 `tools/migrate_le` 与 `Cask` 的 merge 线程创建；冲突时
-`acquire_merge_lock` 返回错误 → caller 退避重试或报错。
+`Cask::open` 返回 `kWriteLocked` → caller 退避重试或报错。
 
 ## 十四、LE-only flag-day
 
@@ -1155,10 +1127,10 @@ bitcask_migrate hintord  <src> <dst>    # 无 ord hint 纪元（meta v4）→ �
   kDoc 的 DocValue v3→v4 转码（Ver 字节 + 尾部 expiry 段 u32→u64）；
   meta 2/3→5；field.schema 格式未变,原样拷贝。
 - `hintord`（S33 flag-day）：**data 字节零改动**——硬链接（跨设备退化为拷
-  贝）src 的 data 文件到 dst，再 `DataFile::fold` 重扫生成 BCH5 hint；
+  贝）src 的 data 文件到 dst，不生成 hint；
   meta 4→5 最后写 = commit point（无 meta 的 dst 不可开 ⟹ 幂等，中途 kill
   重跑即可）。
-- 三者都从迁移后的 data 重生成 hint（BCH5，§六）；OKI（§十五）是派生缓存，
+- 三者都不生成 hint；OKI（§十五）是派生缓存，
   不迁移——dst 首次以读写方式 open 时自动重建。
 
 均为非破坏性（只读 src、只写 dst）。迁移仅动 meta / data / hint /
@@ -1170,28 +1142,24 @@ field.schema；ckpt / seg / wal 等可重建文件由新库首开走 fold 重建
 
 S33 引入的**旁挂有序 key 索引**（WiscKey 式）：让 `[lo, hi)` 范围扫描从
 O(全表) 降到 O(range)。两类文件皆为**派生缓存**——任何校验不过一律整体
-弃用 + 重建，正确性由哈希 keydir 兜底。对应头 `bitcask/oki_run.hpp`，
+弃用 + 重建，正确性由数据文件兜底。对应头 `bitcask/oki_run.hpp`，
 运行态见 `bitcask/oki_state.hpp`，设计见
 [`ordered-key-index-design-zh.md`](ordered-key-index-design-zh.md)。
 
 | 文件 | 角色 |
 |------|------|
-| `kv.oki.seg-<gen>` | run：按 key 升序的不可变条目流（"BCOK" v1）|
-| `kv.oki.manifest`  | run 集合 + 覆盖水位 + Level B 模式戳，**唯一 commit point**（"BCOM" v1/v2/**v3**）|
+| `kv.oki.seg-<gen>` | run：按 key 升序的不可变条目流（"BCOK"，现行写 v3）|
+| `kv.oki.manifest`  | run 集合 + 覆盖水位 + Level B 模式戳，**唯一 commit point**（"BCOM"，现行写 v4）|
 
-**v1 条目只存 `(key, ord, tomb)`，不存位置信息**——range 查询逐 key 回查
-哈希 keydir 取权威位置与活性，merge 搬迁与 OKI 零交互，run 允许陈旧
-（Level A 语义）。**v2（S36，Level B）条目携全字段位置 + run 内嵌
-bloom**——组合视图（缓存 → memdelta → runs）自身即点查权威，keydir 降级
-为热点缓存（`CaskOptions::keydir_cache_entries` opt-in）。读端 v1/v2 双
-支持；写端：点查开启（影子对拍 / Level B）时 flush/rebuild 恒写 v2。
+OKI 是查找 key 的唯一权威，内存里没有全量哈希索引。v1 条目只存 `(key, ord, tomb)`，不能用于点查；v2 起条目带完整位置并内嵌
+bloom；v3 又给每个数据块加了独立 CRC。读端三版都认，写端写 v3；目录里混有 v1 run 时整体重建。
 
-### 15.1 run 布局（`kv.oki.seg-<gen>`，"BCOK" v1 / v2）
+### 15.1 run 布局（`kv.oki.seg-<gen>`，"BCOK" v1 / v2 / v3）
 
 ```
 头部 8 字节（kRunHeaderSize）：
   0..3   Magic    u32 LE = kRunMagic  (ASCII "BCOK")
-  4..7   Version  u32 LE = 1（kRunVersion）或 2（kRunVersion2，S36）
+  4..7   Version  u32 LE = 1（kRunVersion）、2（kRunVersion2）或 3（kRunVersion3）
 
 数据块区（块目标 ~4 KiB = kDefaultBlockBytes，块界由稀疏索引给出）：
   **每块解码状态复位**（prev_key = "" / prev_ord = 0 / prev_tstamp = 0）
@@ -1202,8 +1170,8 @@ bloom**——组合视图（缓存 → memdelta → runs）自身即点查权威
     suffix     : [suffix_len]
     ord_delta  : VByte  ord − prev_ord（u64 二补数回绕，同 hint v5 语义）
     flags      : u8     bit0 = tomb（kFlagTomb）
-                        bit1 = has_loc（kFlagHasLoc，仅 v2）；其余位保留
-  v2 且 has_loc 时追加（墓碑行免位置字段，省 ~20B/行）：
+                        bit1 = has_loc（kFlagHasLoc，v2 起）；其余位保留
+  v2 起且 has_loc 时追加（墓碑行免位置字段，省 ~20B/行）：
     file_id      : VByte
     total_sz     : VByte
     offset       : VByte
@@ -1211,15 +1179,17 @@ bloom**——组合视图（缓存 → memdelta → runs）自身即点查权威
 
 稀疏索引区：
   count u32 LE + count × { [VByte klen][块首 key 字节][block_off u64 LE] }
+  v3 每条再追加 [block_crc u32 LE]
 
-bloom 区（仅 v2；内嵌而非 sidecar——同一次原子落盘、同一 CRC 覆盖）：
+bloom 区（v2 起；内嵌而非 sidecar——同一次原子落盘、同一 CRC 覆盖）：
   [n_bits u64 LE][k u8][位数组 ceil(n_bits/8) 字节]
-  参数钉进格式：10 bits/key（kBloomBitsPerEntry）、k = 7（kBloomHashes）、
+  位数与哈希数存在文件里，读端按文件读取；现行写入 16 bits/key、11 个哈希，
   双哈希 = FNV-1a64 + splitmix64。open 时随稀疏索引一并载入内存。
 
-trailer：v1 24 字节（kRunTrailerSize）/ v2 32 字节（kRunTrailerSizeV2）：
-  [entry_count u64][index_off u64][bloom_off u64（仅 v2）]
-  [CRC32 u32 覆盖 [0, size-8)][Magic u32 = kRunTrailerMagic ("BCOE")]
+trailer：v1 24 字节（kRunTrailerSize）/ v2、v3 32 字节（kRunTrailerSizeV2）：
+  [entry_count u64][index_off u64][bloom_off u64（v2 起）]
+  [CRC32 u32][Magic u32 = kRunTrailerMagic ("BCOE")]
+  CRC 范围：v1 / v2 覆盖 [0, size-8)；v3 只覆盖数据块以外的元数据，数据块各有自己的 CRC
 ```
 
 - **未知 flags 位 fail-fast**：读端遇 `flags & ~kKnownFlagsMask(V2)` 立刻
@@ -1229,13 +1199,15 @@ trailer：v1 24 字节（kRunTrailerSize）/ v2 32 字节（kRunTrailerSizeV2）
   6.2 B/key 见下。同 ord 冲突用 **(ord, run gen)** 字典序胜出——搬迁行
   恒落更高 gen；epoch 刻意不落盘（会话内计数器，快照丢失重计后会永久
   压住新行）。
-- **eager CRC**：`OkiRunReader::open` 全文件校验后才可用（派生缓存，安全
-  优先；大 run 的惰性/分块校验属后续优化）。稀疏索引载入内存，Cursor 按块
+- **校验时机**：v1 / v2 打开时校验整个文件；v3 打开时只校验元数据，数据块首次读到时再校验。稀疏索引载入内存，Cursor 按块
   `pread`——Reader 不可变，多线程可各持 Cursor 并发读。
 - 有序 key 的公共前缀差分对 `prefix:id` 形态收益显著：实测 11B key、10 万
   条的 run ≈ 6.2 B/key（`bench/range_bench.cpp` 的 `BM_Oki_MemProbe`）。
 
-### 15.2 manifest 布局（`kv.oki.manifest`，"BCOM" v1 / v2 / v3）
+### 15.2 manifest 布局（`kv.oki.manifest`，"BCOM" v1–v4）
+
+> 下面画的是 v1–v3。v4（S43）在 v3 布局上加了结构化元数据段（全局计数与逐文件统计），字段见
+> `src/fileops/oki_run.cpp` 的 manifest 编解码；元数据可用时写端写 v4，读端四版都认。
 
 ```
 [0..3]    Magic  u32 LE = kManifestMagic (ASCII "BCOM")
@@ -1267,38 +1239,32 @@ Count × { gen u64 LE | cover_ord u64 LE
 
 ### 15.3 生命周期与重建
 
-- **写挂钩**收敛在 `KeyDir::put` / `remove` 的咽喉点（Cask 各写路径零改
-  动）→ memdelta（内存有序增量；S36-2 起行携全字段位置）。点查开启时挂
+- **写入**经 `IndexAuthority::apply_put` / `apply_remove` 进入 memdelta（内存有序增量；S36-2 起行携全字段位置）。点查开启时挂
   钩**入锁**（分片锁内完成 append——「哈希可见 ⟺ 已入组合视图」，逐出
   安全性的根基，S36-4）；merge 搬迁 / TTL 删除以 `append_update` 绕水位
   门入 delta（仅点查开启时收——Level A 维持零交互）。
 - **同 key 胜出全链路 = max (ord, 到达序)**：flush/读视图 stable 排序取
   末、run 间 (ord, gen) 字典序、外排 (ord, spill 序)——同构一条规则。
 - **flush**：memdelta 前缀拷贝 → 排序去重（墓碑保留为 tomb 行）→ 写新
-  run（点查开启时恒 v2）→ 写 manifest → 推进 wm → 删已固化前缀（IO 期间
-  行仍在 delta，点查无不可见窗口）。恒在 `write_keydir_snapshot` 之后同
-  站点搭车（close / merge 收尾 / checkpoint）；写路径另有 1M 行 / 64MiB
-  阈值同步 flush。**B1 持久性过滤**（S36-5）：loc 越过其文件已 fsync 水位
+  run（BCOK v3）→ 写 manifest → 推进 wm → 删已固化前缀（IO 期间
+  行仍在 delta，点查无不可见窗口）。恒在 close / merge 收尾 / checkpoint 时；写路径上增量达到 1M 行 / 64 MiB 时交后台线程 flush，
+  涨到两倍阈值才由写者自己同步做。**B1 持久性过滤**（S36-5）：loc 越过其文件已 fsync 水位
   的行持留在 delta（run 自身 fsync 落盘，不得引用可能随掉电蒸发的字节），
   待持久水位推进后再固化；封口（roll/close）即 fsync 的「sealed ⟹
   durable」不变量使持留只发生在 active 尾巴。
 - **merge 收尾序**（S36-5）：Level B 下搬迁行 flush **先于**输入 unlink
   ——任意崩溃点：行在 run（新位置）或输入仍在（旧位置可读，内容相同）；
   flush 失败则跳过 unlink，空间下轮回收。
-- **重建**：open 收尾若 `wm < 快照实载条目 ord 覆盖界`、manifest 缺失/
-  损坏、或 Level B 开启而 manifest 未带戳 → 遍历 keydir 活 key 经
+- **重建**：open 收尾若 manifest 与数据文件对不上、缺失/
+  损坏、或 Level B 开启而 manifest 未带戳 → 扫描数据文件，经
   **SpillingRunBuilder 外排**（64MiB 分段 spill `kv.oki.spill-*` + k 路
   归并，500 万行峰值 RSS 83MB）写单 run（只在读写句柄做，best-effort 不
   阻断 open）。迁移产物（`hintord` 的 dst）首开即走这条路。
-- **run 归并**（「极简两层」）：flush 提交后 run 数 > 8（`kCompactRunLimit`）
-  → 把**全部** run k 路归并成单个新 run（同 key 取 max-ord），manifest 一次
-  提交。不做 leveled compaction——OKI 条目不含 value，全归并 1 亿 key 也就
-  ~1-2GB 顺序 IO。不归并的话 run 数 = flush 次数（close / merge 收尾 /
-  checkpoint 各一次）线性增长：每 run 一个常驻 fd + open 期全文件 CRC +
-  range 多一路归并。
+- **run 归并**（S44 起分级）：按大小选一段最新的连续后缀归并，目标是常驻 run 不超过 6 个；底座不足约
+  100 万行的小库在 run 数超过 8 时全归并。选段规则见 `include/bitcask/detail/oki_compaction_policy.hpp`。
 - **墓碑在全归并时真正丢弃**（其余时候以 tomb 行保留）。**仅全归并成立**：
   同 key 的 put 行与 tomb 行必定同在本次归并里，胜出者是 tomb 则两行一起丢，
-  不会留下被抵消掉的陈旧 put 行。改成部分归并则此条必须收回。
+  不会留下被抵消掉的陈旧 put 行；只归并一段后缀时墓碑照样保留。
 - **零活 key 的重建不落空 run**（空库 / 全删）：manifest 记 0 个 run +
   `wm = cover_ord` 即完整语义，不留空文件与常驻 fd。
 - rebuild 提交后**按目录扫描**清理一切非本次 run 的 `kv.oki.seg-*`（而非只
@@ -1306,7 +1272,10 @@ Count × { gen u64 LE | cover_ord u64 LE
   不在内存里，只删列表会留下永不回收的孤儿）。在途 ReadView 持
   `shared_ptr<Reader>`，POSIX 语义下已开 fd 仍可读完——无需显式引用计数。
 
-### 15.4 Level B：组合视图点查与 BCKS v4（S36）
+### 15.4 Level B：组合视图点查与 BCKS v4（S36，部分已停用）
+
+> S43（7.0.0）起所有库的点查都走组合视图（memdelta → frozen 段 → run），内存里不再有全量键索引或热点缓存，
+> 也不再生成 `kv.keydir.ckpt`。本节的缓存、逐出与 BCKS 内容是 S36 的历史设计；B1 持久水位仍然有效。
 
 `CaskOptions::keydir_cache_entries > 0` 时 keydir 降级为热点缓存（超预算
 分片内采样逐出），点查权威 = **缓存 → memdelta（辅助哈希）→ v2 runs
@@ -1343,7 +1312,7 @@ wm（缺席条目可由组合视图兜底）。Level B 关闭恒写 v3（全量�
 | `component_ckpt.hpp` | `bitcask::ckpt` | `ChainState`、`DeltaSaveResult`、`LoadResult` |
 | `meta_codec.hpp` | `bitcask::meta` | `MetaType::*`、`kMetaFormatVersion` |
 | `index.hpp` | `bitcask::index` | `DocLoc`、`DocSlot`、`DocHit`、`IndexInfo`、`kChunkOrds` |
-| `keydir.hpp` | `bitcask::keydir` | `kMaxFileId`、`kMaxSize`、`kMaxOffset`（sentinel 三联） |
+| `oki_run.hpp` | `bitcask::oki` | `kRunMagic`、`kRunVersion3`、`kManifestMagic`、`kManifestVersion4` |
 
 ## 附录 B：完整文件清单
 
@@ -1361,16 +1330,16 @@ wm（缺席条目可由组合视图兜底）。Level B 关闭恒写 v3（全量�
 
 | 文件 | 字节结构来源 |
 |------|-------------|
-| `<tstamp>.bitcask.hint` | §六 |
+| `<tstamp>.bitcask.hint` | §六（历史，已停写）|
 | `bm25.ckpt` / `.prev` / `.d<seq>` | §九 |
 | `vec.ckpt` / `.prev` / `.d<seq>` | §九 |
 | `docmap.ckpt` / `.prev` / `.d<seq>` | §九 + §十 |
 | `search.ckpt` / `.prev` | §九（legacy） |
 | `search.vec` / `search.qc8` | HNSW payload 容器（mmap） |
-| `kv.keydir.ckpt` | keydir 快照（BCKS v3 全量；**v4 = Level B 缓存子集**，S36） |
+| `kv.keydir.ckpt` | 历史，已停写 |
 | `index.manifest` | 三组件 ckpt 的统一提交点 |
-| `kv.oki.seg-<gen>` | §十五（OKI run，BCOK v1/v2）|
-| `kv.oki.manifest` | §十五（OKI 提交点，BCOM v1-v3）|
+| `kv.oki.seg-<gen>` | §十五（OKI run，BCOK v1-v3）|
+| `kv.oki.manifest` | §十五（OKI 提交点，BCOM v1-v4）|
 
 ### DocValue 嵌入字段
 

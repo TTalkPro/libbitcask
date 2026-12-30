@@ -10,7 +10,7 @@ ICU 的来源（`BITCASK_ICU_PROVIDER`）与索引可复现性的关系见 [`tex
 
 | 依赖 | 版本 | 说明 | Debian/Ubuntu 包 |
 |------|------|------|------------------|
-| C++ 编译器 | GCC 13+ / Clang 17+ / **MSVC 19.4x+（VS 2022 17.6+）** | 需要 C++23 支持 | `gcc` `g++` |
+| C++ 编译器 | GCC 13+ / Clang 19+（配 libstdc++；更早的版本没有 `std::expected`）/ AppleClang 21 / **MSVC 19.4x+（VS 2022 17.6+）** | 需要 C++23 支持 | `gcc` `g++` |
 | CMake | **≥ 3.21** | 构建系统（合并静态库用 `$<TARGET_OBJECTS:>` 取 STATIC 目标对象，该用法自 3.21 起可用）| `cmake` |
 | ZLIB | v1.3.1（Windows 走子模块）| CRC32 / 数据压缩 | Linux/BSD `zlib1g-dev`；Windows 由 `third_party/zlib` 现编 |
 | oneTBB | 编译时头 ≥ 运行时 | 并发容器与并行段；普通构建用系统包 | `libtbb-dev` |
@@ -121,9 +121,21 @@ cmake -S . -B build/tsan -DCMAKE_BUILD_TYPE=Debug \
     -DBITCASK_SANITIZE=thread -DBUILD_TESTING=ON
 ```
 
+## 压力与强杀测试
+
+`bitcask_torture` 随测试一起构建（`-DBUILD_TESTING=ON`），三个平台同一份源码，不进 `check`，需要手工运行：
+
+```bash
+build/tests/bitcask_torture <空目录>                              # 全部四组，约 2 分钟
+build/tests/bitcask_torture <空目录> crash --rounds 200 --seed 3  # 只跑强杀，多跑几轮
+```
+
+它一边多线程写一边合并 / 压缩，并反复强杀进程，重开后逐 key 核对有没有丢数据、读到错值或已删除的 key 复活。
+改动写路径、合并或恢复代码后应跑一遍。Windows 上可执行文件在 `build-msvc-release\bin\`。
+
 ## `-Werror` 库构建
 
-默认关闭以避免新编译器新告警破坏下游；开启时只对 first-party 库目标生效，third_party 头（cppjieba / limonp）已标 SYSTEM 不受影响。CI `werror-lib` job 开启（GCC 13 + Release + 只建 `bitcask_static` / `bitcask_shared`）。
+默认关闭以避免新编译器新告警破坏下游；开启时只对 first-party 库目标生效，third_party 头（cppjieba / limonp）已标 SYSTEM 不受影响。CI `werror-lib` job 开启（GCC 14 + Release + 只建 `bitcask_static` / `bitcask_shared`）。
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
@@ -283,6 +295,6 @@ buildtool 完成，**需要 Python 3**，找不到会告警并回落全量数据
 ## 安装
 
 ```bash
-cmake --install build   # 头文件、libbitcask.{so,a}、bitcask_c.h
+cmake --install build   # C++ 头文件、四个 C 头文件、libbitcask.{so,a}
 ```
 

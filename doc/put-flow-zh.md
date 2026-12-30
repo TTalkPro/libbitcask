@@ -1,476 +1,248 @@
 # `put(K, V)` 完整调用链
 
-从 C API 入口一路到磁盘字节落定，再异步灌进索引流水线。每一步都标注源
-符号，方便对照阅读。
+本文从 C API 的 `bitcask_put` 开始，一直讲到返回：写到哪个文件、何时能被读到、何时
+算落盘、出错会怎样。代码位置用「文件 + 符号名」标注。
 
-本文描述的是 `bitcask_put()` 的成功路径与关键 race 处理；磁盘字节细节
-见 [`format-zh.md`](format-zh.md)；线程模型 / 锁序见
-[`concurrency-zh.md`](concurrency-zh.md)；异步索引 MapReduce 设计见
-[`async-index-pipeline.md`](../docs/design/async-index-pipeline.md)。
+相关文档：盘上字节见 [`format-zh.md`](format-zh.md)，锁和线程见
+[`concurrency-zh.md`](concurrency-zh.md)，模块清单见 [`cpp-arch.md`](cpp-arch.md)，总览见
+[`architecture-zh.md`](architecture-zh.md)。
 
----
-
-## 1. C API 入口
-
-符号：`c_api/bitcask_c.cpp::bitcask_put`
-
-1. 校验参数（`cask` / `key.data` / `value.data` 非空）。
-2. 把 `bitcask_slice_t` 包成 `std::span<const std::byte>`（零拷贝 view，
-   不复制 `key` / `value` 字节）。
-3. 调 `h->cask->put(key_span, val_span, tstamp, expiry_at)`，`h` 是持有
-   `bitcask::Cask*` 的不透明句柄；`expiry_at` 由 `tstamp` 后的一个
-   `uint32_t` 字段承载（C API 层把 per-key 过期时刻一并翻译进 4 参数）。
-4. 把 `std::expected<void, CaskFault>` 翻成 `bitcask_error_t`，并把
-   详情写入 out-param `bitcask_fault_t`（`fault == NULL` 时静默丢弃）。
-
-`bitcask_put` 在**调用方线程上同步执行**——单次 put 是确定的小工作量，
-不需要把控制权让出去；长耗时的 `merge` 由调用方自己调度。同一 handle
-多线程并发写由库内 `Cask::write_mu_` 串行化；写本就单 append WAL，
-更高写并发请按目录分片多实例。
-
----
-
-## 2. `Cask::put` —— 写入编排
-
-符号：`src/cask/cask.cpp::Cask::put`
-
-签名：
-
-```cpp
-std::expected<void, CaskFault>
-Cask::put(std::span<const std::byte> key,
-          std::span<const std::byte> value,
-          std::uint32_t tstamp = 0,
-          std::uint32_t expiry_at = 0);
-```
-
-执行序列：
-
-| # | 动作 | 失败映射 | 备注 |
-|---|------|----------|------|
-| 1 | 构造 `WriteOpGate`（`Cask::write_mu_` 外守卫，确保 close 与在途写不竞态） | — | H1 收敛：与 `close()` 的互斥等待 |
-| 2 | `std::unique_lock<std::mutex>(write_mu_)` | — | S11-W1：写路径互斥 |
-| 3 | `is_closed()` 检查 | `kClosed` | S11-W3 fail-fast |
-| 4 | `!opts_.read_write \|\| opts_.merge_only` | `kReadOnly` | |
-| 5 | `key.size() > format::kMaxKeySize`（`format::kMaxKeySize = 0xFFFF`，见 `format.hpp`） | `kKeyTooLarge` | |
-| 6 | `value.size() > format::kMaxValueSize`（`format::kMaxValueSize = 0xFFFFFFFFu`，见 `format.hpp`） | `kValueTooLarge` | |
-| 7 | `tstamp == 0` → 取 `now_sec_default()`（当前 Unix 秒） | — | |
-| 8 | `about = format::kHeaderSize + key.size() + value.size()`（`format::kHeaderSize = 23`，4B CRC + 1B type + 4B tstamp + 8B ord + 2B key_sz + 4B val_sz） | — | 用原始 `value.size()`，DocValue 多出的几字节忽略 |
-| 9 | `roll_active_if_needed(about)` | `kIo` / `kWriteLocked` | 见 §4 |
-| 10 | race 检查：`active_data_ && active_file_id_ < keydir_->biggest_file_id()` → `roll_active()` | `kIo` / `kWriteLocked` | 并发 merger 把 biggest 推过去时主动切文件，否则下一步 keydir 拒收 |
-| 11 | `ord = keydir_->alloc_ord()`（全局单调递增 `uint64_t`） | — | |
-| 12 | 构造 `OrdSkipGuard`（错误路径补 `Skip` 防 reorder buffer stall，S13-F2） | — | 失败自动析构补洞 |
-| 13 | `thread_local std::vector<std::byte> encoded; encoded.clear();` + `codec::encode_doc_value(encoded, {.text=value, .expiry_at=expiry_at})` | — | thread_local 复用，消每次 put 的 encoded 堆分配 |
-| 14 | `persisted = write_and_keydir(key, encoded, tstamp, ord)`（见 §3） | 见 §3 | |
-| 15 | `og.disarm()`（成功 ⇒ ord 已被 Add 任务覆盖，无须补 Skip） | — | |
-| 16 | `gc = maybe_group_commit()` | `kIo`（fsync 失败） | P4 组提交（见 §5） |
-| 17 | `wlk.unlock()`（**索引提交移到锁外**，H1） | — | 见 §6 |
-| 18 | `submit_index_task(IndexTask::make(IndexOp::Add, ...))` | — | 锁外异步入队 |
-| 19 | `maybe_submit_auto_checkpoint()` | best-effort | S14-1：roll 封口的异步 ckpt |
-| 20 | 返回 `gc` 错误或 `{}` | — | |
-
----
-
-## 3. `write_and_keydir` —— data → hint → keydir 三步落定
-
-符号：`src/cask/cask.cpp::Cask::write_and_keydir`
-
-返回：`std::expected<Cask::PersistedRecord, CaskFault>`
-（`PersistedRecord = {ord, offset, total_size, file_id}`）。
-
-成功路径：
-
-| 子步 | 调用 | 失败映射 |
-|------|------|----------|
-| 3.1 | `active_data_->write(RecordType::kDoc, tstamp, ord, key, encoded)` —— `pwrite(current_offset_, buf)` 后推进 | `kIo`（`errnum` 取 errno） |
-| 3.2 | `active_hint_->write(tstamp, total_size, offset, /*tomb=*/false, key)` —— 顺序 `write(buf)` + 更新 `running_crc_` | `kIo` |
-| 3.3 | `keydir_->put(key, active_file_id_, total_size, offset, tstamp, /*now=*/0, /*newest=*/true, /*expired=*/0, /*v=*/0, ord)` | — |
-| 3.4 | 返回 `PersistedRecord{ord, offset, total_size, active_file_id_}` | — |
-
-Merge race 处理（3.3 返回 `keydir::PutResult::kAlreadyExists`）：
-
-| 子步 | 动作 | 失败映射 |
-|------|------|----------|
-| 3.5 | `roll_active()` 切新 file（hint finalize + `active_data_.reset()` + `active_hint_.reset()` + 自动建新文件） | `kIo` / `kWriteLocked` |
-| 3.6 | `ord2 = keydir_->alloc_ord()` | — |
-| 3.7 | 构造 `OrdSkipGuard g2(this, ord2)`（S13-F2 守卫 ord2） | — |
-| 3.8 | 第二次 `active_data_->write(kDoc, ...)` | `kIo` |
-| 3.9 | 第二次 `active_hint_->write(...)` | `kIo` |
-| 3.10 | 第二次 `keydir_->put(... ord2)` | — |
-| 3.11 | 二次仍 `kAlreadyExists` → 上报 `kAlreadyExists`（`ord` 由 caller 守卫补 Skip，`ord2` 由 `g2` 析构补 Skip） | `kAlreadyExists` |
-| 3.12 | 否则：`submit_index_task(IndexTask::make(IndexOp::Skip, {}, ord, ...))` 填原始 ord 的洞（必须在 caller 提交 ord2 的真任务前入队，队列 FIFO 保序） | — |
-| 3.13 | `g2.disarm()`（`ord2` 由 caller 的真任务 Add 覆盖） | — |
-| 3.14 | 返回 `PersistedRecord{ord2, offset2, total_size2, active_file_id_}` | — |
-
-`ord` 在 keydir 竞争中落败、数据已写但 keydir 未收录：原始 ord 的 posting
-不会出现在倒排里（这是正确语义），同时 `Skip` 任务保证 reorder buffer
-不会因 ord 空洞永久 stall。
-
----
-
-## 4. Active writer 管理
-
-### 4.1 `roll_active_if_needed` / `roll_active`
-
-符号：`src/cask/cask.cpp::Cask::roll_active_if_needed` / `Cask::roll_active`
+## 1. 总览
 
 ```
-Cask::roll_active_if_needed(about):
-  if !active_data_              → ensure_active_writer()
-  if size + about ≤ max_file_size → no-op
-  else                          → roll_active()
-
-Cask::roll_active():
-  1. maybe_group_commit(force=true)         // P4：落旧文件尾批
-  2. active_hint_->finalize()                // 写 hint trailer（CRC32）
-  3. active_data_.reset()  // 持 read_cache_mu_ 排他
-     active_hint_.reset()
-  4. auto_ckpt_pending_ = true              // S14-1：封口 = ckpt 锚点
-  5. ensure_active_writer()                 // 拿新 file_id + 建新文件
+bitcask_put                                   c_api/bitcask_kv.cpp
+  └─ Cask::put                                src/cask/cask.cpp
+       ├─ 检查状态与长度、编码记录            锁外，各线程并行
+       ├─ submit_group_commit                 入队，等结果或当 leader
+       │    └─ process_gc_batch_locked        leader 持 write_mu_
+       │         └─ process_one_gc_round_locked
+       │              ├─ 需要时换文件         roll_active / roll_active_if_needed
+       │              ├─ 分配 ord、补进记录   alloc_ord / patch_data_record_ord
+       │              ├─ 一次写入多条         DataFile::write_encoded
+       │              ├─ 逐条登记索引         IndexAuthority::apply_put
+       │              │    └─ 被拒则重写      write_and_keydir
+       │              └─ 按次数落盘           maybe_group_commit
+       ├─ submit_index_task                   锁外；只有检索库有实际工作
+       ├─ maybe_submit_auto_checkpoint        锁外；只有检索库
+       └─ 返回
 ```
 
-`CaskOptions::max_file_size = 2 GiB`（`cask.hpp`）为软上限；`put_batch`
-允许巨批突破（见 §8）。
+三个时间点要分清：
 
-### 4.2 `ensure_active_writer`
-
-符号：`src/cask/cask.cpp::Cask::ensure_active_writer`
-
-```
-1. if active_data_ → return
-2. if !opts_.read_write              → kReadOnly
-3. if opts_.merge_only               → kReadOnly（merger 自己用 keydir->increment_file_id 分配输出文件）
-4. if !write_lock_:
-     fl = acquire_writer_lock(dirname_)
-        // O_CREAT|O_EXCL 创建 bitcask.write.lock
-        // EEXIST → try_remove_stale_lock：
-        //   读锁 → 解析 pid → kill(pid, 0) 探活
-        //   死了 → unlink + 重试
-        //   活着 → kWriteLocked
-     write_lock_ = std::move(*fl)
-5. active_file_id_ = keydir_->increment_file_id()   // 单调递增分配
-6. data_path = mk_data_filename(dirname_, active_file_id_)
-   hint_path = mk_hint_filename(data_path)
-7. df = DataFile::open(data_path, Mode::kCreate, opts_.o_sync)
-   hf = HintFile::open(hint_path, Mode::kCreate, opts_.o_sync)
-8. { std::unique_lock lk(read_cache_mu_); active_data_ = make_shared<DataFile>(...); }
-   active_hint_ = make_unique<HintFile>(...)
-9. write_lock_->write_data("<pid> <active_data_path>\n")
-   // best-effort：失败仅 log_warn，merge_only 句柄可能误把 active 纳入候选
-```
-
----
-
-## 5. `maybe_group_commit` —— P4 单写者组提交
-
-符号：`src/cask/cask.cpp::Cask::maybe_group_commit`
-
-```
-if opts_.o_sync || opts_.sync_every_n == 0 || !active_data_ → no-op
-++writes_since_sync_              // 非 force 路径
-if force ? (writes_since_sync_ > 0) : (writes_since_sync_ ≥ opts_.sync_every_n)
-  active_data_->sync()            // fsync(2)
-  writes_since_sync_ = 0
-```
-
-`CaskOptions::sync_every_n` 默认 0（关闭），`o_sync` 默认 false。
-组提交只对 **active data file** 调 fsync；hint 不在此 fsync（可由
-`fold(data)` 重建，崩溃回退）。
-
----
-
-## 6. 索引提交 —— `submit_index_task`
-
-符号：`src/cask/cask.cpp::Cask::submit_index_task`
-
-```
-if !index_pool_ || !index_lane_ → return     // KV 模式 / 未启用搜索
-index_pool_->submit(index_lane_, std::move(task))
-```
-
-`IndexTask::make(IndexOp::Add, key_view, ord, text_view, file_id, offset,
-total_size, tstamp, doc_len)` 构造 payload（见
-[`thread_pool.hpp`](../../include/bitcask/thread_pool.hpp)），由
-`IndexPool` 内部：
-
-1. 入 `tbb::concurrent_bounded_queue<IndexTask>`（容量 10240，见
-   `IndexTaskQueue`），背压由 bounded 实现。
-2. N 个 map worker 并行调 `prepare_index_task`（注册序闭包），对每条
-   IndexTask 产出 `plugin::PreparedPtr`（Text 切词 + BM25 posting +
-   Vector 量化）。
-3. per-lane reorder buffer 按 `ord` 排序，`reducer` 单线程串行 apply：
-   - 调 `TextPlugin::on_put`（`InvertedIndex::add_doc`）——按 term hash
-     分片锁插入 posting。
-   - 调 `VectorPlugin::on_put`（`HnswIndex::insert`）——单写者
-     (`atomic<NodeChunk*>` 发布 + per-node 自旋锁)。
-
-整条流水线在 worker 线程上跑，调用方线程 `put` 立即返回；可见性遵循
-near-real-time 契约，查询前 `Cask::flush_index()` / `drain_plugins()` 排
-空在途任务。失败语义详见 [`async-index-pipeline.md`](../docs/design/async-index-pipeline.md)。
-
----
-
-## 7. 完整时序示意
-
-```
-调用方线程                       C API / C++                                  磁盘
-─────────────────────────────────────────────────────────────────────────────────────
-bitcask_put(cask, K, V, 0, 0, &fault)
-  └─→ bitcask_put  (C API)
-        ├─ WriteOpGate gate(this)             ← H1：close 互斥
-        ├─ unique_lock(write_mu_)             ← S11-W1
-        ├─ is_closed()? kClosed
-        ├─ size 校验     → kKeyTooLarge / kValueTooLarge
-        ├─ tstamp = now_sec_default()         ← 若 0
-        ├─ roll_active_if_needed(about)
-        │     └─ ensure_active_writer()
-        │           ├─ acquire_writer_lock()  → kWriteLocked
-        │           ├─ DataFile::open(data_path, kCreate, o_sync)
-        │           └─ HintFile::open(hint_path, kCreate, o_sync)
-        ├─ race 检查 (file_id < biggest)       → roll_active() 切文件
-        ├─ ord = keydir_->alloc_ord()         ← 单调递增 u64
-        ├─ encode_doc_value(encoded, {.text=value, .expiry_at})
-        ├─ write_and_keydir(key, encoded, tstamp, ord)
-        │     ├─→ DataFile::write(kDoc, ...)
-        │     │     └─ pwrite(off, [CRC|Type|Tstamp|Ord|KS|VS|K|DocValue])
-        │     │                                       ━━━━ <id>.bitcask.data
-        │     ├─→ HintFile::write(tstamp, sz, off, tomb=false, key)
-        │     │     └─ write([Tstamp|KS|TSz|Off|K])     ━━━━ <id>.bitcask.hint
-        │     └─→ KeyDir::put(...)              ← 持 K 所属分片锁
-        │           └─ entries_[K] = {fid,off,tsz,ep,ts,ord}
-        ├─ maybe_group_commit()                ← sync_every_n > 0 → fsync
-        ├─ wlk.unlock()                        ← H1：索引提交移到锁外
-        ├─ submit_index_task(IndexOp::Add)     ← 入队，不阻塞
-        │     └┄(异步) IndexPool worker (reducer 串行 apply)
-        │           ├─ TextPlugin::on_put → InvertedIndex::add_doc
-        │           └─ VectorPlugin::on_put → HnswIndex::insert
-        ├─ maybe_submit_auto_checkpoint()      ← S14-1 异步 ckpt
-        └─ return gc 错误或 {}
-        return BITCASK_OK
-（索引在 worker 线程异步建立；put 返回不代表索引已就绪，
-  查询前 flush_index / drain_plugins 排空在途任务）
-```
-
-### 字节布局
-
-data record（`format::kHeaderSize = 23`）：
-
-| 偏移 | 字段 | 值 |
-|------|------|----|
-| 0 | CRC32 | 算 `Type..Value` 的 zlib CRC，写到这里（4 B） |
-| 4 | Type | `u8`：`0 = kDoc`，`1 = kTombstone` |
-| 5 | Tstamp | 小端 `u32`（4 B） |
-| 9 | Ord | 小端 `u64`（8 B）—— 单调递增的写入序号 |
-| 17 | KeySz | 小端 `u16`（2 B） |
-| 19 | ValueSz | 小端 `u32`（4 B） |
-| 23 | Key | 原样字节 |
-| 23 + KS | Value | DocValue 打包字节（kDoc 时） |
-
-CRC 覆盖 `Type..Value`（即偏移 4 起的所有内容），不包含 CRC 字段本身；
-这与 legacy 从 `Tstamp` 开始计算不同。
-
-DocValue 编码（kDoc value）—— 普通 `put(K, V)` 写入时只含 text 段：
-
-| 偏移 | 字段 | 说明 |
-|------|------|------|
-| 0 | Ver | 当前 = 3 |
-| 1 | Flags | `bit0 = has_vector` `bit1 = has_text` `bit2 = has_meta` `bit4 = has_fields` |
-| ? | 段 | 按 vector → text → meta → fields 顺序由 Flags 决定存在；长度 / 计数全 varint |
-
-hint record（18 B 固定 header）：
-
-| 偏移 | 字段 | 值 |
-|------|------|----|
-| 0 | Tstamp | 小端 `u32` |
-| 4 | KeySz | 小端 `u16` |
-| 6 | TotalSz | data record 整条字节数 |
-| 10 | Tomb\|Offset | 小端 `u64`：`(tomb << 63) \| offset` |
-| 18 | Key | 原样字节 |
-
-### 落盘顺序
-
-固定 **data → hint → keydir**。有意为之：
-
-- data 写到一半 crash → 文件尾是损坏字节，下次 open 的 `fold(data)` 会
-  跳过、`out_last_valid_end` 报告位置、cask 自动 truncate 修复。
-- data 写完但 hint 没写完 → hint trailer CRC 校验失败，cask 忽略 hint
-  退回 `fold(data)` 重建，data 是权威。
-- data + hint 都写完但 keydir 没更新（比如 cask 进程崩溃）→ 下次 open
-  重建 keydir 时会扫到这条 record，自然恢复。
-
----
-
-## 8. `Cask::put_batch` —— 1 MiB 块批写
-
-符号：`src/cask/cask.cpp::Cask::put_batch`
-
-签名：
-
-```cpp
-struct BatchItem {
-    std::span<const std::byte> key;
-    std::span<const std::byte> value;
-};
-std::expected<void, CaskFault>
-Cask::put_batch(std::span<const BatchItem> items, std::uint32_t tstamp = 0);
-```
-
-执行序列：
-
-| # | 动作 | 备注 |
-|---|------|------|
-| 1 | `WriteOpGate` + `unique_lock(write_mu_)` | 与 `put` 同 |
-| 2 | `is_closed()` / `!read_write` / `merge_only` 校验 | |
-| 3 | `items.empty()` → 直接返回 `{}` | 零长度批视为成功 |
-| 4 | 全批前置校验（key / value 大小，累加 `about`） | 校验失败零副作用 |
-| 5 | `tstamp == 0` → `now_sec_default()` | |
-| 6 | `roll_active_if_needed(about)` + race 检查（与单条 put 同） | 整批进同一 active 文件，巨批允许超 `max_file_size` |
-| 7 | 逐条 `keydir_->alloc_ord()` + `encode_doc_value(encoded, {.text=value})` + `active_data_->write_buffered(kDoc, tstamp, ord, key, encoded)` | 写入 `batch_buf_`，**不立即 pwrite**；offset 是逻辑偏移（含未落盘缓冲），确定性不依赖落盘时机 |
-| 8 | `active_data_->flush_batch()` —— 把 `batch_buf_` 一次 pwrite 出去 | 批的提交点 |
-| 9 | `!opts_.o_sync && opts_.sync_every_n > 0` → `active_data_->sync()`（fdatasync 语义） + `writes_since_sync_ = 0` | 整批视作一次组提交 |
-| 10 | 逐条 `active_hint_->write(tstamp, total_size, offset, tomb=false, key)` | hint 不在 §9 的 fsync 范围 |
-| 11 | 逐条 `keydir_->put(...)`；返回 `kAlreadyExists` 时走单条 `write_and_keydir`（内部 roll + 重试），原始 ord 由 `BatchOrdGuard` 析构补 `Skip` | merge race 处理 |
-| 12 | 重写路径走 `maybe_group_commit(force=true)` 后 `wlk.unlock()` | 锁内只补 Add 提交（队列背压兜底） |
-| 13 | 锁外 `flush_adds()` 逐条 `submit_index_task(IndexOp::Add)` + `maybe_submit_auto_checkpoint()` | H1 同单条 put |
-
-### `write_buffered` / `flush_batch`
-
-符号：`include/bitcask/data_file.hpp::DataFile::write_buffered` / `DataFile::flush_batch`
-
-`DataFile::kBatchFlushBytes = 1u << 20`（**1 MiB**）—— `batch_buf_` 累
-积 ≥ 1 MiB 触发一次 pwrite；`flush_batch()` 强制立即把剩余缓冲落盘
-并清空（容量保留复用）。批路径（`merge` 输出、`put_batch`）专用；单条
-`put` 走 `DataFile::write`（每次 pwrite），不允许走批量 API（WAL 语义要
-求每条立即可见，详见 `data_file.hpp` 注释）。
-
-### 批语义契约
-
-- **成功返回 ⟹ 整批已写入且全部可见**（keydir apply 在 data flush 之
-  后，本进程内 all-or-nothing；读者不会观察到批的中间态）。
-- **失败返回 ⟹ 整批在本进程内不可见**（keydir 未动）。磁盘上可能残留
-  批的前缀（每条 record 独立自洽，崩溃重启 fold 后可见）——与连续单条
-  put 的崩溃语义一致；本 API 不提供跨崩溃的原子性。
-- **durability 与单条 put 的 sync 策略对齐**：
-  - `o_sync`：fd 是 O_DSYNC，flush 的单次 pwrite 即 durable；
-  - `sync_every_n > 0`：整批视作一次组提交，立即 fdatasync；
-  - 其余（`sync_every_n == 0`）：同单条 put，由 caller 的 `sync()` 控制。
-- **校验在任何写发生前完成**——全批 key/value 大小校验，失败零副作用。
-
----
-
-## 9. `Cask::put_doc` —— 结构化文档
-
-符号：`src/cask/cask.cpp::Cask::put_doc`
-
-签名：
-
-```cpp
-std::expected<void, CaskFault>
-Cask::put_doc(std::span<const std::byte> key, const DocInput& doc,
-              std::uint32_t tstamp = 0);
-```
-
-`DocInput` 字段（`include/bitcask/cask.hpp`）：
-
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `text` | `span<const std::byte>` | 必填（多字段时可空作默认字段） |
-| `meta` | `span<const std::byte>` | 可选 |
-| `vector` | `span<const float>` | V3.1 文档向量（空 = 无） |
-| `fields` | `vector<pair<string, span<byte>>>` | S8.6 多字段 |
-| `expiry_at` | `uint32_t` | S13-D5 per-key 过期时刻（0 = 永不过期） |
-
-执行序列与 `put` 高度相似，差异点：
-
-- DocValue 编码携带 text + meta +（如有）vector +（如有）fields 四段。
-- 向量先经 `vec_plugin_->normalize_for_write` 归一化（cosine 模式下
-  存储即归一化值），再写入；`int8` 量化由 `opts_.vector_quantized` 控制。
-- `expiry_at` 进 DocValue 头部，读端在 `derive_from_storage()` 读出赋给
-  `GetResultView::expiry_at`；`get/iter` 时与 `now_sec` 比对过期即视作
-  `kNotFound`，空间在 merge 时回收。
-- 索引任务同样经 `submit_index_task(IndexOp::Add)` 进入流水线。
-
----
-
-## 10. `tstamp` / `expiry_at` 语义
-
-| 字段 | 来源 | 语义 |
-|------|------|------|
-| `tstamp` | caller 传入（`put` / `put_doc` / `put_batch`），0 时取 `now_sec_default()` | record 的逻辑时间戳，用于 merge 选 candidate、`needs_merge` 决策、调试追溯 |
-| `expiry_at` | `put` / `put_doc` 透传；`put_batch` 不支持 | per-key 过期时刻（绝对 Unix 秒；0 = 永不过期）。读路径过期即 `kNotFound`；merge 清 keydir。**与 `CaskOptions::expiry_secs` 叠加**：任一判过期即过期。旧版本库读带 TTL 的记录 = 忽略 TTL（永不过期，静默降级） |
-
----
-
-## 11. 持久性 / 可见性矩阵
-
-| `CaskOptions` 配置 | put 返回时… |
-|---|---|
-| 默认（`o_sync = false`, `sync_every_n = 0`） | 字节在 OS page cache，未必落盘；调用方自己择时 `sync()` |
-| `o_sync = true` | data + hint 都用 O_SYNC 打开，每次 write 写穿到磁盘 |
-| `sync_every_n = N`（非 o_sync） | 每累计 N 条写后 `maybe_group_commit` 对 **active data** fsync 一次（组提交）；hint 不在此 fsync（可由 `fold(data)` 重建） |
-
-读路径单调可见：`keydir_->put` 拿**对应分片**的 `unique_lock`
-（`KeyDir::kShards = 256`，见 `keydir.hpp`），put 返回后任何后续
-`get(K)` 立刻能看到新值（即使 OS 还没刷盘——只要进程不死就有效）。
-
----
-
-## 12. 失败模式
-
-| `CaskError` | 触发点 | 含义 |
+| 时间点 | 由什么决定 | 之后能保证什么 |
 |---|---|---|
-| `kClosed` | `Cask::put` 入口 `is_closed()` 检查 | 已 close 的 handle 上发起的写 |
-| `kReadOnly` | §2 step 4 | 没开 `read_write` 或 `merge_only` 句柄 |
-| `kKeyTooLarge` | §2 step 5 | `key.size() > 0xFFFF` |
-| `kValueTooLarge` | §2 step 6 | `value.size() > 0xFFFFFFFFu` |
-| `kWriteLocked` | `acquire_writer_lock`（§4.2） | 别人持有 `bitcask.write.lock` 且活着 |
-| `kIo` | §2 step 9 / §3.1 / §3.2 / §3.5 / §3.8 / §3.9 / §5 fsync / §8 `write_buffered` / `flush_batch` | pwrite / fsync / 文件创建失败 |
-| `kAlreadyExists` | §3.11 | merge race 二次重试仍失败（极罕见） |
+| 可读 | `IndexAuthority::apply_put` 成功 | 同进程的 `get` 读到新值 |
+| 可搜 | 索引任务应用完 | 查询能命中；查询自己会先等，见第 7 节 |
+| 落盘 | 写入时的同步标志，或之后一次成功的 sync | 掉电后仍在 |
 
----
+默认配置下 `put` 返回时已可读，但**不保证已落盘**。
 
-## 13. 关键不变量
+## 2. C API 入口
 
-- **file_id 单调递增**：`KeyDir::increment_file_id()` 是唯一分配器，
-  `active_file_id_` 永远不小于历史任何已分配 id。配合 keydir 的
-  staleness 检查防止「老 file_id 写入覆盖新值」（§2 step 10 主动 roll）。
-- **ord 单调递增**：每次 `put` / `put_doc` / `put_batch` 调
-  `keydir_->alloc_ord()` 获取全局单调递增序号，永不复用。用于 tie-breaking、
-  有序遍历、异步索引的 `reorder buffer` 按 ord 排序。
-- **DocValue 编码格式**：`type = kDoc` 的 value 必须是 `encode_doc_value`
-  输出的打包格式（Ver + Flags + 可选段），否则 CRC 校验会失败。
-- **data 在 hint 之前**：data 是权威，hint 只是加速重建的索引；hint
-  损坏可以从 data 重建，反之不行。
-- **keydir 在最后更新**：keydir 是 put 成功的唯一可见性边界；任何在
-  keydir 更新前 crash 的 put 都不会被后续 get 看到（虽然字节可能已经
-  在磁盘上）。
+`bitcask_put(cask, key, value, tstamp, fault)` 做三件事：
 
----
+1. 用 `guarded`（`c_api/internal.h`）包住整个调用，C++ 异常转成错误码，不越过 C 边界。
+2. 检查参数：句柄为空，或 slice 的 `data` 为空而 `size` 非 0，返回
+   `BITCASK_ERR_INVALID_OPTION`。
+3. 把 slice 转成 `std::span`（不复制）后调用 `Cask::put`；失败时把 `CaskFault` 写进
+   `fault`，并返回对应错误码。
 
-## 14. 源码导航
+要设单条过期时间用 `bitcask_put_ex`，多一个 `expiry_at`（秒，0 表示不过期）。
 
-| 符号 | 角色 |
-|------|------|
-| `c_api/bitcask_c.cpp::bitcask_put` | C API 入口（slice → span + fault 翻译） |
-| `src/cask/cask.cpp::Cask::put` | 写入编排主体（单条） |
-| `src/cask/cask.cpp::Cask::put_doc` | 结构化文档写入 |
-| `src/cask/cask.cpp::Cask::put_batch` | 1 MiB 块批写（聚合 flush） |
-| `src/cask/cask.cpp::Cask::remove` | 软删除（墓碑 record） |
-| `src/cask/cask.cpp::Cask::ensure_active_writer` | 锁 + 文件准备 |
-| `src/cask/cask.cpp::Cask::roll_active` / `Cask::roll_active_if_needed` | 切文件 |
-| `src/cask/cask.cpp::Cask::maybe_group_commit` | P4 单写者组提交 |
-| `src/cask/cask.cpp::Cask::write_and_keydir` | data + hint + keydir 三步落定 |
-| `src/cask/cask.cpp::Cask::submit_index_task` | 锁外提交异步索引任务 |
-| `src/cask/cask.cpp::Cask::maybe_submit_auto_checkpoint` | S14-1 自动 ckpt |
-| `src/fileops/data_file.cpp::DataFile::write` | 单条 pwrite data record |
-| `src/fileops/data_file.cpp::DataFile::write_buffered` / `DataFile::flush_batch` | 1 MiB 块批写 |
-| `src/fileops/hint_file.cpp::HintFile::write` | 落 hint record |
-| `src/fileops/codec.cpp::encode_data_record` / `encode_doc_value` / `encode_hint_record` | 字节编码 |
-| `src/keydir/keydir.cpp::KeyDir::put` | 内存索引更新 |
-| `src/keydir/keydir.cpp::KeyDir::alloc_ord` / `KeyDir::increment_file_id` | 序号 / file_id 分配 |
-| `src/search/text_plugin.cpp::TextPlugin::on_put` | BM25 倒排 apply（reducer 线程） |
-| `src/search/vector_plugin.cpp::VectorPlugin::on_put` | HNSW insert（reducer 线程） |
-| `include/bitcask/data_file.hpp::DataFile::kBatchFlushBytes` | `1u << 20`（1 MiB） |
-| `include/bitcask/format.hpp::kHeaderSize` / `kMaxKeySize` / `kMaxValueSize` | 23 / `0xFFFF` / `0xFFFFFFFFu` |
-| `include/bitcask/cask.hpp::Cask::put_batch` / `put_doc` / `put` / `BatchItem` / `DocInput` | API 签名 |
-| `include/bitcask/thread_pool.hpp::IndexTask` / `IndexOp` / `IndexTask::make` | 异步索引任务 |
+## 3. 锁外准备
+
+`Cask::put` 拿写锁之前按顺序做：
+
+1. **登记在途写**：`WriteOpGate` 计数，`close()` 会等在途写结束再拆资源。
+2. **查状态**：已关闭返回 `kClosed`；只读或 `merge_only` 打开返回 `kReadOnly`。
+3. **确认 key 索引可用**：`ensure_oki_for_write`。不可用时先做一次受控重建，仍不行返回
+   `kIndexCorrupt`。
+4. **查长度**：key 上限 65535 字节（`kKeyTooLarge`），value 上限 2^32 − 1 字节
+   （`kValueTooLarge`），常量在 `format.hpp`。
+5. **定时间戳**：传 0 则取当前秒。
+6. **编码**：`codec::encode_doc_value` 把 value 作为 text 段，连同过期时间编成
+   DocValue；`codec::encode_data_record` 再编成完整记录。
+
+此时序号 ord 先填 0，要到写锁内才分配。编码缓冲是线程局部的，会重复使用。编码放在
+锁外，多个线程可以同时做，写锁内只剩补 ord 与重算 CRC。
+
+## 4. 组提交
+
+`Cask::submit_group_commit` 把请求（`GcRequest`）放进 `gc_queue_`，然后循环：
+
+- 请求已完成：取结果返回。
+- 抢到 `write_mu_`：成为 **leader**，替队列里所有人写。
+- 没抢到：先短暂自旋，再在条件变量上等，每次最多 100 微秒；超时后重新去抢锁。这样
+  即使锁被删除、批量写等其他操作占着，也不会没人接手。
+
+leader 在 `process_gc_batch_locked` 里一轮一轮处理，直到队列空；处理期间新到的请求
+也由它写掉。争用越多，每轮合并的条数越多。没有并发时 leader 只处理自己这一条，没有
+额外等待。
+
+组提交合并的是**写入的系统调用**，并不自动落盘；落盘见第 8 节。
+
+## 5. 一轮写入
+
+`Cask::process_one_gc_round_locked` 取走当前队列，持 `write_mu_` 执行。
+
+### 5.1 选文件
+
+- 如果合并已经领走了更大的文件号，先 `roll_active` 换新文件，让新写入总在编号最大的
+  文件里。
+- 逐条检查：还没有活跃文件，或加上这条会超过 `max_file_size`（默认 2 GiB），就先把
+  已攒的部分写掉，再换文件。
+
+库打开后第一次写才建活跃文件。`ensure_active_writer` 取得 `bitcask.write.lock`（被别的
+进程占着则返回 `kWriteLocked`），领一个新文件号，创建 `<id>.bitcask.data`，并尝试建立
+只读映射供后续读取。
+
+换文件时旧文件先同步再封口，封口的文件不再追加。
+
+### 5.2 分配 ord 并拼接
+
+每条记录在这里领取全局递增的 ord（`IndexAuthority::alloc_ord`），由
+`codec::patch_data_record_ord` 写进记录并重算 CRC，再拼到本轮的缓冲里。正常路径下，
+队列顺序、ord 顺序、文件内顺序三者一致。
+
+### 5.3 一次写出
+
+`DataFile::write_encoded` 把同一文件内的若干条一次写到文件末尾，返回起始偏移。
+每条的偏移由起始偏移加上前面各条的长度得出。
+
+### 5.4 逐条登记索引
+
+写完立即记下**这批字节所在的文件号**（变量 `sub_file`），再逐条调用
+`IndexAuthority::apply_put`，传入 key、文件号、长度、偏移、时间戳与 ord。它在自己的
+`writer_mu_` 内：
+
+1. 确认 OKI 可用，否则返回 `kIndexUnavailable`；
+2. 如果文件号小于当前最大文件号，或该 key 已有更大的 ord，返回 `kAlreadyExists`；
+3. 更新文件统计（旧版本变成死数据），并把新位置写进 memdelta。
+
+第 3 步完成，新值就对读可见。
+
+必须用写入时记下的文件号：同一批里前面某条撞上合并、换了活跃文件之后，后面各条的
+字节仍在原文件里。如果这时改读「当前活跃文件号」，索引会指向新文件加旧偏移。
+15.4.2 修的就是这个问题。
+
+### 5.5 内存增量落段
+
+leader 处理完队列后调用 `maybe_flush_oki`。memdelta 达到阈值（约 100 万行或 64 MiB，
+见 `src/cask/cask_internal.hpp`）时请后台线程把它写成 run 文件；后台跟不上、增量达到
+两倍阈值时，由写入线程自己同步写。
+
+## 6. 撞上并发合并时重试
+
+合并也会领文件号。它可能在「选好活跃文件」与「登记索引」之间领走一个更大的号，这时
+`apply_put` 返回 `kAlreadyExists`。这不是说 key 已存在，而是这次登记被拒。
+
+处理都在 `Cask::write_and_keydir`：
+
+1. 先在当前活跃文件里用原 ord 重写并登记一次（同批前面的请求可能已换过新文件）。
+2. 仍被拒，就循环：换新文件 → 领新 ord → 重写 → 登记，最多 `kMergeRaceRetries` 次
+   （16，定义在 `src/cask/cask_internal.hpp`）。
+3. 成功后，把没用上的旧 ord 标记为完成，避免索引进度停在空洞上。
+4. 次数用尽才返回 `kAlreadyExists`，说明是 `put rejected by concurrent merge`。
+
+重试从 15.4.2 起自动进行，调用方一般看不到。重试留下的多余记录没有索引指向，等以后
+合并时清掉。若收到第 4 种错误，可以稍后重试整个 `put`。
+
+## 7. 提交索引任务
+
+拿到写入结果后，`write_mu_` 已释放，`Cask::submit_index_task` 才提交 Add 任务。纯 KV 库
+没有检索索引，这一步没有实际工作。
+
+检索库的任务进入进程内共享的 `IndexPool`（`thread_pool.hpp`）：
+
+- 按 key 的哈希选分片，同一个 key 的任务始终由同一线程按提交顺序处理。
+- 分片线程先核对这个 ord 是否仍是该 key 的当前版本，已被覆盖就跳过；否则更新文档
+  映射、分词、写倒排（`index_dispatch.hpp` 的 `IndexDispatcher`）。
+- `put` 不带向量；`put_doc` 带向量时，再转到串行道插入向量索引。
+- 完成后记下 ord，`LsnTracker` 维护「此前全部完成」的水位。
+
+查询会先等到所需的水位，因此写入返回后立即搜索也能看到结果。`Cask::flush_index` 可以
+显式等待。
+
+之后 `maybe_submit_auto_checkpoint` 检查自上次 checkpoint 以来的 ord 增量，达到
+`auto_checkpoint_min_docs`（默认 65536）就异步保存一次索引快照，不等它完成。
+
+## 8. 落盘策略
+
+| 配置 | 行为 |
+|---|---|
+| 默认（`o_sync = false`，`sync_every_n = 0`） | `put` 只写到系统页缓存。进程崩溃不丢，掉电或系统崩溃可能丢最近的写入 |
+| `sync_every_n = N` | 每成功 N 条同步一次（`Cask::maybe_group_commit`），最多丢最近不足 N 条；`N = 1` 即每条同步 |
+| `o_sync = true` | 以同步写方式打开文件，写入返回即落盘；此时 `sync_every_n` 不起作用 |
+| 随时调用 `Cask::sync()` | 显式同步当前活跃文件 |
+
+换文件和正常 `close()` 也会同步。
+
+各平台的同步原语（`src/io/posix_file.cpp`、`src/io/win32_file.cpp`）：
+
+| 平台 | 显式同步 | `o_sync` |
+|---|---|---|
+| Linux / BSD | `fdatasync` | `O_DSYNC` |
+| macOS | `fcntl(F_FULLFSYNC)`；文件系统不支持时退回 `fsync` | 写后补一次 `F_FULLFSYNC` |
+| Windows | `FlushFileBuffers` | 直写方式打开 |
+
+macOS 的普通 `fsync` 不保证数据离开磁盘自身的缓存，所以要用 `F_FULLFSYNC`，代价也更高。
+
+## 9. 背压
+
+写入在三处可能被拖慢，都是为了不让待处理的数据无限增长：
+
+| 位置 | 条件 | 谁在等 |
+|---|---|---|
+| 写锁 | 其他写入正在进行 | 组提交的等待者，由 leader 代写 |
+| OKI 增量 | 后台落段跟不上，或 run 数超过上限 | leader；它持有写锁，所以其他写入也要等 |
+| 索引队列 | 对应分片的有界队列已满 | 仅当前写入线程，写锁已释放 |
+
+第三种情况下，记录已经写入并可读，只是 `put` 还没返回。
+
+## 10. 失败时的状态
+
+| 错误 | 发生在 | 记录状态 |
+|---|---|---|
+| `kClosed` / `kReadOnly` / `kKeyTooLarge` / `kValueTooLarge` | 写之前 | 没有写任何字节 |
+| `kWriteLocked` | 首次写取锁 | 没有写；另一个进程持有写锁 |
+| `kIndexCorrupt` | 写之前，或登记时 | 登记时失败的，字节已在文件里但当前不可读 |
+| `kIo`（写入失败） | 写 data 文件 | 这一段合并写入的请求全部失败；同轮还没写的请求在后续需要换文件时也会失败 |
+| `kIo`（同步失败） | 登记之后 | **已写入、已可读、索引任务照常提交**，但不能认为已落盘 |
+| `kAlreadyExists` | 重试 16 次后 | 索引仍指向原来的版本 |
+
+两点要注意：
+
+- **报错不等于一定没写**。字节可能已经到了文件里，只是没有登记；进程重开时按 data
+  文件恢复，这条记录有可能重新出现。需要确定结果时，重开后读一次再决定。
+- **ord 不会留下空洞**。已分配 ord 的失败请求都会调用 `complete_index_ord`，否则读屏障
+  和 checkpoint 会一直等它。
+
+写到一半时崩溃，文件末尾可能有残缺记录。下次可写打开时，恢复流程按长度和 CRC 找到
+最后一条完整记录，截掉后面的部分。
+
+## 11. 其他写接口的不同之处
+
+| 接口 | 与 `put` 的区别 |
+|---|---|
+| `put_doc` | 带文本、向量、meta、字段；编码前要处理向量和字段名，目录的 meta 版本可能随之升级。写入同样走组提交 |
+| `remove` | 自己持 `write_mu_` 写一条墓碑记录，登记删除，再提交 Delete 任务 |
+| `put_batch` | 整批持 `write_mu_`，攒到 1 MiB 写一次；`sync_every_n` 非 0 时批末同步。**不是原子的**，中途失败时已登记的条目可见 |
+| `put_batch_atomic` | 一条批头加全部成员，索引一次发布；崩溃后整批有效或整批无效。撞上合并时整批重写，同样最多 16 次；前置条件不满足返回 `kConditionFailed` |
+| `TxnCask::commit` | 检查 key 不重复等条件后调用一次 `put_batch_atomic`；默认提交后再调 `Cask::sync()` |
+
+大量导入优先用 `put_batch`；多个 key 必须同时生效用 `put_batch_atomic` 或 `TxnCask`。
+
+## 12. 源码对照
+
+| 步骤 | 文件 | 符号 |
+|---|---|---|
+| C 入口 | [`c_api/bitcask_kv.cpp`](../c_api/bitcask_kv.cpp) | `bitcask_put`、`bitcask_put_ex` |
+| 参数与异常 | [`c_api/internal.h`](../c_api/internal.h) | `slice_valid`、`guarded` |
+| 接口与选项 | [`include/bitcask/cask.hpp`](../include/bitcask/cask.hpp) | `Cask`、`CaskOptions`、`CaskError` |
+| 写入主流程 | [`src/cask/cask.cpp`](../src/cask/cask.cpp) | `Cask::put`、`submit_group_commit`、`process_one_gc_round_locked`、`write_and_keydir` |
+| 重试与落段阈值 | [`src/cask/cask_internal.hpp`](../src/cask/cask_internal.hpp) | `kMergeRaceRetries` |
+| 编码 | [`src/fileops/codec.cpp`](../src/fileops/codec.cpp) | `encode_doc_value`、`encode_data_record`、`patch_data_record_ord` |
+| data 文件 | [`include/bitcask/data_file.hpp`](../include/bitcask/data_file.hpp) | `DataFile::write_encoded`、`DataFile::sync` |
+| 索引登记 | [`src/fileops/index_authority.cpp`](../src/fileops/index_authority.cpp) | `IndexAuthority::apply_put`、`alloc_ord` |
+| 内存增量与 run | [`src/fileops/oki_state.cpp`](../src/fileops/oki_state.cpp) | `OkiState` |
+| 异步索引 | [`include/bitcask/thread_pool.hpp`](../include/bitcask/thread_pool.hpp)、[`include/bitcask/index_dispatch.hpp`](../include/bitcask/index_dispatch.hpp) | `IndexPool`、`IndexDispatcher` |

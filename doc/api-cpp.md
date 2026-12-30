@@ -8,14 +8,14 @@
 > 变化）；`vec::HnswIndex` 新增 `BatchFilter` / `search_filtered()` / `kFilterBudgetMul`。
 > SOVERSION bump 到 9，下游 C++ 使用方需重新编译链接。C API 签名与盘上格式不变。
 >
-> **15.4.0 ABI**：无破坏。`include/bitcask/thread_limits.hpp` 只追加声明（`TbbOwner` / `RuntimeOptions` /
-> `configure_runtime` / `runtime_info` / `tbb_runtime_ok` 等），新增内部头 `detail/tbb_isolate.hpp`；既有类布局不变。
->
 > **15.4.2 ABI**：无破坏。既有类布局与盘上格式不变；只有内部使用的 `IndexAuthority` 有变：`recover_row` 加
 > `run_cover` 参数并改为返回 `bool`，新增 `settle_merge_output`。SOVERSION 保持 15。
 >
 > **15.4.1 ABI**：无破坏。库代码零改动——公开 C++ 接口零增删改，既有类布局与盘上格式不变；
 > 本版只改 CI 与测试构建配置。SOVERSION 保持 15，下游 C++ 使用方无需重编。
+>
+> **15.4.0 ABI**：无破坏。`include/bitcask/thread_limits.hpp` 只追加声明（`TbbOwner` / `RuntimeOptions` /
+> `configure_runtime` / `runtime_info` / `tbb_runtime_ok` 等），新增内部头 `detail/tbb_isolate.hpp`；既有类布局不变。
 >
 > **15.3.0 ABI**：无破坏。公开 C++ 接口零增删改；只有内部 detail 头
 > （`include/bitcask/detail/cpu_features.hpp`）追加了枚举值 `simd::IsaTier::kNeon` / `kDotprod`
@@ -397,7 +397,7 @@ enum class SearchError {
 
 ### 4.14 `bitcask::search::ReduceJob`（`search_types.hpp`）
 
-`map_analyze` 产出 / `apply_job` 输入（reducer 在锁下逐字段 apply）。字段：
+`map_analyze` 产出 / `apply_job` 输入（由该 key 所属的分片线程逐字段应用）。字段：
 
 ```cpp
 struct ReduceJob {
@@ -726,6 +726,33 @@ search_phrase(std::string_view query, std::size_t k = 10,
 
 term 连续出现。需 `index_positions=true`。
 
+#### `Cask::rank_by_vector`（只在给定候选里按向量排序）
+
+```cpp
+[[nodiscard]] std::expected<TextSearchResult, CaskFault>
+rank_by_vector(std::span<const float> query,
+               std::span<const std::span<const std::byte>> keys,
+               std::size_t k = 10);
+```
+
+逐个点读候选文档、取它存的向量精确算分，不经过向量索引，因此与引擎类型无关，也不需要先 `flush_index`。
+分数口径与 `search_vector` 相同，降序；不存在、已删、已过期的 key 和没有向量的文档跳过，重复的 key 只算一次。
+代价与候选数成正比。`query` 长度必须等于 `vector_dim`，无向量配置返回 `kInvalidOption`。线程安全：是。
+C API 对应 `bitcask_vector_rank`。
+
+#### `Cask::verify_index_consistency`（核对索引与 KV）
+
+```cpp
+[[nodiscard]] std::expected<IndexConsistencyReport, CaskFault>
+verify_index_consistency(std::size_t max_samples = 16);
+```
+
+先过读屏障，再逐 key 比对文档表与 KV 当前版本。报告字段：`kv_live_keys`、`docmap_live`、`matched`、
+`version_mismatch`（索引里是旧版本）、`ghost_in_index`（索引有、KV 无）、`missing_in_index`（KV 有、索引无）、
+`samples`（前若干条问题描述）；`consistent()` 在后三类计数全为 0 时返回 true。值为空且没有向量、字段、meta 的
+文档不进索引，会计入 `missing_in_index`。代价是每个文档一次点查，供诊断用，不要放在热路径。
+未启用检索返回 `kNoIndex`。
+
 #### `Cask::bool_search`（布尔）
 
 ```cpp
@@ -1005,7 +1032,7 @@ set 与 `field.schema`；有组件 checkpoint 时一并带上以加速备份目�
 重放窗口收敛到「自本次调用以来的增量」。调用节奏由 caller 决定（每 N 万写 / 定时 /
 业务低峰），库内不做周期策略。纯 KV 库只提交 OKI 切面；索引库随后保存 `search.ckpt`
 （覆盖水位 ≥ OKI 水位），并发写入下方向安全。
-- 阻塞语义：search.ckpt 序列化经 RunFn 在 reducer 线程按 ord 序执行，本调用等待**自己的 RunFn**完成，不等整条队列排空——持续写入下等待仍有界。大库序列化可达秒~分钟级，期间 reducer 停摆、队列积压。
+- 阻塞语义：search.ckpt 序列化经 `run_exclusive` 在索引池的维护线程上执行，本调用等它完成，不等整条队列排空——持续写入下等待仍有界。大库序列化可达秒~分钟级，期间本库暂停应用索引事件、队列积压。
 - 只读 / `merge_only` 句柄返回 `kReadOnly`。
 - 线程安全：是。checkpoint 间由内部 `ckpt_mu_` 串行；与 put/get 并发安全；与 close 并发由 `WriteOpGate` 收敛。
 
@@ -1054,8 +1081,11 @@ merge(std::vector<std::string> files = {}, std::uint64_t now_sec = 0);
 在指定文件上跑 merge。`files` 为空时先调 `needs_merge`。caller 负责外部调度 / 锁——这个方法只是把 `merge::run_merge` 包了一层。
 - merge 与并发 put/remove/get 安全（IndexAuthority relocation 是条件 CAS；收尾对 stuck
   文件跳过 unlink 兜底）。
-- 索引模式：merge 内的 compact / ckpt 序列化经 RunFn 任务在 reducer 线程内执行。
-- **锁要求**：caller 须保证同一 dirname 上同时仅一次 merge 在跑。
+- 索引模式：merge 内的索引压实与 checkpoint 序列化经 `run_exclusive` 在索引池的维护线程上执行，期间本库暂停应用索引事件。
+- **锁要求**：caller 须保证同一 dirname 上同时仅一次 merge / compact 在跑，库内不设锁。
+- 与 merge 并发的写入撞上合并领取的文件号时自动换文件重试，最多 16 次；仍不成功返回
+  `kAlreadyExists`（该条字节可能已经在数据文件里，重写同样内容即可）。
+- 多文件合并时墓碑会多保留一轮，避免崩溃后已删除的 key 复活。
 - `now_sec`：TTL 判定时刻（`0` = 不判 TTL）。
 
 #### `Cask::compact`（S88）
@@ -1720,7 +1750,7 @@ public:
 
 ### 7.10 `bitcask::text::TextPlugin`（`text_plugin.hpp`）
 
-`plugin::CaskPlugin` 实现。reducer 单写者 + 查询线程多读者。
+`plugin::CaskPlugin` 实现。多个分片线程并发写（同 key 串行，每个分片写自己的 building 段）+ 查询线程多读者。
 
 ```cpp
 class TextPlugin final : public plugin::CaskPlugin {
@@ -1751,7 +1781,7 @@ public:
     void force_rebase() noexcept;
     [[nodiscard]] bool rebase_needed() const noexcept;
 
-    // 写（reducer 单写者）
+    // 写（由所属分片线程调用）
     void apply_text(std::string_view key, std::uint64_t ord, std::string_view text);
     [[nodiscard]] search::ReduceJob map_analyze(
         std::string_view key, std::uint64_t ord,
@@ -1853,7 +1883,7 @@ S32-M3 起向量引擎抽象为 `VectorEnginePlugin` 契约基类（`vector_engi
 
 ### 7.11a `bitcask::vec::VectorPlugin`（HNSW 引擎，`vector_plugin.hpp`）
 
-`plugin::CaskPlugin` 实现。reducer 单写者 + 查询线程多读者（`hnsw_` 为 `atomic<shared_ptr>`：rebuild 旁路建新图 + 原子换指针，旧图由引用计数续命）。
+`plugin::CaskPlugin` 实现。串行道线程单写者 + 查询线程多读者（`hnsw_` 为 `atomic<shared_ptr>`：rebuild 旁路建新图 + 原子换指针，旧图由引用计数续命）。
 
 ```cpp
 class VectorPlugin final : public plugin::CaskPlugin {
@@ -1883,7 +1913,7 @@ public:
     normalize_for_write(std::span<const float> input,
                         std::vector<float>& norm_buf) const;
 
-    // 写（reducer 单写者）
+    // 写（串行道线程，单写者）
     void insert(std::uint64_t ord, std::span<const float> v);
 
     // 查询（线程安全）
@@ -2024,7 +2054,7 @@ class PluginHost {
 public:
     virtual ~PluginHost() = default;
     virtual std::optional<std::string> read_at(RecordLoc loc) = 0;
-    virtual void run_serialized(std::function<void()> fn) = 0;  // 在 reducer 静止点串行执行
+    virtual void run_serialized(std::function<void()> fn) = 0;  // 在维护线程上独占执行（本库暂停应用）
     virtual void log(LogLevel level, std::string_view msg) = 0;
 };
 
@@ -2048,7 +2078,7 @@ public:
     virtual std::uint64_t watermark() const = 0;
     virtual PluginStatus  close() = 0;                     // 含终止性 flush
 
-    // 数据事件（reducer 单写者，ord 严格升序）
+    // 数据事件（同 key 串行，到达顺序任意；不同 key 是否并发见 concurrency()）
     virtual void on_put(const PutEvent& e, PreparedPtr prep) = 0;
     virtual void on_delete(const DeleteEvent& e) = 0;
 
@@ -2269,204 +2299,6 @@ public:
 线程模型：ord / file-id 标量为原子；写应用、删除 CAS、merge relocation 和一致切面
 提交快照由目录级 `writer_mu_` 串行化。这个类型主要服务库内写 / 恢复 / merge 路径；
 应用代码通常应通过 `Cask` 消费结果，不要绕过 `Cask` 直接修改权威账本。
-
-### 8.1a 历史 KeyDir API（S43 已退役）
-
-以下 `KeyDir` / `KeyDirRegistry` 内容是 6.x 设计存档；7.0.0 公共头已删除这些类型，
-新代码不得引用。保留本小节仅为迁移旧链接时识别旧 API。
-
-### `bitcask::keydir::KeyDir`（已删除）
-
-```cpp
-inline constexpr std::uint32_t kMaxTime   = std::numeric_limits<std::uint32_t>::max();
-inline constexpr std::uint64_t kMaxEpoch  = std::numeric_limits<std::uint64_t>::max();
-inline constexpr std::uint32_t kMaxSize   = std::numeric_limits<std::uint32_t>::max();
-inline constexpr std::uint32_t kMaxFileId = std::numeric_limits<std::uint32_t>::max();
-inline constexpr std::uint64_t kMaxOffset = std::numeric_limits<std::uint64_t>::max();
-
-struct SingleEntry {
-    std::uint32_t file_id  = 0;
-    std::uint32_t total_sz = 0;
-    std::uint64_t offset   = 0;
-    std::uint64_t epoch    = 0;
-    std::uint32_t tstamp   = 0;
-    std::uint64_t ord      = 0;
-};
-struct MultiEntry {
-    std::vector<SingleEntry> revisions;  // [0]=最新
-};
-using Entry = std::variant<SingleEntry, MultiEntry>;
-
-struct EntryProxy {
-    std::uint32_t   file_id     = 0;
-    std::uint32_t   total_sz    = 0;
-    std::uint64_t   offset      = 0;
-    std::uint64_t   epoch       = 0;
-    std::uint32_t   tstamp      = 0;
-    std::uint64_t   ord         = 0;
-    bool            is_tombstone = false;
-    std::string_view key;                 // zero-copy view，仅持锁期间有效
-};
-
-struct FStatsEntry {
-    std::uint32_t file_id          = 0;
-    std::uint64_t live_keys        = 0;
-    std::uint64_t total_keys       = 0;
-    std::uint64_t live_bytes       = 0;
-    std::uint64_t total_bytes      = 0;
-    std::uint32_t oldest_tstamp    = 0;
-    std::uint32_t newest_tstamp    = 0;
-    std::uint64_t expiration_epoch = kMaxEpoch;
-};
-
-enum class PutResult       { kOk, kAlreadyExists };
-enum class StartIterResult { kOk, kAlreadyIterating, kOutOfDate };
-
-struct IterInfo {
-    std::uint64_t iter_generation    = 0;
-    std::uint64_t keyfolders         = 0;
-    bool          frozen             = false;
-    std::optional<std::uint64_t> pending_start_epoch;
-};
-struct KeyDirInfo {
-    std::uint64_t key_count = 0;
-    std::uint64_t key_bytes = 0;
-    std::uint64_t epoch     = 0;
-    IterInfo      iter_info;
-    std::vector<FStatsEntry> fstats;
-};
-
-class KeyDir {
-public:
-    KeyDir() = default;
-    ~KeyDir() = default;
-    KeyDir(const KeyDir&)            = delete;
-    KeyDir& operator=(const KeyDir&) = delete;
-
-    // 写入或更新 key。newest_put=false 即 CAS（用 old_file_id/old_offset 比对）。
-    PutResult put(std::string_view key,
-                  std::uint32_t file_id, std::uint32_t total_sz,
-                  std::uint64_t offset, std::uint32_t tstamp,
-                  std::uint32_t now_sec,
-                  bool newest_put,
-                  std::uint32_t old_file_id, std::uint64_t old_offset,
-                  std::uint64_t ord = 0);
-
-    // 无条件删除。返回 true 表示原本有这条 key。
-    bool remove(std::string_view key, std::uint32_t remove_time);
-
-    // 条件删除（CAS）：只有 (tstamp, file_id, offset) 匹配当前 entry 才删。
-    PutResult conditional_remove(std::string_view key,
-                                 std::uint32_t tstamp,
-                                 std::uint32_t file_id,
-                                 std::uint64_t offset,
-                                 std::uint32_t remove_time);
-
-    // 默认拿最新 revision；epoch != kMaxEpoch 时拿那个 epoch 之前的最新。
-    // 返回的 EntryProxy.key 是 zero-copy view，仅持锁期间有效。
-    std::optional<EntryProxy> get(std::string_view key,
-                                   std::uint64_t epoch = kMaxEpoch) const;
-
-    [[nodiscard]] std::uint64_t get_epoch() const;     // atomic
-    [[nodiscard]] std::uint64_t alloc_ord();           // atomic fetch_add
-    void advance_ord(std::uint64_t ord);                // atomic CAS-max
-
-    [[nodiscard]] std::unique_ptr<IterHandle> make_iter();
-
-    void mark_ready();                  // atomic 写
-    [[nodiscard]] bool is_ready() const;// atomic 读
-
-    [[nodiscard]] std::uint32_t biggest_file_id() const;
-    std::uint32_t increment_file_id();
-    std::uint32_t increment_file_id_at_least(std::uint32_t conditional_id);
-
-    [[nodiscard]] std::uint64_t peek_next_ord() const;
-
-    // S14-7：keydir 元数据 delta（"BKMD" v1）——per-file 字节水位 + 单调标量 + fstats
-    void serialize_meta_delta(
-        std::vector<std::byte>& out,
-        const std::vector<std::pair<std::uint32_t, std::uint64_t>>& watermarks) const;
-    [[nodiscard]] std::optional<std::vector<std::pair<std::uint32_t, std::uint64_t>>>
-    apply_meta_delta(std::span<const std::byte> bytes);
-
-    // 链重放删除：仅当当前 entry 的 ord < tomb_ord 才删除。
-    bool remove_if_older(std::string_view key, std::uint64_t tomb_ord);
-
-    [[nodiscard]] bool save_snapshot(
-        std::string_view path,
-        const std::vector<std::pair<std::uint32_t, std::uint64_t>>& watermarks) const;
-    [[nodiscard]] std::optional<std::vector<std::pair<std::uint32_t, std::uint64_t>>>
-    load_snapshot(std::string_view path);
-
-    // 文件统计
-    void set_pending_delete(std::uint32_t file_id);
-    std::uint32_t trim_fstats(std::span<const std::uint32_t> file_ids);
-
-    // 快照
-    [[nodiscard]] KeyDirInfo info() const;
-
-    // 诊断探针：key 长度分布
-    struct KeyLenHistogram {
-        std::uint64_t total = 0;
-        std::uint64_t sso   = 0;  // ≤15B：SSO 内联
-        std::uint64_t heap  = 0;  // >15B：每键一次堆分配
-        std::array<std::uint64_t, 8> buckets{};  // [0,8) [8,16) ... [128,∞)
-    };
-    [[nodiscard]] KeyLenHistogram key_length_histogram() const;
-};
-
-class IterHandle {
-public:
-    explicit IterHandle(KeyDir* parent) noexcept;
-    ~IterHandle() noexcept;
-
-    IterHandle(const IterHandle&)            = delete;
-    IterHandle& operator=(const IterHandle&) = delete;
-    IterHandle(IterHandle&&)                 = delete;
-    IterHandle& operator=(IterHandle&&)      = delete;
-
-    StartIterResult start(std::uint32_t now_sec, int maxage, int maxputs);
-    std::optional<EntryProxy> next(bool include_tombstones = false);
-    void release();
-
-    [[nodiscard]] bool          is_iterating() const noexcept;
-    [[nodiscard]] std::uint64_t epoch() const noexcept;
-};
-```
-
-### 8.1b 历史 KeyDirRegistry（S43 已删除）
-
-进程内全局的命名 KeyDir 注册表。`acquire` 同名 → 同一 KeyDir（refcount 计数）。初始化协议：
-
-- 第一个 `acquire` 同名：拿到 `kCreated` + 一个全新的 `is_ready() == false` KeyDir（初始化者）；
-- 在 `mark_ready()` 之前的并发 `acquire` 拿到 `kNotReady` + nullptr；
-- `mark_ready()` 之后所有 `acquire` 拿到 `kReady` + refcount 加 1。
-
-```cpp
-enum class AcquireStatus { kCreated, kReady, kNotReady };
-struct AcquireResult { AcquireStatus status; std::shared_ptr<KeyDir> keydir; };
-
-class KeyDirRegistry {
-public:
-    KeyDirRegistry() = default;
-    ~KeyDirRegistry();   // out-of-line；dtor 停共享 index pool 并 join 线程
-
-    KeyDirRegistry(const KeyDirRegistry&)            = delete;
-    KeyDirRegistry& operator=(const KeyDirRegistry&) = delete;
-
-    // S6-P3：本 registry 共享的索引双池（懒创建，进程内每 registry 一对
-    // Map/Reduce 线程 → 线程数与库数解耦）。
-    [[nodiscard]] bitcask::IndexPool* index_pool();
-
-    [[nodiscard]] AcquireResult acquire(std::string_view name);
-    [[nodiscard]] AcquireResult query(std::string_view name) const;
-    void release(std::string_view name);  // name 必须跟 acquire 时一致
-
-    [[nodiscard]] std::size_t size() const noexcept;
-    [[nodiscard]] std::optional<std::uint32_t>
-    saved_biggest_file_id(std::string_view name) const;
-};
-```
 
 ### 8.2 `bitcask::oki::IndexRegistry`（`index_registry.hpp`）
 
@@ -2910,11 +2742,14 @@ auto c = bitcask::Cask::open(dir, opts, &registry);
 
 **收益锚点**（tmpfs，`doc:<n>` 形态 1 亿 key，预算 500 万，2026-08-06 实测）：常驻 11GB → 加载峰值 **1.14GB** / 重开 **0.80GB**（-90%）；重开走 BCKS v4 子集快照 ~1 秒；热 get 零回归（缓存命中即现状路径）；冷 get tmpfs 锚点 p50 ~4-5µs / p99 ~14µs（块缓存命中 ~4µs/9µs；SSD 预算门 ≤300µs）。
 
+> 上面的数字与下面第 3 点来自 S36 的实现（带内存热点缓存）。S43 起缺省（`0`）的点查也走同一个组合视图，库里已没有
+> 全量内存键索引，也没有按条目数逐出的缓存；`>0` 只剩「声明 Level B 目录」的作用，新库保持 `0` 即可。
+
 使用要点：
 
-1. **opt-in 且可回退**：默认 0 = 现状。首次对旧目录开启会**全量重建 OKI**（既有 run 无位置字段/不可信，一次 fold + 外排；重建后 manifest 带 Level B 模式戳，此后重开走快路径）。回到 `0`（Level A）随时可以——open 自动清戳、快照回落 v3，再开启时重建自愈。
+1. **opt-in 且可回退**：默认 0。首次对旧目录开启会**全量重建 OKI**（既有 run 无位置字段/不可信，一次 fold + 外排；重建后 manifest 带 Level B 模式戳，此后重开走快路径）。回到 `0`（Level A）随时可以——open 自动清戳，再开启时重建自愈。
 2. **merge_only 旁车互斥**：旁车 merge 不维护 run 位置，对带戳目录 `open` 直接拒绝（`kIo`，报文说明）。同理，Level A 写者动过的目录回 Level B 会自动重建。
-3. **预算是软目标**：fold/scan 活跃期间暂停逐出；预算按 256 分片均摊（每分片下限 8 条）。读热但被逐的 key 由「二次命中读升温」自动回填。
+3. **数值大小不再有意义**：S43 起没有可逐出的缓存，任何大于 0 的值效果相同。
 4. **计数语义不变**：`key_count`/fstats 是逻辑值（逐出不减、覆盖被逐 key 不虚增——写路径经组合视图裁决），merge 触发判据不受逐出影响。
 5. **只读句柄**同样受益：带戳目录 + `keydir_cache_entries>0` 的 RO 打开走受控内存 /
    磁盘组合视图，不需要先物化全量旧式哈希索引。

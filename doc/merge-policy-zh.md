@@ -9,7 +9,7 @@
 bitcask 的 merge **不会自动触发**——没有后台定时器，没有写入量阈值自动启动。
 调用方必须显式调用 `Cask::needs_merge()` 检查，再调 `Cask::merge()` 执行；
 或者一次调用 `Cask::compact()`（C `bitcask_compact`，S88，见 §1.1）。
-策略模块本身是**纯函数**：根据 `KeyDir::info()` 的 fstats 快照与可调参数
+策略模块本身是**纯函数**：根据 `IndexAuthority::fstats()` 的快照与可调参数
 算出一个 `Decision`，由 caller 喂给 `Merger` 真正干活。
 
 delete / 覆盖写时向量节点留在 HNSW 图中，对应 ord 在 `Index` 里被标记为死，搜索通过
@@ -32,11 +32,19 @@ delete / 覆盖写时向量节点留在 HNSW 图中，对应 ord 在 `Index` 里
 
 `Cask::compact(const CompactOptions&)` 把这些收成一步：封口 active（写锁不放）→ 选文件（`kPolicy` = 本文档的
 策略，同 `needs_merge`；`kAll` = 全部已封口文件）并 merge → 检索库在维护线程独占执行段回收并**在同一个独占闭包里**
-成对保存 checkpoint（段清单提交、被回收段文件删除；纯 KV 库只落 keydir 快照）→ 当场删除退休 data 文件。回报
+成对保存 checkpoint（段清单提交、被回收段文件删除；纯 KV 库只提交 OKI 切面）→ 当场删除退休 data 文件。回报
 `CompactReport`（前后 data / 段 / 向量 / 目录字节、并了几个文件、删了几个退休文件、回收了几个段、向量是否重建
 及清掉的死节点数）。同一个独占闭包里还按死节点占比重建向量索引（§1.3）。并发契约同 `merge()`：
 与读写并发安全，同一目录同时只许一次 merge / compact（含 merge-only 旁车）。merge-only 旁车只做选文件 merge +
 删退休文件。
+
+压缩时的几点行为（15.4.2 起）：
+
+- 输入文件用到才打开、同时打开的个数有上限，文件再多也不会一次把 fd 用光；
+- 「全部文件」包括空文件和只剩墓碑的文件；
+- 墓碑保留到输入里没有它压着的旧版本为止，通常比旧版本多留一轮，避免收尾时崩溃导致已删除的 key 复活；
+- 与压缩并发的写入撞上它领取的文件号时自动换文件重试；
+- 同一目录同时只能有一个 merge / compact，由调用方保证，库内不设锁。
 
 ### 1.2 bm25 段回收：什么时候发生
 
@@ -134,7 +142,7 @@ expired_files }`：
 `dead_doc_rate >= deletion_rate_trigger` 即触发。`dead_doc_rate` 由
 `Cask::needs_merge` 从 `Index` 算出
 `(total_ords - live_docs) * 100 / total_ords`；策略函数本身不依赖
-`Index` / `KeyDir`，信号由 caller 算好后作为 int 入参传入。
+`Index` / `IndexAuthority`，信号由 caller 算好后作为 int 入参传入。
 
 `deletion_rate_trigger == 0` 时此参数被忽略——旧行为完全保留。
 
@@ -216,7 +224,7 @@ if (d.files.empty() && opts.deletion_rate_trigger > 0 &&
 
 ```
 Cask::needs_merge(now_sec)
-  └─→ keydir_->info()                        # 拿 fstats 快照
+  └─→ authority_->fstats()                   # 拿 fstats 快照
   └─→ 排除 active writer 文件 / merge_only 时排除 ≥ exclude_id
   └─→ merge::summarize(dirname, f) × N        # fstats → FileStatus
   └─→ docmap_->info() 算 dead_doc_rate        # V4 全局信号
@@ -253,7 +261,7 @@ fstats ──summarize──> FileStatus[]
 
 - 可重入 / 线程安全：是。多线程可并发对同一/不同输入并发调用。
 - 锁要求：无。
-- 注意：输入的 `FileStatus` 列表通常来自 `KeyDir::info()`，由 caller 取到
+- 注意：输入的 `FileStatus` 列表通常来自 `IndexAuthority::fstats()`，由 caller 取到
   快照后再传入；策略模块不保证对「正在被并发修改的容器」的访问安全——
   caller 责任是先拿快照再算策略。
 
@@ -287,7 +295,7 @@ struct PolicyOptions {
 
 ### 10.2 `FileStatus`
 
-`src/merge/merge_policy.cpp::summarize` 从 `keydir::FStatsEntry` 算出。
+`src/merge/merge_policy.cpp::summarize` 从 `IndexAuthority::FStats` 算出。
 等价 legacy `#file_status{}` 记录：
 
 ```cpp
@@ -336,7 +344,7 @@ struct Reason {
 
 策略模块不知道也不管下面这些事——由 `Cask::needs_merge` 实现：
 
-- **拿 fstats 快照**：`keydir_->info()` 取出后做防御性拷贝
+- **拿 fstats 快照**：`authority_->fstats()` 取出后做防御性拷贝
 - **排除 active writer**：纯 KV 库 `active_file_id_`；`merge_only` 模式排除
   所有 `file_id >= merger_writer_active_id_`（防 writer 后面追加新文件）
 - **算 `dead_doc_rate`**（V4）：`docmap_->info()` 得 `total_ords` 与
@@ -362,6 +370,6 @@ struct Reason {
 | `src/cask/cask.cpp` | `Cask::needs_merge`（caller 责任实现）+ `Cask::merge`（V4 Pipeline Contract） |
 | `src/cask/cask.cpp` `Cask::compact` / `src/search/text_plugin.cpp` `TextPlugin::reclaim_segments` | S88 一次调用的压缩 + 可配阈值的段回收（§1.1 / §1.2） |
 | `src/search/vector_plugin.cpp` `VectorPlugin::rebuild` / `include/bitcask/detail/sealed_segment_vector_plugin.hpp` | 向量重建（HNSW clone_live；IVF / DiskANN 置 rebase 由 base 只收活条目）；S88 compact 按死节点占比调用（§1.3） |
-| `include/bitcask/keydir.hpp` | `KeyDir::info()` 拿 fstats 快照 |
+| `include/bitcask/index_authority.hpp` | `IndexAuthority::fstats()` 拿 fstats 快照 |
 | `doc/hnsw-lifecycle-zh.md` | HNSW 图完整生命周期（merge 中 `VectorPlugin::rebuild` 物理清死） |
 | `doc/recovery-unified-checkpoint-design-zh.md` | 恢复 / checkpoint 设计（merge 末尾 paired save 流程） |

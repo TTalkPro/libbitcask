@@ -1,5 +1,8 @@
 # 内部线程安全审计（As-Built 状态记录）
 
+> **历史文档**：本文审计的是 6.x 的实现，其中 KeyDir、reducer 等结构已删除，引用的 `concurrency-zh.md` 章节号也是旧版的。
+> 现行并发契约与锁层次见 [`doc/concurrency-zh.md`](../../doc/concurrency-zh.md)。
+
 > 受众：项目维护者。配套用户向契约见 `doc/concurrency-zh.md`（重点在
 > 同 handle 多线程安全承诺），本文专做 **W1 + W2 + W3 加固设计落到代码
 > 后的当前实现状态** 审计——每条同步原语、每条不变量、每条锁全序都对应

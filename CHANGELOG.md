@@ -6,7 +6,7 @@
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
 `bitcask_version_*` = **`15.4.2`**；库 `SOVERSION` = **`15`**（= major）；
-盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
+盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**，写过字符串数组 meta 的懒升 **`v7`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
 `field.schema` = **FSCH v1**。
@@ -42,6 +42,14 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
   也从 1 次放宽到 16 次。
 - `compact` 选「全部文件」时漏掉空文件和只有墓碑的文件，它们会一直积累；现在一并收走。
 - 遍历途中 key 被删除、旧文件又被压缩删掉时，遍历报 `fold location disappeared`；现在跳过该 key。
+
+### 文档
+
+- README 重写：目录、安装与接入、可直接编译的 C / C++ 示例、按主题的用法说明、错误码处理建议、平台支持。
+- 架构、并发、写入流程三篇按现行实现重写（分片索引执行器、组提交、OKI 索引）；API 参考、磁盘格式、合并策略等清掉已删除的
+  `KeyDir`、reducer、hint 说法，补上遗漏的接口。
+- 更新日志底部的版本比较链接改指现在的仓库地址（原地址已失效）。
+
 ### 已随 15.4.1 标签发出（当时未写进 15.4.1 段，补记于此）
 
 > `Cask` 在类尾追加了一个私有成员（既有成员偏移不变，对象只由 `Cask::open` 创建）。
@@ -3311,35 +3319,35 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
-[15.4.2]: https://github.com/davidalphafox/libbitcask/compare/15.4.1...15.4.2
-[15.4.1]: https://github.com/davidalphafox/libbitcask/compare/15.4.0...15.4.1
-[15.4.0]: https://github.com/davidalphafox/libbitcask/compare/15.3.0...15.4.0
-[15.3.0]: https://github.com/davidalphafox/libbitcask/compare/15.2.0...15.3.0
-[15.2.0]: https://github.com/davidalphafox/libbitcask/compare/15.1.2...15.2.0
-[15.1.2]: https://github.com/davidalphafox/libbitcask/compare/15.1.1...15.1.2
-[15.1.1]: https://github.com/davidalphafox/libbitcask/compare/15.1.0...15.1.1
-[15.1.0]: https://github.com/davidalphafox/libbitcask/compare/15.0.0...15.1.0
-[15.0.0]: https://github.com/davidalphafox/libbitcask/compare/14.0.0...15.0.0
-[14.0.0]: https://github.com/davidalphafox/libbitcask/compare/13.2.0...14.0.0
-[13.2.0]: https://github.com/davidalphafox/libbitcask/compare/13.1.2...13.2.0
-[13.1.2]: https://github.com/davidalphafox/libbitcask/compare/13.1.1...13.1.2
-[13.1.1]: https://github.com/davidalphafox/libbitcask/compare/13.1.0...13.1.1
-[13.0.0]: https://github.com/davidalphafox/libbitcask/compare/12.1.0...13.0.0
-[12.0.1]: https://github.com/davidalphafox/libbitcask/compare/12.0.0...12.0.1
-[12.0.0]: https://github.com/davidalphafox/libbitcask/compare/11.2.0...12.0.0
-[11.2.0]: https://github.com/davidalphafox/libbitcask/compare/11.1.1...11.2.0
-[11.1.1]: https://github.com/davidalphafox/libbitcask/compare/11.1.0...11.1.1
-[11.1.0]: https://github.com/davidalphafox/libbitcask/compare/11.0.0...11.1.0
-[11.0.0]: https://github.com/davidalphafox/libbitcask/compare/10.0.0...11.0.0
-[10.0.0]: https://github.com/davidalphafox/libbitcask/compare/9.1.0...10.0.0
-[9.1.0]: https://github.com/davidalphafox/libbitcask/compare/9.0.0...9.1.0
-[9.0.0]: https://github.com/davidalphafox/libbitcask/compare/8.1.0...9.0.0
-[8.1.0]: https://github.com/davidalphafox/libbitcask/compare/8.0.2...8.1.0
-[8.0.2]: https://github.com/davidalphafox/libbitcask/compare/8.0.1...8.0.2
-[8.0.1]: https://github.com/davidalphafox/libbitcask/compare/8.0.0...8.0.1
-[8.0.0]: https://github.com/davidalphafox/libbitcask/compare/7.0.3...8.0.0
-[3.1.0]: https://github.com/davidalphafox/libbitcask/compare/v3.0.0...v3.1.0
-[3.0.0]: https://github.com/davidalphafox/libbitcask/compare/v1.2.0...v3.0.0
-[1.2.0]: https://github.com/davidalphafox/libbitcask/compare/v1.1.0...v1.2.0
-[1.1.0]: https://github.com/davidalphafox/libbitcask/compare/v1.0.0...v1.1.0
-[1.0.0]: https://github.com/davidalphafox/libbitcask/releases/tag/v1.0.0
+[15.4.2]: https://github.com/TTalkPro/libbitcask/compare/15.4.1...15.4.2
+[15.4.1]: https://github.com/TTalkPro/libbitcask/compare/15.4.0...15.4.1
+[15.4.0]: https://github.com/TTalkPro/libbitcask/compare/15.3.0...15.4.0
+[15.3.0]: https://github.com/TTalkPro/libbitcask/compare/15.2.0...15.3.0
+[15.2.0]: https://github.com/TTalkPro/libbitcask/compare/15.1.2...15.2.0
+[15.1.2]: https://github.com/TTalkPro/libbitcask/compare/15.1.1...15.1.2
+[15.1.1]: https://github.com/TTalkPro/libbitcask/compare/15.1.0...15.1.1
+[15.1.0]: https://github.com/TTalkPro/libbitcask/compare/15.0.0...15.1.0
+[15.0.0]: https://github.com/TTalkPro/libbitcask/compare/14.0.0...15.0.0
+[14.0.0]: https://github.com/TTalkPro/libbitcask/compare/13.2.0...14.0.0
+[13.2.0]: https://github.com/TTalkPro/libbitcask/compare/13.1.2...13.2.0
+[13.1.2]: https://github.com/TTalkPro/libbitcask/compare/13.1.1...13.1.2
+[13.1.1]: https://github.com/TTalkPro/libbitcask/compare/13.1.0...13.1.1
+[13.0.0]: https://github.com/TTalkPro/libbitcask/compare/12.1.0...13.0.0
+[12.0.1]: https://github.com/TTalkPro/libbitcask/compare/12.0.0...12.0.1
+[12.0.0]: https://github.com/TTalkPro/libbitcask/compare/11.2.0...12.0.0
+[11.2.0]: https://github.com/TTalkPro/libbitcask/compare/11.1.1...11.2.0
+[11.1.1]: https://github.com/TTalkPro/libbitcask/compare/11.1.0...11.1.1
+[11.1.0]: https://github.com/TTalkPro/libbitcask/compare/11.0.0...11.1.0
+[11.0.0]: https://github.com/TTalkPro/libbitcask/compare/10.0.0...11.0.0
+[10.0.0]: https://github.com/TTalkPro/libbitcask/compare/9.1.0...10.0.0
+[9.1.0]: https://github.com/TTalkPro/libbitcask/compare/9.0.0...9.1.0
+[9.0.0]: https://github.com/TTalkPro/libbitcask/compare/8.1.0...9.0.0
+[8.1.0]: https://github.com/TTalkPro/libbitcask/compare/8.0.2...8.1.0
+[8.0.2]: https://github.com/TTalkPro/libbitcask/compare/8.0.1...8.0.2
+[8.0.1]: https://github.com/TTalkPro/libbitcask/compare/8.0.0...8.0.1
+[8.0.0]: https://github.com/TTalkPro/libbitcask/compare/7.0.3...8.0.0
+[3.1.0]: https://github.com/TTalkPro/libbitcask/compare/v3.0.0...v3.1.0
+[3.0.0]: https://github.com/TTalkPro/libbitcask/compare/v1.2.0...v3.0.0
+[1.2.0]: https://github.com/TTalkPro/libbitcask/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/TTalkPro/libbitcask/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/TTalkPro/libbitcask/releases/tag/v1.0.0

@@ -15,7 +15,7 @@ HNSW 多层图在 `VectorPlugin` 这一层经历三个生命周期阶段，对�
    hnsw_ = nullptr    增量构建，链表账 hnsw_  原子换指针（只读挂起）    旁路重建
           │                   │                    │                    │
           └──── open() ──────►├──── flush(rebase) ─►├──── on_merge_commit ─►
-                              │     (save_component_delta 或 base)  │     (run_serialized 投递 reducer)
+                              │     (save_component_delta 或 base)  │     (run_serialized 投递维护线程)
                               └◄─────────── atomic<shared_ptr> 换指针 ────┘
 ```
 
@@ -57,7 +57,7 @@ VectorPlugin::VectorPlugin(const VectorPluginConfig& config,
 
 ### 2.2 live → live（增量构建）
 
-`put_doc(vec)` 落盘后，事件 `on_put`（`VectorPlugin::on_put`，`vector_plugin.hpp`）进入 reducer 路径（`IndexPool` 单写者）：
+`put_doc(vec)` 落盘后，事件 `on_put`（`VectorPlugin::on_put`，`vector_plugin.hpp`）由分片线程转交串行道线程应用（`IndexPool` 对 HNSW 的单写者）：
 
 ```cpp
 void VectorPlugin::on_put(const plugin::PutEvent& e, plugin::PreparedPtr) {
@@ -128,14 +128,14 @@ plugin::FlushResult VectorPlugin::flush(const plugin::FlushRequest& req) {
 void VectorPlugin::on_merge_commit(const plugin::MergeCommitEvent&) {
     if (!enabled()) return;
     if (host_) {
-        host_->run_serialized([this] { rebuild(); });  // reducer 静止点
+        host_->run_serialized([this] { rebuild(); });  // 维护线程独占执行
     } else {
         rebuild();
     }
 }
 ```
 
-`run_serialized` 把 lambda 投递到 `IndexPool` reducer 静止点执行，维持单写者约束。
+`run_serialized` 把 lambda 投递到 `IndexPool` 的维护线程执行；执行期间本库暂停应用索引事件，因此单写者约束不变。
 
 `VectorPlugin::rebuild`（`vector_plugin.cpp`）：
 
@@ -187,7 +187,7 @@ if (dead > 0 && dead >= vector_dead_ratio × total)   // 缺省 0.2，[0, 1]
 | 未初始化 | `nullptr`（`dim=0` 时构造） | ❌ | ❌ | n/a |
 | live | `shared_ptr<HnswIndex>` 指向当前图 | `on_put` 触发 insert | `search` 走图 | 增量为 delta；水位达上限或 rebase 触发 base |
 | sealed | 同上，挂起新一轮写 | ❌（上层调度暂停） | ✅（旧图仍可读） | flush 已落 base/delta |
-| rebuild | 旧图指针持有中 + 新图构造中 | ❌（reducer 单写者 / compact 的独占闭包） | ✅（旧图） | rebuild 内部只流式写活集 `.vec` / `.qc8`；merge 收尾与 compact 都紧跟成对保存走 base |
+| rebuild | 旧图指针持有中 + 新图构造中 | ❌（维护线程独占执行，应用暂停） | ✅（旧图） | rebuild 内部只流式写活集 `.vec` / `.qc8`；merge 收尾与 compact 都紧跟成对保存走 base |
 
 ## 3. 重建路径：`clone_live` 的 COW 语义
 
@@ -252,7 +252,7 @@ return fresh;                                          // 调用方原子换 hns
 
 **约束**（实现注释 `hnsw.cpp` 内 `clone_live`）：
 
-- 调用方须为单写者（reducer）。旧图并发读者只读不冲突。
+- 调用方须保证没有并发写（维护线程独占执行）。旧图并发读者只读不冲突。
 - 死邻过滤的极端情况下（某层邻居全死且一跳无补），个别节点该层出边为空——下一轮 merge 或重插自愈。
 - int8-only 模式下 `qcodes/qscales/qsums` 直拷（无损），旧路径的反量化→再量化往返完全消失。
 

@@ -2,6 +2,9 @@
 
 > 从 README 拆出。[← 返回 README](../README.md)
 
+只想用起来，看 [README](../README.md) 和下面「总览与构建」「用户向参考」两组即可；其余多为设计稿，记录当时的方案，
+与现状不一致时以参考文档和代码为准。
+
 文档分三处放：`doc/`（参考与设计稿）、`designs/`（较新的专题设计稿）、`docs/design/`（早期设计稿与审查纪要）。本页三处都列了。
 
 ## 总览与构建
@@ -10,7 +13,7 @@
 |------|------|
 | [`doc/features-zh.md`](features-zh.md) | 逐项能力与接口对照（`bitcask::Cask` 方法 → 说明 → 深入文档） |
 | [`doc/architecture-zh.md`](architecture-zh.md) | 分层总览、关键设计要点、目录结构 |
-| [`doc/build-zh.md`](build-zh.md) | 依赖、Windows / MSVC、sanitizer、ICU 来源、CMake 选项、产物与安装 |
+| [`doc/build-zh.md`](build-zh.md) | 依赖、各平台说明、sanitizer、压力测试、ICU 与 oneTBB 来源、CMake 选项、产物与安装 |
 | [`designs/arm64-simd-design-zh.md`](../designs/arm64-simd-design-zh.md) | **S89 arm64 移植 + ARM SIMD 设计**（AArch64 可构建、NEON / CRC32 / dotprod 内核、档位与探测口径） |
 | [`doc/text-encoding-zh.md`](text-encoding-zh.md) | 文本编码（内部只吃 UTF-8）、索引与 ICU / Unicode 版本的绑定 |
 
@@ -21,7 +24,7 @@
 | [`doc/api-cpp.md`](api-cpp.md) | C++ API 参考（`bitcask::Cask` / `CaskOptions` / 全部方法） |
 | [`doc/api-c.md`](api-c.md) | C API 参考 / FFI 绑定（不透明句柄 + slice + fault） |
 | [`doc/cpp-arch.md`](cpp-arch.md) | C++ 代码库架构与 CMake target 表 |
-| [`doc/format-zh.md`](format-zh.md) | 字节级磁盘格式真源（record / hint / DocValue / ckpt / meta） |
+| [`doc/format-zh.md`](format-zh.md) | 字节级磁盘格式真源（record / DocValue / ckpt / meta / OKI，含已停用的 hint） |
 | [`doc/concurrency-zh.md`](concurrency-zh.md) | 并发契约用户向说明（锁层、不变量、可见性） |
 | [`doc/multikey-txn-zh.md`](multikey-txn-zh.md) | **多键事务模式原理**（意图日志 + 前滚重放，补齐 A/D；不提供 I 与 CAS）——库内 `TxnCask` / `bitcask_txn_*` 落地 |
 | [`doc/atomic-batch-design-zh.md`](atomic-batch-design-zh.md) | **S35 引擎原子批设计定稿**（kBatchHeader 区间提交判定、meta v6 懒升级、`put_batch_atomic`）——TxnCask 现行提交路径 |
@@ -30,14 +33,14 @@
 | [`doc/keydir-disk-resident-design-zh.md`](keydir-disk-resident-design-zh.md) | **OKI Level B 磁盘驻留设计稿**（S36 起点用 BCOK v2 表述；当前格式已演进到 BCOK v3 / BCOM v4） |
 | [`designs/oki-size-tiered-compaction-design-zh.md`](../designs/oki-size-tiered-compaction-design-zh.md) | **S44 OKI 分级后缀归并设计**（后台归并、读视图不可变发布、盘上格式零改动） |
 | [`docs/design/s44-compaction-baseline-zh.md`](../docs/design/s44-compaction-baseline-zh.md) | S44 写放大 / 读路径基准与验收报告 |
-| [`doc/migrate-le.md`](migrate-le.md) | 大端 → 小端目录离线迁移工具（`migrate_le`） |
+| [`doc/migrate-le.md`](migrate-le.md) | 旧格式目录离线迁移工具（`bitcask_migrate`：大端、u32 时间戳、无 ord 的 hint 三种旧纪元） |
 
 ## 设计文档
 
 | 文档 | 说明 |
 |------|------|
-| [`docs/design/thread-safety.md`](../docs/design/thread-safety.md) | 内部线程安全审计（as-built 状态记录） |
-| [`docs/design/async-index-pipeline.md`](../docs/design/async-index-pipeline.md) | 异步索引 MapReduce 流水线设计稿（S6） |
+| [`docs/design/thread-safety.md`](../docs/design/thread-safety.md) | 内部线程安全审计（6.x 状态记录；现行锁层次见 concurrency-zh 附录） |
+| [`docs/design/async-index-pipeline.md`](../docs/design/async-index-pipeline.md) | 异步索引 MapReduce 流水线设计稿（S6；已由按 key 分片的执行器取代，见下 index-pipeline-unordered） |
 | [`docs/design/s13-review-2026-07-02.md`](../docs/design/s13-review-2026-07-02.md) | S12/S13 批次审查纪要 |
 | [`docs/design/s27-3-b2b-recovery-design.md`](../docs/design/s27-3-b2b-recovery-design.md) | S27-3 B2B 恢复设计 |
 | [`docs/design/s27-4-dwpt-design.md`](../docs/design/s27-4-dwpt-design.md) | S27-4 DWPT 并行 builder 设计 |
@@ -58,6 +61,7 @@
 | [`designs/atomic-batch-read-visibility-design-zh.md`](../designs/atomic-batch-read-visibility-design-zh.md) | 原子批对并发读者整批可见的设计 |
 | [`designs/meta-multivalue-design-zh.md`](../designs/meta-multivalue-design-zh.md) | meta 多值（字符串数组）设计 |
 | [`designs/power-loss-fault-injection-design-zh.md`](../designs/power-loss-fault-injection-design-zh.md) | 掉电模型的故障注入测试设计 |
+| [`designs/tbb-provider-design-zh.md`](../designs/tbb-provider-design-zh.md) | oneTBB 来源可选与所有权约定设计（S90） |
 | [`doc/windows-port-design-zh.md`](windows-port-design-zh.md) | Windows 移植设计（MSVC 原生 · x64 · 保 SIMD） |
 
 ## HNSW / 向量

@@ -1,1342 +1,554 @@
-# Bitcask 并发与共享语义
+# 并发模型与使用契约
 
-本文是 libbitcask 的并发契约**用户向**说明：文档承诺的线程安全保证必须在
-代码中真实存在。每条锁声明都对应当前代码里的同步原语（mutex / shared_mutex
-/ atomic / atomic_thread_fence / seqlock / RCU 指针 / tbb::concurrent_hash_map
-/ tbb::concurrent_bounded_queue / tbb::task_arena / 文件锁 `O_EXCL`）。
+本文面向使用 libbitcask 的开发者，说明哪些调用可以并发、并发时能看到什么、哪些事必须由调用方保证。
+内容对应 15.4.2。C++ 与 C 接口共用同一套实现，除非特别注明，两边的契约相同。
 
-> **同 handle 多线程契约**（S11 通用 C++ 库定位，README 引用的「单句柄多线
-> 程安全」声明）的完整内部审计由
-> [`docs/design/thread-safety.md`](../docs/design/thread-safety.md) 负责；本文聚
-> 焦的是「同一个 handle / 同一个进程 / 跨 OS 进程共享同一 bitcask 目录」的
-> 锁层与并发语义——锁声明在哪、把哪些不变量串起来。
+## 1. 先看结论
 
-源码导航：
+### 1.1 三种并发范围
 
-- `Cask` 锁层：`include/bitcask/cask.hpp`、`src/cask/cask.cpp`
-- `KeyDir` 分片与屏障：`include/bitcask/keydir.hpp`、`src/keydir/keydir.cpp`
-- `KeyDirRegistry`（同进程内 KeyDir 共享）：
-  `include/bitcask/keydir_registry.hpp`、`src/keydir/keydir_registry.cpp`
-- 文件锁（跨进程隔离）：`include/bitcask/file_lock.hpp`、
-  `src/lock/file_lock.cpp`
-- 异步索引 MapReduce 流水线：`include/bitcask/thread_pool.hpp`
-- HNSW 并发协议：`include/bitcask/hnsw.hpp`、`src/vector/hnsw.cpp`
-- InvertedIndex：CoW posting：`include/bitcask/inverted.hpp`、
-  `src/bm25/inverted.cpp`
-- Search 进程级 arena：`include/bitcask/search_arena.hpp`、
-  `src/search/search_arena.cpp`
+| 范围 | 能不能用 | 要点 |
+| --- | --- | --- |
+| 同一句柄，多线程 | 可以，推荐 | 读、检索、写都可以从任意线程调用；写在库内串行；关闭前必须停掉所有调用 |
+| 同一进程，同一目录开多个句柄 | 有限支持 | 键值部分共享，检索索引不共享；带检索的库只开一个常规句柄（见 2.4） |
+| 多个进程，同一目录 | 至多一个写者，可有多个只读者 | 只读者看不到打开之后的新写入；合并旁车需要调用方协调 |
 
----
+### 1.2 各操作一览
 
-## 1. 三种 open 模式
+| 操作 | 能否与其他操作并发 | 说明 |
+| --- | --- | --- |
+| `get` / `get_doc_view` | 能 | 不取写锁 |
+| `search_*` / 批量检索 / `term_stats` | 能 | 先等索引追上调用前的写入 |
+| `parallel_scan` | 能 | 回调由多条线程同时执行，必须线程安全 |
+| `put` / `put_doc` / `remove` / 批写 | 能 | 库内按写锁串行 |
+| 迭代器 | 不同迭代器能 | 单个迭代器同一时刻只能由一条线程使用 |
+| `merge` / `compact` | 能与读写并发 | **同一目录同时只许一次，由调用方保证** |
+| `checkpoint` | 能与读写并发 | 库内自行串行 |
+| `backup` | 读能，写会等到备份结束 | **不得与 `merge` / `compact` 并发，由调用方保证** |
+| `status` / `needs_merge` | 能 | 只短暂持锁 |
+| `close` | **不能** | 调用前先让所有线程停止使用该句柄 |
 
-`Cask::open` 在 `src/cask/cask.cpp` 内部按阶段拆为
-`acquire_open_locks()` → `check_or_create_meta()` → `create_search_infra()`
-→ keydir 装配 → 索引 lane 注册。
+## 2. 打开模式与文件锁
 
-`acquire_open_locks()` 的三路分支（对应 `CaskOptions` 的 `read_write` 与
-`merge_only` 字段）：
+### 2.1 三种模式
 
-| `read_write` | `merge_only` | 拿什么文件锁                            | active writer | 备注 |
-|---|---|---|---|---|
-| `false`      | `false`      | **不拿任何锁**                          | 不创建        | 只读快照；同进程各 handle 独立扫盘 |
-| `true`       | `false`      | `bitcask.write.lock`（`O_CREAT\|O_EXCL`，S85 起内容先写进临时文件再挪上去） | 创建          | 常规 writer |
-| `true`       | `true`       | `bitcask.merge.lock`（独立文件）        | 不创建        | 周期 merge 专用，与 writer 并行不互斥 |
+模式由 `CaskOptions` 的 `read_write` 和 `merge_only` 决定，加锁逻辑在 `src/cask/cask.cpp` 的
+`Cask::acquire_open_locks`。
 
-代码定位：
+| 模式 | 选项 | 拿哪把锁 | 用途 |
+| --- | --- | --- | --- |
+| 只读 | 两者都为 false | 不拿锁 | 读取、离线检查 |
+| 读写 | `read_write = true` | `bitcask.write.lock` | 常规使用 |
+| 合并旁车 | `merge_only = true` | `bitcask.merge.lock` | 与写者并存，只做合并 |
 
-- 「不拿锁」分支——`acquire_open_locks()` 中 `if (!opts_.merge_only) return {};`
-  直接返回，详见 `src/cask/cask.cpp` 的 `Cask::acquire_open_locks`。
-- 「write.lock」分支——经 `acquire_writer_lock(dirname_)`，写入
-  `<pid>\n`（随后 `ensure_active_writer` 把 active file 路径补上）。失败
-  时 EEXIST → `try_remove_stale_lock` 探测 + 回收，再重试一次；二次
-  EEXIST → `CaskError::kWriteLocked`。详见 `src/cask/cask.cpp` 的
-  `acquire_writer_lock` 与 `try_remove_stale_lock`。
-- 「merge.lock」分支——同样拿 `bitcask.merge.lock`；额外
-  以**只读**方式打开 `bitcask.write.lock` 拍下 live writer 的 active file
-  id（`merger_writer_active_id_`），供 `needs_merge` 排除 live writer 正在
-  写的文件。详见 `src/cask/cask.cpp` 的 `Cask::acquire_open_locks`。
+`merge_only` 优先：它为 true 时按旁车打开，不看 `read_write`。
 
-文件锁的 `O_EXCL` 原子性在 Linux 上由内核保证（NFS 上有历史 bug，**不可**
-在网络盘上跑——见 `file_lock.hpp` 文件头注释）。锁内容是 `<pid>\n`（可选
-追加 `<active_file_path>`），stale-lock 回收以 `kill(pid, 0)` 探活。
+锁被别人持有时，打开返回 `CaskError::kWriteLocked`。写锁和合并锁用的是同一个错误码。
+同一进程内第二次以读写模式打开同一目录，同样会得到这个错误。
 
-**S85：锁文件一出现就带着 pid**（并发打开不再双持有）。原来锁文件是以
-`O_EXCL` 建的**空**文件、之后才写 pid 行——并发方在这段窗口里读到空文件 ⇒
-pid 解析成 −1 ⇒ 判陈旧 ⇒ 删掉第一方刚建的锁、自己再拿 ⇒ 两方都持锁。现在
-先把内容写进同目录临时文件 `<锁>.tmp.<pid>.<序号>`（`O_EXCL | O_SYNC`），再
-用 `io::rename_no_replace`（POSIX `link`、Linux 退 `renameat2(RENAME_NOREPLACE)`、
-Windows `MoveFileExW` 不带 `REPLACE_EXISTING`）**不覆盖**地挪到锁路径 ⇒ 锁文件
-一出现就是完整的。`write_data` 改先写后截（原先先截到 0 再写，两步之间锁又是
-空的）。读不出 pid 的锁在 **5 s 宽限**内不回收（兼容旧版本写端）；回收改为先
-挪到墓碑名 `<锁>.stale.<pid>.<序号>`、核对是同一个文件再删，挪错了就挪回去并报
-`kWriteLocked`；`release_quiet` 只删仍是自己那把的锁。
+旁车打开时会读一次写锁里记录的活跃文件，之后 `needs_merge` 不会选中写者正在写的文件及更新的文件。
 
----
+### 2.2 锁文件怎么工作
 
-## 2. 同进程内：共享 KeyDir（KeyDirRegistry）
+锁是目录里的普通文件，靠「目标不存在才创建成功」这一原子操作互斥，**不是 `flock` 或 `fcntl` 锁**
+（`include/bitcask/file_lock.hpp`，`FileLock`）。因此：
 
-**结论**：同一个进程里，多次 `Cask::open` 同一目录会共享**同一个**内存
-KeyDir。第一个 open 付扫盘代价，后续全部 refcount + 直接拿 `shared_ptr`。
+- 进程崩溃后锁文件会留在盘上。下次打开时会检查里面记录的进程，确认已经不在就回收。
+- 内容读不出进程号的锁文件，要过 5 秒宽限期（`kUnreadableLockGrace`）才会被当作残留回收。
+- 网络文件系统不一定可靠地支持这种操作，进程号也只在本机有意义。不要让多台机器打开同一个可写目录。
+- 不要手工删除锁文件，除非确认没有任何进程在用这个目录。
+- 几个进程同时去回收同一把残留锁时，仍有一个极小的窗口可能让两方都认为自己拿到了锁。
+  请让进程管理器保证只启动一个写者，不要靠多个进程抢锁来选主。
 
-### 代码路径
+### 2.3 写锁的持有时间
 
-`Cask::open`（`src/cask/cask.cpp`）中关键片段：
+写锁从打开一直持有到 `close`，有一个例外：`close_write_file()` 会封口当前文件并**放掉写锁**，
+下一次写入时再重新获取。这期间别的进程可能抢先拿到锁，那么下一次写入会返回 `kWriteLocked`。
+
+`backup` 和 `compact` 也会封口当前文件，但不放写锁。
+
+### 2.4 同一进程内的多个句柄
+
+同一进程内，用**相同的注册表和完全相同的目录字符串**打开的句柄共享一份键值索引
+（`include/bitcask/index_registry.hpp`，`oki::IndexRegistry`）。
+C 接口统一使用进程级注册表；C++ 接口由调用方传入，不能为空。
+
+需要注意：
+
+- 目录字符串不做规范化。`/data/db` 与 `/data/db/` 会被当成两个库，彼此的内存状态不共享。请统一写法。
+- 使用不同注册表打开同一目录，效果等同于两个进程打开。
+- 一个句柄正在加载时，另一个会等它，最多约 2 秒，超时返回 `kIo`。
+- **共享的只有键值部分**，即 key 到位置的映射、文件号和统计账本。
+  文本索引、向量索引和文档表属于各自的 `Cask` 对象，一个句柄的写入不会进入另一个句柄的检索索引。
+
+违反时的实际表现（15.4.2 实测）：先开一个带检索的只读句柄、再开写者，写者的检索只能搜到自己打开之后写入的文档，
+只读句柄的检索可能一直不返回；先开写者、再开只读句柄，只读句柄搜不到任何文档。键值读写不受影响，盘上的索引也没有损坏，
+全部关闭后由新进程重新打开即恢复正常。
+
+所以对带检索的库，规则很简单：
+
+> 一个进程对一个目录只开一个常规句柄，让所有线程共用它。
+> 需要同进程的合并旁车时，先开写者，再开旁车，并且不在旁车上做检索。
+
+### 2.5 多个进程
+
+- 只读进程在打开时建立自己的内存视图，**看不到之后的新写入**。要看新数据，需要关闭后重新打开。
+- 另一个进程的合并删掉旧文件后，本进程的位置信息可能过期。读取发现文件已不存在时，库会从数据文件
+  重建一次位置信息，再重新读取（`Cask::heal_stale_location`）。这会带来一次停顿，时长随数据量增长。
+- 重建进行中，其他线程的 `get` 可能返回 `kIndexCorrupt`，详情里写明正在重建。
+  这种情况可以稍后重试；库不会把它误报成「key 不存在」。
+- `Cask::upgrade` 是离线操作，它不拿锁。运行前要确认没有进程打开这个目录。
+
+## 3. 读
+
+### 3.1 读取不等写者
+
+`get` 系列不取写锁，写入、合并、检查点进行时都可以读。读取过程分两步：
+
+1. 在索引里查 key 的位置（`OkiState::locate`）。先查内存中的最新写入，再查一份不可变视图。
+2. 从数据文件读出内容，核对 key 与版本号。
+
+这条路径并非完全无锁：查内存部分时、访问文件句柄缓存和块缓存时，都会短暂持锁。
+
+核对不一致时返回 `kIndexCorrupt`，不会把错误内容交给调用方。
+
+### 3.2 能看到什么
+
+- 写入调用成功返回后，同一句柄（以及共享同一份键值索引的句柄）上任意线程的 `get` 都能看到它。
+- 两次 `get` 之间没有快照关系。中间可能插入别的写入，需要一致视图时使用迭代器。
+- 写入正在进行、尚未返回时，读者可能看到旧值，也可能看到新值，但不会看到半条记录。
+
+### 3.3 返回的视图能活多久
+
+`get` 与 `get_doc_view` 返回的 `GetResultView` 直接引用映射内存或内部缓冲，并持有数据文件的引用。
+之后文件被合并删除，或句柄被缓存淘汰，都不影响已经拿到的视图。
+
+代价是视图不释放，对应文件占用的磁盘空间就不会归还。不要长期保存大量视图，要长期持有就拷贝一份
+（`get_owned`）。
+
+### 3.4 文件句柄缓存
+
+打开的数据文件由 `max_read_handles` 控制上限：
+
+缺省值 0 表示按进程的文件描述符限额自动计算，并由同进程的多个库分摊；`kUnlimitedReadHandles` 表示不限。
+
+这是软上限，只淘汰没人在用的句柄。描述符耗尽时，库会回收本进程各个库的空闲句柄再重试。
+
+### 3.5 `parallel_scan`
+
+`Cask::parallel_scan` 先取一份 key 列表，再用多条线程逐个 `get`：
+
+- key 的集合在开始时固定，**值是读到那一刻的当前值**，不是快照。
+- 扫描途中被删除的 key 会跳过。
+- 回调会被多条线程同时调用，必须线程安全。
+
+## 4. 写
+
+### 4.1 写入在库内串行
+
+同一句柄的所有写入由 `Cask::write_mu_` 串行。多线程写入是安全的，调用方不用加锁；
+要更高的吞吐，主要靠批写和组提交，而不是增加句柄。
+
+同一个 key 被多条线程同时写时，后分配到序号（LSN）的一方胜出。各线程之间的先后由库决定，
+业务上需要确定的顺序，应自行协调或使用带条件的原子批。
+
+### 4.2 组提交
+
+`put` 与 `put_doc` 会自动合并并发写入（`Cask::submit_group_commit`）：各线程先在锁外编码、排队，
+拿到写锁的线程把队列里的记录一次写入文件，再逐条更新索引并唤醒其他线程。
+
+- 每条记录仍有独立的结果，组提交不是事务。
+- 并发写线程越多越容易合并。单线程写入没有合并收益，可改用 `put_batch`。
+- `remove`、`put_batch`、`put_batch_atomic` 不进入组提交队列，直接取写锁。
+
+### 4.3 返回成功不等于已经落盘
+
+写入返回成功时，字节已经交给操作系统，进程崩溃不会丢失。断电后是否还在，取决于同步策略：
+
+`o_sync` 每次写入都同步，`sync_every_n` 累计若干次写入后同步，`sync()` 由调用方决定时刻。
+`sync()` 也取写锁，执行期间其他写者会等待。
+
+### 4.4 写入撞上合并
+
+合并开始时会领取新的文件号。正在进行的写入若因此落在了较旧的文件里，会被索引拒绝，
+库随即换一个新文件重写。这个过程自动进行，调用方通常感觉不到：
+
+- 单条写入和原子批各自最多重试 16 次（`src/cask/cask_internal.hpp`，`kMergeRaceRetries`）。
+- 原子批会把整批写入新文件后再试，不会拆开生效。
+- 重试用尽才返回 `kAlreadyExists`，C 接口为 `BITCASK_ERR_ALREADY_EXISTS`。
+
+收到这个错误时要留意：**这次写入的字节可能已经在文件里**，重新打开后有可能出现。
+对同一个 key 再写一次即可得到确定的结果。
+15.4.2 之前，单条写入只重试一次。
+
+### 4.5 读改写
+
+「先 `get` 再 `put`」在多线程下会丢失更新。可用的做法有两种：
+
+- `update_doc`：由库完成读取、修改和条件写回，遇到冲突自动重试，最多 16 次，仍冲突返回 `kConditionFailed`。
+- `put_batch_atomic` 加条件：用 `kOrdEquals` 要求 key 仍是读到的版本，或用 `kAbsent` 要求 key 不存在。
+  条件不成立返回 `kConditionFailed`，不产生任何改动。
+
+### 4.6 写入何时会变慢
+
+写入线程可能在三处等待后台工作：
+
+| 位置 | 触发条件 | 影响范围 |
+| --- | --- | --- |
+| 索引队列 | 分词或建索引跟不上，队列已满 | 阻塞提交任务的线程 |
+| 内存增量 | 未落盘的索引行达到 100 万行或 64 MiB 时后台落盘；达到两倍时写者自己落盘 | 持有写锁，其他写者一起等 |
+| 索引段数量 | 段数超过上限，等待后台归并 | 落盘变慢，进而影响写入 |
+
+可以从 `StatusInfo` 观察：`oki_delta_rows`、`oki_delta_bytes`、`oki_runs` 是当前积压，
+`oki_backpressure_waits` 和 `oki_backpressure_ns` 是累计等待。
+
+## 5. 索引流水线与检索可见性
+
+### 5.1 流程
+
+带检索的库，写入返回时键值部分已经生效，检索索引在后台更新：
+
+```text
+写线程 ── 写文件、更新键值索引 ── 提交索引任务 ── 返回
+                                      │
+                   按 key 的哈希分到某条分片线程
+                                      │
+                       文档表 + 文本索引（分片线程）
+                                      │
+                         向量索引（一条串行线程）
+```
+
+- 同一 key 的任务总在同一条分片线程上按顺序处理，不同 key 之间并行，没有全局顺序。
+- 任务执行时，若该 key 已有更新的版本，这个任务会被丢弃，计入 `StatusInfo::index_stale_dropped`。
+  反复覆盖同一 key 时该值增长是正常现象。
+- 分片线程、串行线程和队列由**同一注册表下的所有库共用**。一个库积压时，其他库的索引更新也可能变慢。
+
+实现在 `include/bitcask/thread_pool.hpp`（`IndexPool`）与 `include/bitcask/index_dispatch.hpp`（`IndexDispatcher`）。
+
+### 5.2 检索能看到什么
+
+所有 `search_*` 在执行前都会等索引追上「调用那一刻已分配的序号」。因此：
+
+- **调用检索之前已经成功返回的写入，检索一定能看到。** 不需要先手动调用 `flush_index()`。
+- 与检索同时进行的写入，可能看到，也可能看不到。
+- 批量检索整批只等一次，各条查询满足同样的保证。
+- 检索不是快照。执行期间索引还在变化，同一批里的两条查询可能看到不同的新数据。
+- 等待目标在调用时就固定，持续写入不会让检索一直等下去；等待的长短取决于当时的积压。
+
+`term_stats` 和索引一致性检查同样先等待。`rank_by_vector` 直接读取文档，不依赖索引进度。
+
+### 5.3 `flush_index()`
+
+`Cask::flush_index()` 等待调用前的写入全部进入索引。适合在批量导入后调用，
+把等待放在导入阶段，而不是第一次检索时。
+
+它**没有超时**，也不负责落盘；要保存检索索引请用 `checkpoint()`。合并旁车上调用会直接返回。
+
+### 5.4 索引出错
+
+单条任务建索引失败不影响键值数据，也不会让后续检索一直等待。失败计入 `StatusInfo::index_errors`，并通过
+`log_fn` 报告。建议监控该值，非零说明有文档可能检索不到。
+
+`log_fn` 可能在任意内部线程上被调用。它必须线程安全、不抛异常，并且不能回调同一个 `Cask`。
+
+## 6. 批写的可见性
+
+### 6.1 两种批写
+
+| | `put_batch` | `put_batch_atomic` |
+| --- | --- | --- |
+| 目的 | 提高吞吐 | 全有或全无 |
+| 并发读者 | **可能看到只生效了一部分** | 整批可见或整批不可见 |
+| 中途失败 | 前面的可能已经生效 | 整批不生效（例外见 4.4） |
+| 崩溃恢复 | 可能只留下一部分 | 整批保留或整批丢弃 |
+| 带条件 | 不支持 | 支持 |
+| 可混合删除 | 否 | 是 |
+
+需要原子性时只能使用 `put_batch_atomic`，或基于它的 `TxnCask`（`include/bitcask/txn.hpp`）。
+
+### 6.2 原子批保证什么
+
+- 单次 `get` 看到的要么是批前状态，要么是批后状态。
+- 读到批中任意一个 key 的新值之后，再读其他成员，不会读到批前的旧值。
+- 迭代器创建时，整批要么都在快照里，要么都不在。
+- 条件在写锁内对照批前状态判断，任一条件不成立则整批不执行。
+
+### 6.3 原子批不保证什么
+
+- **不是快照隔离。** 先读 A 再读 B，中间可能提交了一整批，于是得到旧的 A 和新的 B。需要一致视图时使用迭代器。
+- **检索索引不按批生效。** 批内文档逐条进入索引。提交返回之后再检索能看到整批；与提交同时进行的检索可能只看到一部分。
+- **不跨进程。** 其他进程的只读句柄不在这项保证之内。
+- **不等于已落盘。** 断电安全仍由同步策略决定。`TxnCask::commit` 缺省会同步。
+
+首次使用原子批会把库的格式版本升到 v6，更早的版本将不能打开它。
+
+## 7. 迭代器与快照
+
+### 7.1 两种迭代器
+
+| | `CaskIter` | `CaskRangeIter` |
+| --- | --- | --- |
+| 创建 | `make_iter` 后 `start` | `make_range_iter` |
+| 用途 | 全库遍历 | 按范围、前缀有序遍历 |
+| 文件占用 | 开始时打开全部非活跃文件，释放时才关闭 | 按需打开，走句柄缓存 |
+| 预取 | 无 | `prefetch` 大于 1 时用多条线程读取 |
+
+两者都在创建时取得索引快照：之后的新增、覆盖和删除都不改变遍历的 key 集合。
+
+### 7.2 线程规则
+
+- 单个迭代器同一时刻只能由一条线程使用。要并行就创建多个，按范围切分。
+- 遍历不阻塞写入、检索与合并。
+- `next_batch_view` 返回的数据只在下一次推进之前有效。
+- 过滤条件按指针借用，在迭代器用完之前不能释放。
+- 预取不改变结果的顺序和内容。
+
+### 7.3 遍历途中遇到合并
+
+快照记住的是旧位置，旧文件可能在遍历途中被合并回收。处理规则在 `Cask::read_located`：
+
+| 情况 | `CaskIter` | `CaskRangeIter` |
+| --- | --- | --- |
+| 同一版本已搬到新文件 | 从新位置读出 | 从新位置读出 |
+| key 已被删除，旧文件已回收 | **跳过** | **跳过** |
+| key 已被覆盖，旧文件已回收 | 跳过 | 返回当前值 |
+
+也就是说，快照的 key 集合是固定的，但遇到上面后两种情况时，结果会少几条或拿到较新的值。
+要求严格的时间点数据时，在遍历期间不要运行合并或压缩。
+
+### 7.4 长时间遍历的代价
+
+快照不释放，它引用的内存索引和段文件就不能回收。`CaskIter` 还占用与文件数相当的描述符，
+被合并删除的文件也要等它释放才归还磁盘空间。用完立即释放；长时间的后台扫描优先分段使用 `CaskRangeIter`。
+
+### 7.5 迭代器与关闭
+
+先释放所有迭代器，再关闭库。
+
+- C 接口：`bitcask_close` 会销毁对象，之后再使用迭代器属于访问已释放的内存。
+- C++ 接口：`CaskRangeIter` 在库关闭后返回 `kClosed`；`CaskIter` 可以继续读完，但必须早于 `Cask` 对象析构。
+  不要依赖这个差别。
+
+## 8. 维护操作
+
+### 8.1 总表
+
+| 操作 | 挡写入 | 挡读取 | 谁来串行 |
+| --- | --- | --- | --- |
+| `merge` | 否 | 否 | **调用方** |
+| `compact` | 只在封口时短暂挡住 | 否 | **调用方** |
+| `checkpoint` | 否 | 否 | 库内 |
+| `backup` | 全程 | 否 | 写入由库挡住；与合并的互斥由**调用方**负责 |
+
+这些都是同步调用，做完才返回，应放在专门的运维线程上，不要放在请求线程里。
+
+带检索的库在合并收尾、压缩和检查点期间会短暂停止应用索引更新。写入照常提交，
+但队列满后写者会等待，期间的检索也可能等得更久。
+
+### 8.2 `merge` 与 `compact`：同时只能有一次
+
+**同一目录同一时刻只允许一次 `merge` 或 `compact`，库内没有互斥锁，必须由调用方串行。**
+两次合并同时处理相同的文件，会重复搬迁、互相删除输入。
+
+`bitcask.merge.lock` 不能代替这层协调：它只由合并旁车持有，普通读写句柄调用 `merge()` 或 `compact()` 时
+**不会**去拿。所以它只能挡住第二个旁车，挡不住「写者自己合并」与「旁车合并」撞在一起。
+
+推荐做法是二选一，并固定下来：
+
+- 写者进程内用一条运维线程负责全部合并。
+- 写者从不合并，全部交给一个旁车进程。
+
+### 8.3 `merge` 与读写并发
+
+- 合并不取写锁，把仍然有效的记录抄到新文件，再逐条有条件地更新位置（`IndexAuthority::relocate`）。
+  抄写期间被覆盖或删除的 key 以并发写入的结果为准。
+- 正在写入的文件不能合并，显式指定会返回 `kInvalidOption`。
+- 旧文件不会马上删除，要到下一次合并开始、检查点、压缩结束或关闭时才删。
+  合并后磁盘占用没有立刻下降，是正常现象。
+- 带检索的库在合并收尾时还要等索引追平并整理索引。积压很大时，这一步可能明显变长。
+- `close` **不会等待**正在进行的 `merge`，关闭前必须自己等它返回。
+
+### 8.4 `compact`
+
+`compact` 依次封口当前文件、合并、整理检索索引、保存检查点、删除旧文件，相当于一次彻底的整理，
+算作一次合并，适用 8.2 的规则。
+
+- 等待索引与独占整理各有 30 秒上限，超时返回 `kIo`。此时已完成的合并仍然有效，可以稍后重试。
+- 只读句柄返回 `kReadOnly`。
+- 在合并旁车上只做合并和删除旧文件，不整理检索索引。
+
+### 8.5 `checkpoint`
+
+`checkpoint` 把索引状态保存到盘上，缩短下次打开的时间。它不影响数据是否安全。
+
+- 多条线程同时调用是安全的，库内依次执行。
+- 带检索的库先等索引追平，再保存，各有 30 秒上限，超时返回 `kIo`。写入压力大时可能发生，重试即可。
+- 只读句柄和合并旁车返回 `kReadOnly`。
+- 带检索的库还会在写入达到 `auto_checkpoint_min_docs` 条后自动在后台保存，设为 0 关闭。
+
+### 8.6 `backup`
+
+`backup` 全程持有写锁：写入等到备份结束，读取和检索不受影响。
+
+- **不得与 `merge` / `compact` 并发。** 备份列出文件后，合并可能删掉其中一部分。库不会拦截。
+- 也不建议与 `checkpoint` 同时进行，后者会删除已退休的旧文件。
+- 目标与源在同一文件系统时可用硬链接，写入停顿较短；需要拷贝时，停顿随数据量增长。
+
+### 8.7 合并旁车
+
+旁车以 `merge_only = true` 打开，适合把合并的开销移出写者进程。使用前确认：
+
+- 写者进程不再自己调用 `merge` 或 `compact`。
+- 启用过 `keydir_cache_entries` 的库不支持旁车，打开时返回 `kIo`。
+- 旁车与写者不在同一进程时，写者并不知道文件已搬迁，之后会触发 2.5 所说的重建停顿。
+  对延迟敏感的服务，优先在写者进程内合并。
+
+## 9. 关闭
+
+### 9.1 正确的顺序
+
+1. 停止接收新请求。
+2. 等所有工作线程和运维线程结束对该库的调用，包括 `merge` 与 `backup`。
+3. 释放所有迭代器。
+4. 调用 `close()` 或 `bitcask_close()`。
+
+### 9.2 库提供的保护
+
+`Cask::close` 可以重复调用。它置上关闭标志之后，新的调用返回 `kClosed`。
+对已经在执行的调用，保护是**不完整的**：
+
+| 调用 | `close` 是否等待 |
+| --- | --- |
+| `put` / `put_doc` / `put_batch` / `put_batch_atomic` / `remove` | 等，最多 30 秒 |
+| `checkpoint` / `compact` | 等，最多 30 秒 |
+| `get` / `search_*` / 迭代器 | 不等 |
+| `merge` / `backup` / `sync` | 不等 |
+
+不等待的调用与 `close` 并发，属于未定义行为。等待超时后，关闭也会继续，同样不安全。
+这层保护用来兜底，不能代替上面的顺序。
+
+C 接口还要更严格：`bitcask_close` 返回后句柄已经释放，再传入任何函数都是访问无效内存。
+**不能靠 `BITCASK_ERR_CLOSED` 判断句柄是否还能用**，应由调用方自己记录状态。
+
+### 9.3 关闭可能需要多久
+
+关闭时要同步当前文件、等待本库的索引任务处理完（最多 30 秒）、保存检索检查点。
+大库或积压较多时会有明显耗时，请在停机流程里留出时间。被强制终止也不影响已写入文件的数据，
+只是下次打开可能要重放更多内容。
+
+## 10. 进程级线程与 TBB
+
+### 10.1 库会启动哪些线程
+
+| 线程 | 数量 | 何时启动 |
+| --- | --- | --- |
+| 索引池 | `index_workers` + 2 | 首次打开带检索的库 |
+| 批量检索 | 至多 `search_slots`，由 TBB 调度 | 首次批量检索 |
+| 键值索引落盘 | 每库至多 1 | 内存增量首次到阈值 |
+| 键值索引归并 | 每库至多 2 | 需要归并时 |
+| 扫描、预取、恢复 | 按调用参数，临时 | 调用期间 |
+
+索引池多出的两条，一条更新向量等单写者索引，一条执行独占维护。
+单条检索在调用线程上执行，部分内部步骤可能使用 TBB。
+
+### 10.2 限制线程数
+
+`set_thread_limits(index_workers, search_slots)`（C 接口 `bitcask_set_thread_limits`）：
+
+- 必须在**打开第一个带检索的库之前**调用。之后再改成不同的值会失败，设成相同的值则成功。
+- 传 0 使用缺省值，即硬件线程数，至少 2。
+- 只打开纯键值库不会让设置固定下来。
+
+容器里的硬件线程数可能远大于实际配额，建议显式设置。
+
+### 10.3 与宿主共用 TBB
+
+`search_slots` 非 0 时，库缺省会设置 TBB 的全局并行度上限，**这会影响同一进程内共用同一份 TBB 的其他代码**。
+宿主自己管理 TBB 时，在使用本库之前调用 `configure_runtime`（C 接口 `bitcask_runtime_configure`），
+把所有者设为 `TbbOwner::Host`。此后本库不设置全局上限，也不负责终止 TBB。
+
+若本库是以私有静态副本方式链接 TBB 的，则无法设为宿主管理，调用会报错。
+
+### 10.4 卸载动态库
+
+需要 `dlclose` 时：先关闭全部句柄，再调用 `bitcask_shutdown()`，成功后才能卸载。
+
+- 还有句柄未关闭时返回 `BITCASK_ERR_BUSY`，此时不能卸载。
+- 它不能与本库的任何其他调用并发。
+- 调用成功后仍可重新打开库。
+
+## 11. 部署建议与反模式
+
+### 11.1 推荐的形态
+
+| 场景 | 建议 |
+| --- | --- |
+| 单进程服务 | 一个读写句柄，全部线程共用；一条运维线程依次做合并、检查点、备份 |
+| 多进程服务 | 一个进程持有库，其他进程通过它访问 |
+| 离线分析 | 对备份目录开只读句柄，不直接读线上目录 |
+| 批量导入 | 用 `put_batch`，结束后 `flush_index()`，再 `checkpoint()` |
+
+运维线程的骨架（`stopping` 与 `wait_next_round` 由应用提供）：
 
 ```cpp
-if (registry != nullptr) {
-    auto a = registry->acquire(cask->keydir_name_);   // ← name = dirname 字符串
-    if (a.status == keydir::AcquireStatus::kNotReady) {
-        // 50 ms 间隔轮询 40 次，最多等 2 秒
+// 只有这一条线程做维护，所以合并、检查点和备份不会互相重叠。
+while (!stopping()) {
+    if (cask.needs_merge().needs) {
+        if (auto r = cask.merge(); !r) report(r.error());
     }
-    cask->keydir_ = a.keydir;                          // ← 拿到 shared_ptr<KeyDir>
-    if (a.status == keydir::AcquireStatus::kCreated) {
-        // ★ 只有第一个开它的人才进这条分支
-        if (auto r = cask->load_keydir_from_disk(); !r) return std::unexpected(r.error());
-        cask->keydir_->mark_ready();
-    }
+    if (auto r = cask.checkpoint(); !r) report(r.error());
+    wait_next_round();
 }
+// 先 join 这条线程和所有工作线程，再 close。
 ```
 
-`KeyDirRegistry::acquire`（`src/keydir/keydir_registry.cpp`）在
-`std::scoped_lock lock(mutex_)` 内完成：
+### 11.2 常见错误
 
-```cpp
-auto it = entries_.find(key);                  // key = dirname 字符串
-if (it != entries_.end()) {
-    if (!it->second.keydir->is_ready()) {
-        return {kNotReady, nullptr};           // 别人正在初始化，等
-    }
-    it->second.refcount += 1;                  // ← 共享！只 +1 计数
-    return {kReady, it->second.keydir};
-}
-auto kd = std::make_shared<KeyDir>();
-auto saved_it = saved_biggest_file_id_.find(key);
-if (saved_it != saved_biggest_file_id_.end()) {
-    kd->increment_file_id_at_least(saved_it->second);  // file_id 永不回退
-}
-entries_.emplace(key, Slot{kd, 1});
-return {kCreated, kd};                         // ← 这个 caller 负责扫盘
+| 做法 | 后果 | 应改为 |
+| --- | --- | --- |
+| 每条线程各开一个读写句柄 | 第二个起返回 `kWriteLocked` | 共用一个句柄 |
+| 同进程再开一个句柄专做检索 | 它的检索索引不会随写者更新，检索还可能长时间等待 | 用写者句柄检索 |
+| 定时器触发合并，不检查上一轮是否结束 | 两次合并重叠 | 单线程依次执行 |
+| 以为 `merge.lock` 会挡住写者自己的合并 | 与旁车合并重叠 | 由调用方协调 |
+| 用 `put_batch` 当事务 | 读者看到一半，失败时留下一半 | `put_batch_atomic` |
+| `get` 之后 `put` 做计数 | 丢失更新 | `update_doc` 或带条件的原子批 |
+| 收到 `kAlreadyExists` 就当作没写 | 重开后数据可能出现 | 重写一次该 key |
+| 关闭时还有线程在检索 | 未定义行为 | 先停线程再关闭 |
+
+## 附录：锁层次速查
+
+供维护者使用。箭头表示「持有左边时可以再取右边」，反方向不允许。
+
+```text
+Cask::write_mu_
+  ├─→ Cask::oki_rebuild_mu_
+  ├─→ Cask::gc_mu_                     （短持）
+  ├─→ Cask::read_cache_mu_
+  └─→ IndexAuthority::writer_mu_
+        ├─→ Cask::read_cache_mu_       （提交切面采集文件水位时）
+        └─→ OkiState::mu_
+
+OkiState：lane_mu_ → flush_mu_ → mu_ → view_mu_
+
+ReadHandlePool::mu → Cask::read_cache_mu_
 ```
 
-### 三种 acquire 状态
-
-| acquire 返回 | 触发条件                       | 该 caller 干什么 |
-|---|---|---|
-| `kCreated`  | name 在 registry 里不存在       | 必须 `load_keydir_from_disk` 扫盘建索引，然后 `mark_ready` |
-| `kReady`    | name 已存在且就绪                | 直接拿 shared_ptr，refcount +1，不扫盘 |
-| `kNotReady` | name 已存在但还在被别人初始化     | 50 ms 间隔轮询 40 次，最多等 2 秒 |
-
-> 关键：第一个 open 的是谁不重要（writer / reader / merger 都可能）——谁先
-> 到谁付扫盘成本，后到的全部白嫖。
-
-### 行为示例
-
-```c
-// T0：进程启动后第一次 open
-opts.read_write = 0;
-bitcask_open("/data/db", &opts, &R1, &fault);
-// → acquire 返回 kCreated
-// → load_keydir_from_disk 扫所有 .bitcask.data + hint
-// → mark_ready
-// → registry: {"/data/db" → {kd_ptr, refcount=1}}
-
-// T1：第二个 open（读或写都行）
-opts.read_write = 1;
-bitcask_open("/data/db", &opts, &W, &fault);
-// → acquire 返回 kReady
-// → 不扫盘，秒返回
-// → registry: {"/data/db" → {kd_ptr, refcount=2}}
-
-// T2：再来 N 个 reader
-bitcask_open("/data/db", &opts, &R2, &fault);  // refcount=3
-bitcask_open("/data/db", &opts, &R3, &fault);  // refcount=4
-
-// T3：W 写入
-bitcask_put(W, k, v, 0, &fault);
-// → Cask::put 内部 mutex write_mu_ 串行化
-// → write_and_keydir → keydir_->put 拿目标 key 所在 shard 的 unique_lock
-// → 所有 reader 立刻可见（共享同一个 KeyDir 实例）
-
-// T4：R2 读
-bitcask_get(R2, k, &res, &fault);  // ✅ 看见 W 刚写的
-```
-
-四个 Ref 共享：
-
-- 同一个 `shared_ptr<KeyDir>`（`cask.hpp` 的 `Cask::keydir_`）
-- 同一个 `KeyDirRegistry::entries_` 哈希表
-- 同一个 `KeyDir::shards_`（256 个分片各自的 mutex + ankerl::unordered_dense::map）
-- 同一个全局标量 atomic 集（epoch_/key_count_/key_bytes_/next_ord_/biggest_file_id_/...）
-- 同一个 fstats 槽位表（RCU 指针表 + atomic 计数）
-
-### 关闭与持久化
-
-```c
-bitcask_close(R1);  // refcount 4 → 3，shared_ptr 还活着
-bitcask_close(R2);  // 3 → 2
-bitcask_close(R3);  // 2 → 1
-bitcask_close(W);   // 1 → 0
-// ★ 此时 KeyDir 才真正析构
-// ★ saved_biggest_file_id_ 记下 biggest_file_id + 1
-```
-
-`KeyDirRegistry::release` 在 `std::scoped_lock lock(mutex_)` 内：refcount
-归零时 `saved_biggest_file_id_[name] = max(saved, keydir->biggest_file_id() + 1)`
-持久化下来，**保证 file_id 跨 open/close 永不回退**——避免「老 file_id 被
-keydir 当成新 entry」的灾难（见 `src/keydir/keydir_registry.cpp`）。
-
-### name 不规范化的小坑
-
-`name` 是原样字符串比较，**没有 canonicalize**：
-
-```c
-bitcask_open("/data/db",  &opts, &a, &fault);   // slot key = "/data/db"
-bitcask_open("/data/db/", &opts, &b, &fault);   // slot key = "/data/db/"  ← 不同！
-```
-
-会建两个独立的 KeyDir，两次扫盘，互相看不到对方的写入。跟 legacy 行为
-一致，调用方需要自己保证路径字符串规范化。
-
----
-
-## 3. 跨 OS 进程：能开但语义弱
-
-不同 OS 进程（比如两个独立服务进程，或服务进程 + 命令行工具）：
-
-```
-进程 A: bitcask_open(Dir, &opts, &A, &fault), opts.read_write=1  → 拿 bitcask.write.lock
-进程 B: bitcask_open(Dir, &opts, &B, &fault), opts.read_write=0  → ✅ 不拿锁，open 成功
-进程 C: bitcask_open(Dir, &opts, &C, &fault), opts.read_write=0  → ✅ 同上
-```
-
-- **拿锁**：write.lock 是 OS 级 `O_CREAT|O_EXCL`，跨进程 enforce「最多
-  一个 writer」；只读 open 不拿锁，不冲突。
-- **内存独立**：每个 OS 进程有独立的进程内 `KeyDirRegistry`、独立的
-  KeyDir。reader 进程在 open 时 `load_keydir_from_disk` 自己扫一遍，得
-  到一个**快照**——之后 writer 进程的 put 这个 reader **看不见**。
-- **reader 怎么看到新数据**：必须 close + reopen 重新扫盘。对大目录
-  （百万 key 级别）每次几百 ms 到几秒，不实用。
-
-跨进程「带快照」的只读 open 适合做：
-
-- 离线备份 / 导出
-- 一致性快照分析
-- 命令行工具临时查询
-
-不适合做「实时 read replica」——bitcask 不是为这个设计的。
-
----
-
-## 4. 写写冲突的行为
-
-第二个 writer 试图 open：
-
-```c
-opts.read_write = 1;
-bitcask_open(Dir, &opts, &W1, &fault);          // ok，拿到锁
-bitcask_open(Dir, &opts, &W2, &fault);          // fault.code == BITCASK_ERR_WRITE_LOCKED
-```
-
-返回 `CaskError::kWriteLocked`——来自 `O_CREAT|O_EXCL` 的 `EEXIST`，被
-`acquire_writer_lock` 翻译。
-
-但**如果 W1 进程 crash 了**锁文件还在磁盘上：W2 open 时 `try_remove_stale_lock`
-读锁文件拿到 W1 的 pid，`kill(pid, 0)` 探活，`ESRCH` → unlink stale lock →
-重试 acquire → 成功。详见 `src/cask/cask.cpp` 的 `try_remove_stale_lock`。
-
-竞态窗口：**S85 已收窄**——回收不再直接 unlink，而是先把锁挪到唯一墓碑名、
-核对墓碑与判死时打开的是同一个文件，不是就挪回去并报 `kWriteLocked`；只发生在
-crash recovery 路径（正常并发打开不会进这条路）。
-
----
-
-## 5. merger 是个特例
-
-merger 用 `merge_only` 选项 open（由 `bitcask_merge()` / `Cask::merge()` 内
-部触发，不是对外直接 API），拿的是 `bitcask.merge.lock`（独立锁），**不
-阻塞 writer**：
-
-```
-进程 A: writer       → 拿 bitcask.write.lock
-进程 A: merger (merge_only=1) → 拿 bitcask.merge.lock，不抢 write.lock
-进程 B: reader       → 不拿锁
-```
-
-所以稳态可以是：**1 writer + 1 merger + N readers** 同时活跃，互不
-阻塞。这是 bitcask 跑生产负载的标准并发栈。
-
-merge 的实现见 `include/bitcask/merger.hpp` 的 `run_merge`：自身**不取
-任何 mutex**——CAS 更新 keydir 与 unconditional read 走的是 KeyDir 自带
-的分片锁 + atomic 路径。`Cask::merge` 的并发契约（`cask.hpp` 注释）要求
-**caller 保证同目录同时仅一次 merge 在跑**——由外部 `bitcask.merge.lock`
-仲裁，不是 merger 内部自己管。
-
-### merge 对读写的影响（正确性 vs 性能）
-
-merge 设计成**对读写无阻塞**，靠的不是单一锁、而是 keydir 分片锁 + CAS +
-文件生命周期管理：
-
-| 路径 | 影响 | 为什么安全 |
-|------|------|-----------|
-| **写** | 不阻塞 | merge 不抢 `bitcask.write.lock`；并发改同一 key → keydir 的 `conditional_remove` / merge 路径 `put(newest_put=false, old_file_id, old_offset)` 的 CAS 失败，writer 赢；merge 拷贝沦为死字节下轮再清；writer 发现 `biggest_file_id` 被 merger 推进就 `roll_active` 到更大 id（详见 `Cask::put` 中 `if (active_data_ && active_file_id_ < keydir_->biggest_file_id()) roll_active();`）。无写丢失。 |
-| **点 get** | 不阻塞 | merge 「先写新文件 + CAS keydir、**最后**才 unlink 旧文件」；单次 `bitcask_get` 调用从 keydir.get 到 pread 是同步的，要读到被删文件得被 OS 抢占跨越整个 merge——实践可忽略。`Cask::get` 还做了一层防御：read_file lazy open 失败时重查 keydir 重试一次（`src/cask/cask.cpp` 的 `Cask::get` 注释 S13-F5）。 |
-| **fold** | 不阻塞（**S13** 修复） | 见下。 |
-
-**fold 的文件句柄快照（S13）**：fold 跨越多次 `bitcask_iter_next` 调用、
-墙钟时间长，是真正可能撞上 merge unlink 的路径。`CaskIter::pin_files`
-在 `start()` 阶段 pin 一份「目录下全部非 active data 文件」的只读句柄
-快照（实现见 `src/cask/cask_iter.cpp`）：
-
-- `next()` 优先从 pin 的句柄 pread；merge 即便 unlink 了旧文件，已 open 的
-  fd 让 inode 在 Linux 上存活，fold 照常读到。
-- `release()` 时才关掉这些 fd——被 fold pin 住的旧文件，磁盘空间要等
-  fold 结束才真正回收。
-- 代价：每个并发 fold 占用「文件数」量级的 fd（与 legacy riak bitcask 的
-  readable_files 快照一致，fold 本就重）。
-- `pin_files` 拍 active_data_ 快照时持 `parent_->read_cache_mu_` 的
-  `shared_lock`（`cask_iter.cpp` 的 `CaskIter::pin_files`），与
-  `Cask::ensure_active_writer` / `roll_active` 的 `unique_lock` 互斥，
-  避免对同一 `shared_ptr` 的并发读写（`shared_ptr` 对象本身的并发
-  读写非线程安全）。
-
-> 这一层修复前是个真实 bug：fold 走共享 `read_file` 缓存读 value，merge
-> 无条件 unlink，长 fold 会因旧文件消失而中途报 `{error,_}`。
-
-**性能影响才是 merge 的真实代价**（不是阻塞）：
-
-- merge 回读旧文件 + 写新文件，跟正常读写**抢磁盘 IO / CPU**。
-- **索引模式下最重**：每次 merge 后**同步**全量 `rebuild_index`（回读
-  所有 live 文档、重新分词、建全新 InvertedIndex）+ `save_snapshot`。
-  纯 KV 无此项。
-- `bitcask_merge` 是同步调用——调用方通常在独立线程中执行 merge，不阻塞
-  读写路径。
-
-### file_id 分配：writer 与 merger 各写各的文件
-
-merge 期间「正在写新文件」的有两方，但写的是**不同文件、不同句柄**，不
-共享：
-
-- **writer** 的 `put` append 到自己的 active 文件（`active_data_`）。
-- **merger** 的 `run_merge` 新建自己的输出文件（`out_data`）。
-
-file_id 由 keydir 的**单调计数器** `increment_file_id()` 统一分配
-（`biggest_file_id_ += 1`，writer 的 `ensure_active_writer` 与 merger 共用
-它；详见 `src/keydir/keydir.cpp` 的 `KeyDir::increment_file_id`）。
-
-典型时序（当前 biggest = N，writer active = N）：
-
-```
-① merger 开 run_merge → increment_file_id() → N+1，输出写到 N+1
-② writer 下次 put 发现 active(N) < biggest(N+1)
-   → roll_active → increment_file_id() → N+2，新 active = N+2
-```
-
-所以「merger 写 N+1、writer 写 N+2」在「merger 先分配」的时序下成立，且
-字面连号。但**具体谁拿 N+1 取决于谁先调** `increment_file_id`；真正保证
-的不变量是：
-
-> **writer 的 active file_id 永远被顶到 merger 输出之上。**
-
-机制：writer 每次 put 前查 `biggest_file_id()`（atomic relaxed 读），发现
-被 merger 推进了就主动 `roll_active` 到 ≥ biggest（`Cask::put` 与
-`Cask::put_batch` / `Cask::put_doc` 都有这条 pre-roll 路径）。这条不变量
-是正确性的核心——keydir 用 **file_id 大小判 newest/staleness**：merger 搬
-的是旧数据快照（语义更旧，必须更小 id），writer 的新写必须更大 id，于是
-并发改同一 key 时 writer 的值（大 id）天然胜出，merger 搬进 N+1 的那份
-被判 stale、沦为死字节下轮清。若 writer 误写进 ≤ merger 的 id，keydir 会
-当 merge-race 拒掉（`kAlreadyExists`）→ 由主动 roll + put 后的 roll-retry
-兜住（`Cask::write_and_keydir` 内的重试逻辑），不会 silent drop。
-
----
-
-## 6. 单 handle 多线程（核心契约）
-
-**S11 通用 C++ 库定位之后**：同一个 `Cask` handle 可被多线程安全共享，无
-需每线程一个实例。
-
-### 读路径并发
-
-读路径无外部锁——`get` / `search_*` / 批量搜索的并发性由四层同步原语
-保证：
-
-1. **KeyDir get**（`src/keydir/keydir.cpp` 的 `KeyDir::get`）：目标 key
-   所在分片 `Shard::mu` 的 `unique_lock`（写者用 mutex 不是 shared_mutex——
-   S5 由 rwlock 切到 mutex 是有意的：临界区足够短且消除写者偏好停车；详
-   见 `keydir.hpp` 的 `Shard::mu` 注释）。`fold` 态 miss 时嵌套
-   `meta_mu_` 的 `shared_lock` 查 `pending_`。
-2. **DataFile 句柄**（`src/cask/cask.cpp` 的 `Cask::read_file`）：命中走
-   `Cask::read_cache_mu_` 的 `shared_lock`（多读者并发），`read_clock_`
-   atomic 维护近似 LRU 单调计数；miss 时升级 `unique_lock` 做 lazy open
-   并调 `evict_read_handles_locked` 淘汰超限空闲句柄。`DataFile::read`
-   用 `pread`，thread-safe（POSIX `pread` 不动 fd offset）。
-3. **HNSW search**（`src/vector/hnsw.cpp`）：`copy_neighbors` 走 per-node
-   seqlock（`NodeChunk::locks[slot]` 的 `std::atomic<uint32_t>`）；读者双
-   读序号一致才采信——torn 读被 seq 复读检测丢弃。数据字读写均经
-   `std::atomic_ref`（relaxed，TSan 干净）。节点块发布经
-   `std::array<std::atomic<NodeChunk*>, kMaxChunks> chunks_`（裸指针 +
-   release/acquire——避原子引用计数开销）。`count_` 与 `entry_meta_` 是
-   `std::atomic`，search 开头以自己 load 的 count 为可见边界。
-4. **InvertedIndex search**（`src/bm25/inverted.cpp`）：tbb::concurrent_hash_map
-   提供桶级锁，查询期可并发迭代（`PostingMap::const_accessor` 是 RAII 锁
-   包装）。`vocab_mtx_` 是 `shared_mutex`，fast path 是 `shared_lock` 读
-   排序词典快照（`shared_ptr<const vector<string>>`，零拷贝发布）。`ensure_vocab`
-   入口 `acquire` 读 `vocab_dirty_`，false 直接 fast path；true 升级
-   `unique_lock` 增量重建。
-
-`parallel_scan`（`src/cask/cask.cpp` 的 `Cask::parallel_scan`）自己 spawn
-`std::thread` 把快照 key 分段并发 `get`——底层就是上面 (1)+(2)。每段独立
-不相交 key，`fn` 必须线程安全。
-
-### 写路径串行化（**write_mu_**）
-
-**S11-W1 关键设计**：`Cask::put` / `put_batch` / `remove` / `put_doc` /
-`sync` / `close_write_file` / `backup` 在 `src/cask/cask.cpp` 的入口处都
-持有 `std::mutex write_mu_`（`cask.hpp` 的 `Cask::write_mu_`），串行化整
-个写序列。**同一 handle 可被多线程并发写而不损坏数据**——写在文件层本
-就串行（append-only active file），锁不损吞吐。
-
-| 方法 | 入口加锁点（`src/cask/cask.cpp`） |
-|---|---|
-| `Cask::put`             | `std::unique_lock<std::mutex> wlk(write_mu_)` |
-| `Cask::put_batch`       | 同上 |
-| `Cask::remove`          | 同上 |
-| `Cask::put_doc`         | 同上 |
-| `Cask::sync`            | `std::lock_guard<std::mutex> wlk(write_mu_)` |
-| `Cask::close_write_file` | 同上 |
-| `Cask::backup`           | 同上（备份期间挡住写者，让 active 文件可安全 hardlink） |
-
-`write_mu_` 内部又可能取：
-
-- `read_cache_mu_`（`Cask::ensure_active_writer` / `roll_active` 替换
-  `active_data_` shared_ptr 时；详见 `src/cask/cask.cpp`）。
-- keydir 内部锁（`write_and_keydir` → `keydir_->put` → 目标分片
-  `unique_lock` + 嵌套 `meta_mu_` 的 `unique_lock`）。
-
-`write_mu_` **不与读路径冲突**：读路径不取 `write_mu_`（`get` /
-`search_*` / `parallel_scan` 都直接走 keydir 与 `read_cache_mu_`），所以
-读写并发安全（见 `cask.hpp` 注：「读路径不取 write_mu_（get/搜索保持无
-锁/共享锁，吞吐不变）」）。
-
-更高写并发 → **按目录分片多个 Cask 实例**（单 append WAL 的横向扩展手段，
-详见 README）。
-
-### 索引提交移出 `write_mu_` 临界区（**H1**）
-
-写路径持 `write_mu_` 时只做：校验 → roll → encode → `write_buffered` →
-keydir apply → 组提交（fsync）。索引任务（`IndexOp::Add` / `Delete`）的
-`submit_index_task` **在 `write_mu_` 释放之后**才调用（`Cask::put` 中
-`wlk.unlock(); submit_index_task(...)` 的顺序）。背压由 IndexPool 有界
-队列（capacity 10240，详见 §10）提供——队列满时 push 阻塞**本写者**，
-不再冻结全部写路径。
-
-### WriteOpGate 与 close 协调
-
-写路径全程受 `WriteOpGate`（`cask.hpp` 的 RAII）保护：
-
-- ctor：`writes_in_flight_.fetch_add(1, seq_cst)`
-- dtor：`writes_in_flight_.fetch_sub(1, seq_cst)`，归零时 `notify_all`
-
-`Cask::close()` 的核心等待循环（`src/cask/cask.cpp` 的 `Cask::close`）：
-
-```cpp
-if (closed_.exchange(true)) return;       // 幂等门
-for (auto n = writes_in_flight_.load(seq_cst); n != 0;
-     n = writes_in_flight_.load(seq_cst)) {
-    writes_in_flight_.wait(n, seq_cst);   // 等所有在途写者退出
-}
-```
-
-seq_cst 序保证写者「inc 后读 closed_」与 close「写 closed_ 后读计数」
-构成 store-buffer 形状——RMW 的全序 + seq_cst load 保证两侧不会同时读
-到旧值（见 `cask.hpp` 注）。`closed_`（`std::atomic<bool>`，默认
-memory_order_acquire）让公共方法 fail-fast 返回 `CaskError::kClosed`。
-
-### 同义词 / 日志回调：open-time 不可变
-
-`CaskOptions::synonym_map`（`shared_ptr<const SynonymMap>`）与
-`log_fn`（`std::function<void(LogLevel, std::string_view)>`）都是
-**open-time 配置、构造后只读**——同义词词典构造时一次性拷贝（不可变
-shared_ptr），运行期没有 setter；运行期唯一可改的是 `rebase_needed_`
-等 ckpt 内部状态（受 plugin 内部锁保护）。这条不变性消除了「配置项里
-唯一的 reader-vs-writer 竞态源」（见 `cask.hpp` 中 synonym_map 注释）。
-
-### close() 生命周期契约
-
-`Cask::close()` 标 `noexcept`，二次幂等。完整步骤：
-
-1. `closed_.exchange(true)` 置位（兼作幂等门）。
-2. `writes_in_flight_.wait(0, seq_cst)` 等待所有写者退出（含锁外的索
-   引提交尾段）——**这是 H1 引入的防御性收敛**，把「close 与并发
-   在途写」的 UB 收敛为「阻塞等待」（见 `cask.hpp` 注）。
-3. `try/catch` 兜底：落最后一批 `maybe_group_commit(force=true)` →
-   `active_hint_->finalize()` → 持 `read_cache_mu_` 的 `scoped_lock`
-   清理 `active_data_` / `read_files_`。
-4. `index_pool_->unregister_lib(index_lane_)`：先 flush 排空本 lane，
-   再从 `lanes_` 移除（不停池——池由 registry 持有）。
-5. 若 `text_` 且 `read_write`：`save_search_ckpt_paired` 强制全量 base
-   + `write_keydir_snapshot`。
-6. `registry_->release(keydir_name_)`（refcount -1）。
-7. 析构 plugins / docmap / hybrid。
-8. `write_lock_->release_quiet()`——`FileLock` 析构走「先 unlink 后 close」
-   顺序，让仍持 fd 的 reader 能从老 inode 读到一致内容（见
-   `src/lock/file_lock.cpp` 的 `release_quiet`）。
-
-**契约**：caller 须保证 close 时刻**没有其它线程仍在调用**
-`get` / `put` / `remove` / `sync` / `iter` / `search_*`（即
-`writes_in_flight_` 已经归零）。H1 提供了 UB → 阻塞等待的兜底，但不
-消除「业务上不该并发 close」的契约。`closed_` 设位后**新发起的**公共
-调用 fail-fast 返回错误码——不会解引用已释放状态。
-
----
-
-## 7. KeyDir：256 分片 + MVCC
-
-`include/bitcask/keydir.hpp` 与 `src/keydir/keydir.cpp` 是 KV 层的核心并
-发结构。设计目标是「读写高并发 + 一致性 fold + merge race 安全」。
-
-### 7.1 256 分片
-
-```cpp
-static constexpr std::size_t kShards = 256;          // S5: 16 → 64 → 256
-struct alignas(64) Shard {
-    mutable std::mutex mu;                            // S5: rwlock → mutex
-    alignas(64) ankerl::unordered_dense::map<std::string, Entry,
-                                             StringHash, std::equal_to<>>
-        entries;                                      // 稠密哈希表，零拷贝 hash
-};
-mutable std::array<Shard, kShards> shards_;
-```
-
-- **256** 是经验值：分片越多，单分片碰撞概率越低、写者停车传染面越小、
-  并发度越高（详见 `keydir.hpp` 的 `kShards` 注释）。
-- 每分片一把 `std::mutex`（不是 `shared_mutex`）：临界区足够短，mutex
-  性能更好且消除 rwlock 的写者偏好停车问题。
-- `alignas(64)` 把 map 头与锁字分到不同 cache line（map 头独占缓存行；
-  见 `Shard` 注释）。
-
-### 7.2 锁全序（屏障 v2）
-
-**严格遵守**（`keydir.hpp` 文件头）：
-
-```
-barrier_mu_ → gate_mu_ + gate_cv_ → meta_mu_ → 单个 shard（任意时刻 ≤1 把）→ fstats_grow_mu_
-```
-
-- `barrier_mu_` (`std::mutex`)：屏障间互斥，跨整个屏障持有。
-- `barrier_active_` (`std::atomic<bool>`)：写者闸门标志（释放序发布）。
-- `gate_mu_` (`std::mutex`) + `gate_cv_` (`std::condition_variable`)：
-  写者退避等待的 cv 配套锁。
-- `meta_mu_` (`std::shared_mutex`)：fold 期间的 pending_/iter 协调状态
-  ——冷路径（仅 fold 期间触碰）。
-- `shards_[i].mu` (`std::mutex`)：256 把分片锁，任意瞬间至多持 1 把。
-- `fstats_grow_mu_` (`std::mutex`)：仅新 file_id 槽位构造时碰。
-
-> **历史原因**：旧 `lock_all_shards()` 同时持 257 把锁，撞 TSan 死锁检测
-> 器的 64 持锁硬上限（`compiler-rt sanitizer_deadlock_detector.h:67
-> CHECK`，实测 `KeyDir.DeepCopyPreservesOrd` 在 `detect_deadlocks=1`
-> 下崩溃），已删除。BarrierGuard v2 改为 RAII 屏障 + 逐分片
-> 加锁-放锁排干（详见 `src/keydir/keydir.cpp` 的 `BarrierGuard` 注释）。
-
-### 7.3 两处反向嵌套例外（带无环论证）
-
-**例外 ①** —— **热路径 shard → meta**：
-
-| 操作 | 嵌套点 |
-|---|---|
-| `KeyDir::get` | `src/keydir/keydir.cpp` 中 `unique_lock slock(sh.mu)` 之后 miss + fold 态时嵌套 `shared_lock mlock(meta_mu_)` |
-| `KeyDir::put_probe` | 同上，fold 态时嵌套 `unique_lock mlock(meta_mu_)`（pending_ 插入） |
-| `KeyDir::remove` | 同上 |
-
-**方向**：`shard → meta`（与全序一致）。
-
-**例外 ②** —— **屏障内 meta_shared → shard**：
-
-`KeyDir::apply_pending_to_entries_barrier` 在持 `meta_mu_` shared 期间
-嵌套分片锁（`src/keydir/keydir.cpp`），把 pending_ 逐条 apply 进各分片
-entries。
-
-**方向**：`meta → shard`（**与全序相反**）。
-
-**无环论证**（`keydir.hpp` 文件头）：
-
-1. 方向②仅存在于屏障内——彼时写者（meta unique 的全部使用者）已被闸
-   门出清，仅剩读者走方向①且对 meta 只拿 shared。
-2. ②也只拿 meta shared；shared-shared 相容，无 unique 排队者。
-3. meta 获取不可能阻塞——无「持 shard 等 meta / 持 meta 等 shard」环。
-4. 屏障外只有方向①——同样无环。
-
-### 7.4 fold 的 sibling chain + pending hash（MVCC）
-
-`keyfolders_`（`std::atomic<uint64_t>`，alignas(64) 单独 cache line）记
-录当前活跃 fold 数。当 `keyfolders_ > 0` 时：
-
-- **已存在 key 的新写**：在分片内升级 `SingleEntry` → `MultiEntry`（一
-  条 newest-first 的 sibling 链）。分片锁内完成，不触 meta。
-- **新 key 的写入 / fold 期间临时 key 的 tombstone**：经 `meta_mu_`
-  unique 写入 `pending_`（`std::unordered_map`，meta 锁保护）。
-- **不变量（S2 起）**：`key ∈ 某分片 entries ⟹ key ∉ pending_`——已
-  存在 key 的新版本一律走 sibling 链，绝不进 pending。`get` / `put` /
-  `remove` 的「entries 优先、miss 再查 pending」探测顺序依赖该不变量
-  （详见 `src/keydir/keydir.cpp` 的 `KeyDir::get` 注释）。
-
-最后一个 fold release 时：
-
-1. 阶段二：`apply_pending_to_entries_barrier` 把 pending_ 逐条应用进各
-   分片 entries（持 meta shared + 屏障内例外）。
-2. 阶段三：`collapse_multi_entries_barrier` 把各分片 `MultiEntry` 折
-   回 `SingleEntry`（持 BarrierGuard，逐分片加锁-折叠-放锁）。
-3. 清 `pending_` 与 `has_pending_` atomic。
-
-IterHandle 自己持 `KeyDir*` 裸指针；Cask 侧通过 `CaskIter::keydir_pin_`
-（`shared_ptr<KeyDir>`，见 `cask.hpp`）保证迭代器存活期间 KeyDir 续命
-（X1 修复：防止 close 后 reset keydir_ 导致裸指针悬空 UAF）。
-
-### 7.5 全局标量全部 atomic（M6-S1）
-
-```cpp
-alignas(64) std::atomic<std::uint64_t> epoch_{0};
-std::atomic<std::uint64_t> key_count_{0};
-std::atomic<std::uint64_t> key_bytes_{0};
-std::atomic<std::uint64_t> next_ord_{0};     // alloc_ord / advance_ord 无锁
-
-alignas(64) std::atomic<std::uint64_t> keyfolders_{0};
-std::atomic<std::uint32_t> biggest_file_id_{0};
-std::atomic<bool> has_pending_{false};
-std::atomic<bool> is_ready_{false};
-std::atomic<size_t> fstats_size_{0};
-std::atomic<bool> iter_mutation_{false};
-```
-
-缓存行分组：写热行（epoch_/next_ord_/key_count_/key_bytes_）与读热行
-（keyfolders_/biggest_file_id_）分到不同 cache line，避免 false sharing
-（S2 实测关键）。
-
-### 7.6 fstats：无锁热路径 + RCU 指针表（M6-S1 + S13-F8）
-
-`KeyDir::update_fstats`（`src/keydir/keydir.cpp`）：
-
-```cpp
-auto add = [](std::atomic<uint64_t>& a, int32_t inc) {
-    a.fetch_add(static_cast<uint64_t>(static_cast<int64_t>(inc)),
-                std::memory_order_relaxed);
-};
-add(f.live_keys, live_inc);
-// ...
-```
-
-- 7 个 `std::atomic` 字段全 relaxed RMW（`AtomicFStats`，`alignas(64)`
-  每元素独占 cache line，否则 merge + active 并发写不同文件会假共享）。
-- 增长路径：deque `fstats_` + 旁挂 RCU 指针表 `fstats_ptrs_`（`std::atomic<AtomicFStats**>`）
-  ——旧表退休不释放，总内存 < 2× 终表 ≈ 16B/file_id，有界。读者
-  `fstats_slot(idx)` 前置条件 `idx < fstats_size_.load(acquire)`，
-  size 的 release 发布在指针表填充/替换之后——acquire 读者必见新表。
-- 关键修复（S13-F8）：直接 `fstats_[idx]` 会与 `emplace_back` 的 deque
-  内部块表重分配构成 UAF（TSan 实证抓出）；RCU 指针表闭合。
-
-### 7.7 conditional_remove（S36-2：TOCTOU 已消灭）
-
-实现仍分两阶段（peek 快速放行 + 写阶段），但 S36-2 起写阶段改为
-**锁内精确 CAS**（`remove_impl` 的 `expected` 参数）：重新取分片 unique
-lock 后比对 `(tstamp, file_id, offset)` 全部匹配才删，不匹配即放行
-（视作已被并发处理）。旧实现「peek 后无条件 remove、可能误删并发新写」
-的 TOCTOU 容忍从此不存在——Level B 组合视图权威化（OKI 墓碑行以受害者
-ord 记账）要求删除必须精确命中特定版本。详见 `src/keydir/keydir.cpp`
-的 `KeyDir::conditional_remove`。
-
----
-
-## 8. ReadHandle LRU 缓存与 `max_read_handles`
-
-`Cask::read_files_` 是按 `file_id` 缓存的 `DataFile` 句柄表，读路径懒打
-开（`src/cask/cask.cpp` 的 `Cask::read_file`）。
-
-| 成员 | 类型 | 作用 |
-|---|---|---|
-| `read_cache_mu_`        | `std::shared_mutex` | 命中走 shared；lazy open / 淘汰走 unique（`const` 内省也需锁） |
-| `ReadHandle::df`       | `std::shared_ptr<DataFile>` | 在途读者持引用计数，merge unlink 不析构 |
-| `ReadHandle::atime`    | `std::atomic<uint64_t>`     | 近似 LRU 命中时间（在 shared_lock 下 store 安全） |
-| `read_clock_`          | `std::atomic<uint64_t>`     | 全局单调访问计数（每命中 `fetch_add`） |
-
-**`max_read_handles` 上限**（`CaskOptions::max_read_handles`，cask.hpp）：
-
-| 取值                              | 行为 |
-|---|---|
-| `0`（默认）                       | 由 `RLIMIT_NOFILE` 软上限推导安全上限（约一半，夹在 [64, 1024]，见 `Cask::resolve_read_handle_cap`）；同进程开了多个自动档的库时**平分**这一半，库开关时重算。 |
-| `kUnlimitedReadHandles`           | 不限（旧默认行为：最大吞吐、无淘汰 churn，caller 自负 fd 预算） |
-| 其它 N                            | 显式上限 |
-
-`Cask::evict_read_handles_locked` 在 `read_cache_mu_` 独占锁下淘汰最旧
-的**空闲**句柄（`use_count() == 1`）——在途读者的 `shared_ptr` 引用计数
-让 fd/mmap 随最后引用析构才释放。`cap` 是**软上限**（仅当有空闲句柄可
-淘汰时才收缩；满载时允许超额）。
-
-**fd 用光时**：`read_file` 开文件撞 `EMFILE` / `ENFILE` 会回收本进程所有库的空闲
-句柄再试（先收一半，不够再全收）。登记表 `Cask::ReadHandlePool` 的锁序是
-**登记表锁 → `read_cache_mu_`**，持 `read_cache_mu_` 时不得碰登记表。
-
----
-
-## 9. HNSW 单写者 + 多读者无锁发布
-
-`include/bitcask/hnsw.hpp` 与 `src/vector/hnsw.cpp` 的并发协议由 5 类原
-语组成：
-
-### 9.1 节点块无锁发布
-
-```cpp
-std::array<std::atomic<NodeChunk*>, kMaxChunks> chunks_{};  // 写者 release / 读者 acquire
-std::atomic<uint32_t> count_{0};                              // 发布水位
-std::atomic<uint64_t> entry_meta_{0};                         // 高 32 = level+1, 低 32 = entry id
-std::atomic<uint64_t> max_inserted_ord_{...};
-```
-
-为什么裸指针而不是 `shared_ptr`：`HnswIndex::copy_neighbors` 在热路径
-每次都 load，原子引用计数开销不可接受。裸指针 + release/acquire 由
-`~HnswIndex()` 单线程 delete（彼时无并发读者）兜底——见 `hnsw.hpp` 注释
-（`kMaxChunks` 上限 64M 节点）。
-
-### 9.2 per-node seqlock（S13-P7）
-
-```cpp
-std::unique_ptr<std::atomic<uint32_t>[]> locks;  // 每节点一个 seq 序号
-```
-
-写者：`seq → 奇`（进入，relaxed fetch_add）→ atomic_thread_fence
-(release) → relaxed 写邻接数据 → `seq → 偶`（release 发布）。
-读者：`acquire` 读 seq（奇则 `cpu_pause` 退避）→ `atomic_ref` relaxed
-读邻接 → `acquire` fence → 复读 seq 一致才采信。数据字读写均经
-`std::atomic_ref`（relaxed，TSan 干净，UB-free）。
-
-**升级动机**：此前是自旋锁——读者对锁字节做 exchange（写操作），HNSW
-流量高度偏向 hub 节点 → 并发查询时锁缓存行核间乒乓。seqlock 让读者只
-读不写，零共享行写。
-
-### 9.3 单写者声明
-
-```cpp
-std::atomic<bool> writer_active_{false};
-
-void HnswIndex::insert(...) {
-    const bool was_active = writer_active_.exchange(true);
-    assert(!was_active && "HnswIndex::insert: single writer only");
-    struct Guard { std::atomic<bool>& f; ~Guard() { f.store(false); } } guard{...};
-    // ...
-}
-```
-
-引擎范围内 insert **只在 IndexPool reducer 线程**执行（与异步索引管
-线串行，详见 §10）；rebuild 路径（HNSW 全量重建）通过 `RunFn` 任
-务经 reorder buffer 串行化到 reducer 线程。多写者不支持——debug assert
-明文声明。
-
-### 9.4 visited：thread_local 版本化数组
-
-`src/vector/hnsw.cpp` 的 `thread_local VisitedTable t_visited`——每读者
-线程一份 `{marks, epoch, owner}`。`owner` 是 HnswIndex 的**全局自增实
-例 id**（非 this 指针——指针 delete/new 后可复用，会让陈旧 marks 与新
-实例的 epoch 假性匹配）。owner 切换时整组清零 + epoch 归零；同实例内
-epoch 自增免清零，回绕时整组清一次。
-
-### 9.5 VectorPlugin 的整图换指针
-
-```cpp
-std::atomic<std::shared_ptr<HnswIndex>> hnsw_;  // vector_plugin.hpp
-```
-
-- 读路径：`hnsw_.load(acquire)` 拿当前快照，多查询共享同一图。
-- 写路径：merge 重建时**旁路建新图**（reducer 线程内执行 RunFn，新图
-  完整就绪），最后 `hnsw_.store(new_ptr, release)`。旧图由在途读者的
-  `shared_ptr` 引用计数续命，析构由 GC 自然清理。
-
----
-
-## 10. InvertedIndex：CoW posting + 并发查询
-
-`include/bitcask/inverted.hpp` 与 `src/bm25/inverted.cpp` 的并发模型：
-
-### 10.1 tbb::concurrent_hash_map（桶级锁）
-
-```cpp
-using PostingMap = tbb::concurrent_hash_map<std::string,
-                                            std::shared_ptr<PostingList>>;
-struct Shard {
-    PostingMap inverted;
-    // ...
-};
-static constexpr std::size_t kShardCount = 64;   // 按 term hash % 64
-std::array<Shard, kShardCount> shards_;
-```
-
-- 64 个分片，按 term hash `% kShardCount` 路由（term hash 分桶，平衡
-  写冲突）。
-- `PostingMap::accessor` / `const_accessor` 是 RAII 桶锁包装：写者持
-  `accessor` 改对应 term 的 `PostingList`；读者持 `const_accessor` 拷贝
-  `shared_ptr<PostingList>` 出来再放锁。
-- `tbb::concurrent_hash_map` 支持并发迭代——查询路径裸 `find` +
-  `const_accessor` 安全。
-
-### 10.2 CoW posting list（P2-min）
-
-`PostingList` 是不可变的（`shared_ptr<const PostingList>` 发布）：
-
-- **写者**（reducer 线程）：`mutable_pl(acc->second)` 拿非 const 引用
-  ——若 `use_count() == 1`（常态）原地改；若 `> 1`（有 phrase 读者持
-  引用）就 `make_shared<PostingList>(*old) + push_back` 克隆替换
-  （CoW）。详见 `src/bm25/inverted.cpp` 的 `mutable_pl`。
-- **读者**（查询线程）：phrase / near 持 `shared_ptr<const PostingList>`
-  零拷贝读；持引用期间写者走 CoW，互不阻塞。
-
-`FlatPostings`（`inverted.hpp`）是查询期从 PostingList 拷贝出的扁平
-快照（仅 `ords` + `tfs` + blocks，positions 不拷）——分配 N+1 次 → 2
-次，省 ~40B/条（详见 `PostingList::snapshot_flat` 注释）。
-
-### 10.3 排序词典 CoW
-
-```cpp
-mutable std::shared_mutex vocab_mtx_;
-mutable std::shared_ptr<const std::vector<std::string>> vocab_;          // 主基线
-mutable std::shared_ptr<const std::vector<std::string>> vocab_extra_;    // 增量层（S24-M9）
-mutable std::vector<std::string> vocab_delta_;                          // raw delta
-mutable std::atomic<bool> vocab_dirty_{true};
-```
-
-- 写者：add_doc 插入新 term 时 `unique_lock vlock(shard.vocab_mtx_)` 下
-  push 到 `vocab_delta_`，然后 `release-store true` 到 `vocab_dirty_`。
-- 读者：`ensure_vocab(shard_idx)` 入口 `acquire-load` `vocab_dirty_`：
-  - **fast path**（false）：`shared_lock` 读 `vocab_/vocab_extra_` 快照
-    返回（零重建开销）。
-  - **dirty path**（true）：升级 `unique_lock` 重建（增量并入 extra；
-    超阈值时归并成新 base）→ `release-store false`。下次进入 fast
-    path。
-- 发布协议：`shared_ptr<const vector<string>>` 换指针——读者持旧
-  `shared_ptr` 零拷贝继续用，写者换上新 `shared_ptr` 不影响在途读者。
-
-### 10.4 全局 atomic 统计
-
-```cpp
-std::atomic<uint64_t> live_doc_count_{0};
-std::atomic<uint64_t> sum_doc_len_{0};
-std::atomic<uint64_t> max_indexed_ord_{...};  // 崩溃恢复幂等保护
-```
-
-- S10.1 去锁（之前用 `stats_mutex_`，与查询裸读构成 UB race）；atomic
-  既消 race 又免锁。
-- `max_indexed_ord_` 是崩溃恢复幂等保护——replay 重放已在快照里的
-  `(ord, term)` 时，`ord ≤ 水位` 整文档丢弃，保证 PostingList 严格升序
-  无重复（intersect / find / 封块都依赖）。
-
-### 10.5 compact（死点压实）
-
-`InvertedIndex::compact`（`src/bm25/inverted.cpp`）逐 term 持
-`PostingMap::accessor` 写锁、调用 `PostingList::compact_flags` 重建。
-**非查询热路径**：compact 是 merge 收尾 / 后台 GC 才走的冷路径，与查询
-路径互斥（持写锁期间 reader 走 CoW 的旧版本）。
-
----
-
-## 11. IndexPool：异步索引 MapReduce 流水线
-
-`include/bitcask/thread_pool.hpp` 的 `IndexPool` 是 **registry 级共享**
-的异步索引线程管理器（不是每 Cask 一个）——所有同 registry 的 Cask 复
-用同一对 map/reduce 线程。
-
-### 11.1 N map worker + 1 reducer 模型
-
-```
-                   ┌─ map worker 1 (std::thread)
-                   ├─ map worker 2 (std::thread)
-                   ├─ ...
-                   ├─ map worker N (std::thread)         真数据并行 G1
-                   │
-IndexTaskQueue ──► │                                    背压由 queue 容量 + reorder_cap 共同提供
-(tbb::concurrent_  │
- bounded_queue,    │
- cap=10240)        │
-                   │
-                   ▼
-                   reorder buffer (per-lane map<ord, ReorderEntry>)
-                   │
-                   ▼
-                   reducer (std::thread)                  按 ord 严格升序 apply
-                                                          库内单写者 I3
-```
-
-N = `std::thread::hardware_concurrency()`（至少 2），由
-`KeyDirRegistry::index_pool` 在首次注册时懒创建（`src/keydir/keydir_registry.cpp`）。
-
-### 11.2 线程数与库数解耦（G2）
-
-每个 open 的 search 库注册一条 `IndexLane`（`shared_ptr<IndexLane>` 进
-`lanes_` 表）：map/reduce 回调闭包 + reorder buffer + ord 水位都封在 lane
-内。所有 lane 共用同一组 N+1 个线程。N 是 `std::thread::hardware_concurrency`
-取定——N+1 与库数无关。
-
-### 11.3 三把锁 + 单锁不变量（死锁防护）
-
-```cpp
-std::mutex start_mu_;          // 启动：started_ + 建线程
-std::mutex reorder_mu_;        // lanes_ + 各 lane pending/next_apply_ord + reorder_inflight_
-std::mutex flush_mu_;          // flush_cv_ 配套（仅 reduce 时持，瞬时）
-```
-
-**不变量**：任一线程任一时刻最多持其中一把。**无锁嵌套 ⇒ 无加锁顺序
-⇒ 不可能死锁**。关键点（`thread_pool.hpp` 注）：
-
-- reducer apply 前 `lk.unlock()` 释放 `reorder_mu_`，再 `dec_in_flight`
-  （取 `flush_mu_`）。
-- `register_lib` 先放 `reorder_mu_` 再 `ensure_started`（取 `start_mu_`）。
-- cv 唤醒（`notify`）持各自锁，不跨锁。
-
-### 11.4 背压（D4）
-
-```cpp
-inline constexpr std::size_t kDefaultIndexQueueCapacity = 10240;
-inline constexpr std::size_t kDefaultReorderInflightCap = 16384;
-```
-
-- queue 满 → put 阻塞（queue 内部 backoff）。
-- reorder 在途达上限 → map worker 停 pop（`map_cv_.wait`），queue 累
-  积 → put 阻塞。
-
-**H1 后**（cask.hpp 注）：写路径在 `write_mu_` 释放后才
-`submit_index_task`——push 阻塞只挡本写者，不再全队冻结。
-
-### 11.5 提交 → map → reduce → apply
-
-`IndexPool::submit`（`thread_pool.hpp`）：
-
-```cpp
-void submit(IndexLane* lane, IndexTask task) {
-    if (!lane || stopped_.load(acquire)) return;
-    if (task.op != IndexOp::Sentinel) {
-        auto prev = lane->submitted_ord_hwm.load(relaxed);
-        while (task.ord > prev &&
-               !lane->submitted_ord_hwm.compare_exchange_weak(
-                   prev, task.ord, seq_cst, relaxed)) {}
-        lane->in_flight.fetch_add(1, relaxed);
-    }
-    task.lane = lane;
-    queue_.push(std::move(task));           // 满则阻塞（背压）
-}
-```
-
-map worker 循环（`map_worker_loop`）：等背压名额 → `queue_.pop()` →
-`process_task`（Add 调 `lane->map_fn`，其余直接构造 entry） →
-`push_reorder`（在 `reorder_mu_` 下入 lane 的 pending map）。
-
-reducer 循环（`reducer_loop`）：在 `reorder_mu_` 下等就绪 entry → 拷
-lane 的 `shared_ptr`（防 UAF）→ `unlock` → `lane->reduce_fn(entry)` →
-`lane->applied_ord.store(...)` → `++lane->next_apply_ord` → `dec_in_flight`。
-**严格按 ord 升序**：单 lane 内 I2/I3 单写者保证。
-
-### 11.6 RunFn 通道（merge 收尾 / HNSW 重建 / checkpoint）
-
-`IndexOp::RunFn`（S13-F6）让 reducer 在静态点执行任意闭包——典型用途：
-
-- `merge` 收尾的 HNSW 重建（VectorPlugin 的 `rebuild`）——必须 reducer
-  线程，因为 `tbb::concurrent_hash_map` 遍历与插入并发不安全。
-- `checkpoint` 序列化（`Cask::checkpoint`）——同样必须 reducer 静态点。
-- `auto_checkpoint`（S14-1）——`roll_active` 封口触发，ord 增量达阈值
-  异步提交，失败仅 `log_warn`（best-effort 加速，正确性恒由 data fold
-  兜底）。
-
-闭包经 reorder buffer 按 ord 序与 Add/Delete 串行——reducer 始终是单
-写者上下文。
-
-### 11.7 lane 生命周期
-
-- `register_lib`：在 `reorder_mu_` 下建 `shared_ptr<IndexLane>` 入
-  `lanes_`；`ensure_started` 在 `start_mu_` 下惰性建 N 个 map worker +
-  1 个 reducer（保证 reducer 先在 `reorder_cv_` 上等，再让 worker 开始
-  推 entry）。
-- `unregister_lib`：先 `flush(lane)`（`flush_cv_.wait(in_flight==0
-  && applied_ord≥submitted_ord_hwm)`），再在 `reorder_mu_` 下 `erase`
-  ——保证 lanes_ 在 lane 还有在途任务时不被释放。
-- `~IndexPool`：`stop()`（CAS stopped_ + 每 worker 一个 sentinel →
-  `notify_all`）→ join 所有 worker → 置 `got_sentinel_` → join reducer
-  → `~IndexLane` 自然清理。
-
-### 11.8 Search 池（inter-query 并发，独立）
-
-批量查询（`search_*_batch`）走 `search::parallel_for_queries`
-（`src/search/search_arena.cpp`）：
-
-```cpp
-tbb::task_arena& search_arena() {
-    static tbb::task_arena* arena = [] {
-        unsigned hc = std::thread::hardware_concurrency();
-        int slots = static_cast<int>(hc > 1 ? hc : 2);
-        return new tbb::task_arena(slots);
-    }();
-    return *arena;
-}
-```
-
-- 进程级共享 `tbb::task_arena`（故意泄漏，never-destroyed——规避
-  静态析构与 `TbbLifetime::finalize` 的顺序坑；task_arena 不持有线程，
-  成本可忽略）。
-- `parallel_for_queries(n, body)`：n≤1 直跑，>1 进 arena 用
-  `tbb::parallel_for` 把 [0, n) 分配给 N 个 slot 并发跑——`body(i)` 写
-  各自结果槽（槽间不重叠 → 无需锁）。每条查询内部仍串行（BM25 WAND
-  + HNSW 图遍历都是顺序依赖）。
-- 单条查询不走池（`n=1` 早退）；批量查询共用一次 `prepare_search`
-  flush（覆盖全批调用前的写）。
-
----
-
-## 12. merge 与索引重建（与读写并发的正确性）
-
-merge 在调用方线程上同步跑（典型做法是放进独立 dirty 调度器线程）。
-merge 的内部排序契约（`src/cask/cask.cpp` 的 `Cask::merge` 注释）：
-
-```
-Phase 1 — Data compaction:
-  1. run_merge()  重写活 record 到新文件, CAS 更新 KeyDir
-
-Phase 2 — Index maintenance (search_ 存在时):
-  2. write_keydir_snapshot()  捕获 ord 水位
-  3. flush IndexPool          排干待处理索引任务
-  4. compact()                阈值压实死 posting
-  5. save bm25 snapshot + index sidecar
-  6. rebuild_hnsw + flush     同步重建 HNSW 图（reducer 线程内 RunFn）
-  7. save hnsw snapshot
-
-Phase 3 — Cleanup:
-  8. erase read_files_ cache + unlink old data/hint
-  9. trim_fstats
- 10. write_keydir_snapshot()  最终状态快照
-```
-
-关键约束：
-
-- **Phase 2 的 flush 必须在 compact 之前**——保证 Index 覆盖全部已分
-  配 ord，且 IndexPool worker 无在途任务（否则在途 task 持旧 ord 可能
-  写错位置）。
-- **bm25/sidecar/hnsw snap 落盘顺序必须与 close() 一致**——共用 `save_checkpoint_paired`。
-- **Phase 3 的 unlink 必须在 Phase 2 之后**——否则 HNSW rebuild 读不到源
-  数据。
-
-Phase 2 的并发安全：
-
-- `flush IndexPool`：`IndexPool::flush(lane)` 等 `in_flight == 0 &&
-  applied_ord ≥ submitted_ord_hwm`，保证 reducer 已 apply 完所有已
-  submit 的索引事件（执行至其 ord 时刻）。
-- `compact()`：与查询路径互斥（持写锁期间 reader 走 CoW 旧版本）。
-- `rebuild_hnsw`：reducer 线程内 `VectorPlugin::rebuild` 旁路建新图，
-  最后 `hnsw_.store(new_ptr, release)`（atomic 换指针，旧图续命至
-  in-flight reader 退出）。
-
-**merge 与 backup**：见 `cask.hpp` 注释：`backup` 须保证与 merge 不并发
-（merge 收尾会 unlink 输入文件；与同目录 merge 的单实例约束同级）。
-
----
-
-## 13. 总结表
-
-### 跨 OS 进程
-
-| 角色   | 锁文件                | 数量上限 | 备注                                |
-|---|---|---|---|
-| writer | `bitcask.write.lock`  | 1 / 目录 | 跨进程 enforce（`O_CREAT\|O_EXCL`；S85 起锁文件一出现就带 pid） |
-| merger | `bitcask.merge.lock`  | 1 / 目录 | 跟 writer 并行（独立文件）          |
-| reader | 无                    | ∞        | 各进程各快照，open 后不更新          |
-
-### 同进程内（同 `KeyDirRegistry`）
-
-| 角色   | 共享 KeyDir？ | 写锁并发              | 看到 live 数据？ |
-|---|---|---|---|
-| writer | ✅ shared_ptr | `write_mu_` 串行化（库内单写者）；内部 keydir 拿分片 unique | n/a |
-| merger | ✅ shared_ptr | 不取 `write_mu_`；CAS via keydir + 文件 lifecycle | ✅ |
-| reader | ✅ shared_ptr | 不取 `write_mu_`；keydir 分片 mutex 短临界区 | ✅ 立即可见 |
-
-### 同 handle 多线程
-
-| 操作 | 并发语义 | 关键同步原语 |
-|---|---|---|
-| `get` / `search_*`（并发多线程） | ✅ 真并发 | `read_cache_mu_` shared、keydir 分片 mutex、HNSW seqlock + atomic 发布、InvertedIndex tbb::concurrent_hash_map + shared_ptr CoW |
-| `put` / `remove` / `put_doc`（并发多线程） | ✅ 多线程安全 | `write_mu_` 串行化整个写序列；锁内嵌套分片 unique + meta unique |
-| 读写并发 | ✅ 安全 | 读不取 `write_mu_` |
-| `merge` | ✅ 与读写并发 | 不取 `write_mu_`；CAS via keydir；HNSW `atomic<shared_ptr>` 整图换 |
-| `parallel_scan` | ✅ 多线程并发 | 内部 spawn `std::thread` 分段并发 `get` |
-| 同义词词典 | ✅ open-time 不可变 | `shared_ptr<const SynonymMap>`，运行期无 setter |
-| `close()` | ⚠️ 生命周期 | `closed_` atomic 标志；H1 `writes_in_flight_.wait` 收敛在途写者 |
-| `CaskIter` | ⚠️ 每线程一个 | 自身不持锁；同一对象不可并发使用；多 iterator 间并行安全 |
-
----
-
-## 14. 部署模型推荐
-
-**典型单机多线程部署**：一个 OS 节点跑一个 `bitcask` 实例服务多个调用
-线程的并发读写。配置上：
-
-- 一个 handle：`bitcask_open(Dir, &opts, &cask, &fault)`，`opts.read_write = 1`，
-  多个调用线程**直接共享**它做并发 get/put/search（无需每线程一个
-  handle）——`write_mu_` 串行化、读路径无锁。
-- 应用层用独立线程或 cron 触发周期 `bitcask_merge(cask, &fault)`。
-
-运行期间：
-
-- 全部读看到最新写入（KeyDir 共享 + 读路径无锁；搜索 near-real-time）。
-- **多线程并发写同一 handle 安全**（S11-W1：内部 `write_mu_` 串行化）。
-  写在文件层本就串行 → 锁不损吞吐；**更高写并发 → 按目录分片多个
-  Cask 实例**（单 append WAL 的横向扩展手段）。
-- merge 跟读写并行不阻塞（独立 `bitcask.merge.lock` + keydir 分片锁
-  协调）。
-- 进程重启 → 第一个 `bitcask_open` 付扫盘代价 → 之后全部 refcount。
-
-**不推荐的反模式**：
-
-- 多个 OS 进程同时打开同一个 dir 都想做实时读——reader 看不到对方
-  writer 的更新；如果非要这么做请用 RPC 或者把 bitcask 包成单点服务
-  做单点写入路由。
-- 在 NFS / 网络盘上跑——`O_EXCL` 在 NFS 上有历史 bug。
-- 频繁 open + close 同一个 dir——每次 open 可能触发扫盘（如果 refcount
-  归零过），大目录代价高。
-- 多线程并发调用 `close()` 与 `get`/`put`/`search_*`——契约是 close
-  时刻无在途操作；H1 把 UB 收敛为阻塞等待，但不消除业务上的并发约束。
-
----
-
-## 附录 A. 锁全序速查
-
-### KeyDir 内部
-
-```
-barrier_mu_ (mutex) → gate_mu_ (mutex) + gate_cv_ → meta_mu_ (shared_mutex) →
-单个 shard (mutex, 任意时刻 ≤1 把) → fstats_grow_mu_ (mutex)
-```
-
-两处反向嵌套（带无环论证）：
-
-- **热路径**：shard → meta（与全序一致），`KeyDir::get` / `put_probe`
-  / `remove` 均有此嵌套。
-- **屏障内**：meta_shared → shard（**反向**），仅存在于
-  `apply_pending_to_entries_barrier`——彼时写者已被闸门出清，读者
-  对 meta 只拿 shared，本方向也只拿 meta shared，shared-shared 相容，
-  无环。
-
-### Cask 内部
-
-| 锁 / 原子                | 类型            | 保护对象                                                                  |
-|---|---|---|
-| `write_mu_`              | `std::mutex`    | put/remove/put_doc/sync/close_write_file/backup 的整个写序列（`cask.hpp` 中 `Cask::write_mu_` 成员） |
-| `read_cache_mu_`         | `std::shared_mutex` | `read_files_` map 结构 + `active_data_` 替换（`cask.hpp` 中 `Cask::read_cache_mu_` 成员）             |
-| `ckpt_mu_`               | `std::mutex`    | `checkpoint()` 调用间互斥（`cask.hpp` 中 `Cask::ckpt_mu_` 成员；异步 RunFn 路径下持锁跨越有界 cv 等待，见下方 P5-DL-1 说明） |
-| `closed_`                | `atomic<bool>`  | close 后 fail-fast 标志（`cask.hpp` 中 `Cask::closed_` 成员）                                    |
-| `active_file_id_`        | `atomic<uint32_t>` | active writer 当前 file id；写者持 write_mu_，读者 relaxed 读            |
-| `writes_in_flight_`      | `atomic<uint32_t>` | WriteOpGate 写操作计数，close 用 seq_cst wait 排空                        |
-| `read_clock_`            | `atomic<uint64_t>` | read LRU 单调访问计数                                                    |
-| `index_errors_`          | `atomic<uint64_t>` | worker 异常计数                                                          |
-| `auto_ckpt_pending_/inflight_/last_ckpt_ord_` | `atomic<...>` | 自动 ckpt 状态                                                            |
-| `ckpt_rebase_needed_`    | `atomic<bool>`  | ckpt rebase 标志                                                          |
-| `write_lock_`            | `optional<FileLock>` | 跨进程文件锁（write.lock 或 merge.lock）                                |
-
-### KeyDirRegistry
-
-| 锁       | 类型         | 保护对象                                |
-|---|---|---|
-| `mutex_` | `std::mutex` | `entries_` / `saved_biggest_file_id_` / `index_pool_` |
-
-### IndexPool
-
-| 锁 / 原子                                | 类型               | 保护对象 |
-|---|---|---|
-| `start_mu_`                              | `std::mutex`       | `started_` + 建线程 |
-| `reorder_mu_`                            | `std::mutex`       | `lanes_` / 各 lane pending / `reorder_inflight_` |
-| `flush_mu_`                              | `std::mutex`       | `flush_cv_` 配套（仅 reduce 瞬时持） |
-| `stopped_`                               | `atomic<bool>`     | 全池停止 |
-| `IndexLane::submitted_ord_hwm/applied_ord/in_flight` | `atomic<...>` | 单 lane 水位 |
-| `IndexTaskQueue::queue_`                 | `tbb::concurrent_bounded_queue<IndexTask>` | 多生产者-多消费者 + 容量背压 |
-
-**单锁不变量**：任一线程任一时刻最多持 `start_mu_` / `reorder_mu_` /
-`flush_mu_` 之一——无锁嵌套 ⇒ 无加锁顺序 ⇒ 不可能死锁。
-
-> **P5-DL-2（已消解，2026-07-14）**：reducer_loop 曾在每 apply 一个索引事件后
-> 立即取一次 `flush_mu_` + `notify_all`（服务已删除的 `flush_upto`），再紧接
-> `dec_in_flight` 又取一次——同一线程连取同锁两次，形式上偏离本不变量的
-> 「释放 → 工作 → 取下一把」表述。T16（P5-DL-3）删除该 per-apply 通知块后，
-> reducer 对 `flush_mu_` 的唯一触点回到 `dec_in_flight` 归零时的单次 notify。
-> 之所以安全：`flush()`/`unregister_lib` 只等最终态（`in_flight==0 &&
-> applied_ord>=hwm`），而 `applied_ord` 在 `dec_in_flight` 之前 store，故归零
-> notify 时两谓词同时成立，无丢失唤醒。
-
-> **P5-DL-1（有意设计，文档固化）**：`Cask::checkpoint()` 的异步 RunFn 路径
-> 在**持 `ckpt_mu_`（函数级 `lock_guard`）且 WriteOpGate 在持**的临界区内，
-> 对一个 per-call 局部 `done_mu`/`done_cv` 做**最长 30s 的有界 cv 等待**
-> （`cask.cpp` DL-MED-2）。这偏离「`ckpt_mu_` 仅用于串行化 checkpoint 调用、
-> 瞬时持有」的朴素语义——持锁跨越了一次跨线程等待。
->
-> **为何不是死锁**：① `done_mu` 是每次调用新建的局部 `shared_ptr`，除本调用
-> 与其提交的 RunFn 外无任何代码路径获取它，不参与任何锁序；② 等待有 30s
-> 硬上界（超时即返回 kIo 错误，不永久挂死）。**后果**：reducer 线程若卡死，
-> 后续 checkpoint 调用者（排队于 `ckpt_mu_`）与 `close()`（经 WriteOpGate 等
-> 本调用返回）最坏被拖满 30s。**契约**：不得从 reducer 上下文调用
-> `checkpoint()`——否则 RunFn 永不被执行，必然走满 30s 超时（与
-> `plugin_api.hpp` 的 `run_serialized` reducer 禁令同源，见 T13）。
-
-### HNSW
-
-| 原语                                              | 类型                         | 作用 |
-|---|---|---|
-| `chunks_`                                         | `atomic<NodeChunk*>[kMaxChunks]` | 节点块无锁发布（裸指针 + release/acquire） |
-| `count_`                                          | `atomic<uint32_t>`            | 节点数发布水位 |
-| `entry_meta_`                                     | `atomic<uint64_t>`            | entry id + max_level 合并 |
-| `max_inserted_ord_`                               | `atomic<uint64_t>`            | 写入幂等保护 |
-| `NodeChunk::locks[slot]`                          | `atomic<uint32_t>[per-node]`  | per-node seqlock 序号 |
-| `NodeChunk::adj[slot][i]` 的读写                  | `atomic_ref<uint32_t>`        | relaxed（TSan 干净） |
-| `writer_active_`                                  | `atomic<bool>`                | 单写者声明 |
-
-### InvertedIndex
-
-| 原语                                  | 类型                 | 作用 |
-|---|---|---|
-| `shards_[i].inverted`                 | `tbb::concurrent_hash_map` | 桶级锁 + PostingList 引用 |
-| `shards_[i].vocab_mtx_`               | `std::shared_mutex` | 排序词典重建 |
-| `shards_[i].vocab_/vocab_extra_`      | `shared_ptr<const vector<string>>` | 词典快照（CoW 发布） |
-| `shards_[i].vocab_dirty_`             | `atomic<bool>`      | 脏标志（release/acquire 配对） |
-| `live_doc_count_/sum_doc_len_/max_indexed_ord_` | `atomic<uint64_t>` | 全局统计 + 幂等保护 |
-
-### DocMap / Text / Vector / SearchCache（独立锁）
-
-| 模块            | 锁 / 原子                                  | 类型                       |
-|---|---|---|
-| `index::Index`  | `mutex_`                                   | `std::shared_mutex`        |
-|                  | `dirty_`                                   | `atomic<bool>`             |
-| `text::TextPlugin` | `fields_mu_` / `field_names_intern_mu_` | `std::shared_mutex`        |
-|                  | `DocTextLru::mu_`                          | `std::mutex`               |
-|                  | `dirty_default_/dirty_fields_/rebase_needed_` | `atomic<bool>`         |
-| `vec::VectorPlugin` | `hnsw_`                                | `atomic<shared_ptr<HnswIndex>>` |
-|                  | `dirty_/rebase_needed_`                    | `atomic<bool>`             |
-| `search::SearchCache` | `mutex_`                              | `std::shared_mutex`        |
-|                  | `use_clock_`                               | `atomic<uint64_t>`         |
-
-### FileLock（跨进程）
-
-| 调用 | flags | 用途 |
-|---|---|---|
-| `FileLock::acquire(path, true)`  | `O_CREAT \| O_EXCL \| O_RDWR \| O_SYNC` | write 锁：原子互斥跨进程 |
-| `FileLock::acquire(path, false)` | `O_RDONLY`                             | read 锁：读锁文件里的元数据 |
-
-`O_SYNC`（write 锁）保证 `write_data` 立刻被其它进程的读锁看到——
-bitcask 用这个机制做 stale-lock 检查（详见 `src/lock/file_lock.cpp`）。
-
-### Search 池（inter-query）
-
-| 资源                                | 类型                  | 作用 |
-|---|---|---|
-| `search_arena()`                    | `tbb::task_arena`     | 进程级共享有界 Search 池（inter-query 并发） |
-| `parallel_for_queries(n, body)`     | `tbb::parallel_for`   | 在 arena 内并发跑 n 条独立查询，grainsize=1 |
-
----
-
-## 附录 B. 锁交互 ASCII 时序
-
-### open → 多线程 put/get → merge → close
-
-```
-T0: bitcask_open(dir, opts={read_write=1}, ...)
-  ├── acquire_open_locks():
-  │     ├── FileLock::acquire("bitcask.write.lock", true)
-  │     │     └── O_CREAT|O_EXCL|RDWR|SYNC —— EEXIST → try_remove_stale_lock
-  │     └── write_data("<pid>\n")
-  ├── check_or_create_meta()                  # bitcask.meta v3
-  ├── create_search_infra()                   # Text/Vector + IndexPool lane
-  ├── registry->acquire(dirname)
-  │     └── kCreated → load_keydir_from_disk()
-  │     └── mark_ready()
-  └── index_pool->register_lib(map, reduce, error, init_ord)
-        └── ensure_started()                  # 建 N+1 个 std::thread
-
-T1: T_writer_1 ──► Cask::put(k1, v1)
-  ├── WriteOpGate gate(this)                  # writes_in_flight_++
-  ├── unique_lock<std::mutex>(write_mu_)      # 写路径串行化
-  ├── roll_active_if_needed()                 # read_cache_mu_ 独占
-  ├── write_and_keydir(...)                   # active_data_->write + keydir_->put
-  │     └── keydir_->put → shard.mu unique + meta_mu_ unique（fold 态）
-  ├── wlk.unlock()                            # write_mu_ 释放
-  └── submit_index_task(Add{ord})             # IndexPool（锁外提交，背压点）
-
-T2: T_writer_2 ──► Cask::put(k2, v2)
-  ├── WriteOpGate gate(this)
-  ├── unique_lock<std::mutex>(write_mu_)      # 与 T1 互斥
-  ├── ...（同 T1 流程，但 active_file_id_ 可能被并发 merger 推进 → roll_active）
-  └── ...
-
-T3: T_reader_1 ──► Cask::get(k1)
-  ├── keydir_->get(k1)                        # shard.mu unique（mutex，非 shared_mutex）
-  │     └── miss + fold 态 → 嵌套 meta_mu_ shared 查 pending_
-  ├── read_file(file_id)
-  │     ├── shared_lock(read_cache_mu_)       # 命中
-  │     │     └── atime.store(clock, relaxed)
-  │     └── miss → unique_lock(read_cache_mu_)
-  │           └── DataFile::open + evict_read_handles_locked()
-  └── df->read(offset, sz)                    # pread (thread-safe)
-
-T4: T_merger ──► Cask::merge()
-  ├── needs_merge()                           # 排除自己 active_id 或 merger_writer_active_id_
-  ├── run_merge(input_files, ...)             # 不取内部锁
-  │     └── keydir_->conditional_remove(..., old_file_id, old_offset)
-  │           └── shard.mu shared（探测）+ shard.mu unique（删除）
-  ├── IndexPool::flush(lane)                  # 排空在途索引任务
-  ├── InvertedIndex::compact(live_checker)    # 死点压实（持分片写锁）
-  ├── RunFn{RebuildHnsw} → reducer            # reducer 线程旁路建新图 + atomic 换指针
-  └── erase read_files_ + unlink old data/hint + trim_fstats
-
-T5: T_user ──► Cask::close()
-  ├── closed_.exchange(true)                  # 幂等门
-  ├── writes_in_flight_.wait(0, seq_cst)      # H1：等所有写者退出
-  ├── try/catch:
-  │     ├── maybe_group_commit(force=true)
-  │     ├── active_hint_->finalize()
-  │     ├── scoped_lock(read_cache_mu_)        # active_data_.reset + read_files_.clear()
-  │     ├── index_pool_->unregister_lib(lane)   # flush(lane) + lanes_.erase
-  │     ├── save_search_ckpt_paired            # RunFn → reducer → save
-  │     └── write_keydir_snapshot
-  ├── registry_->release(name)                # refcount -1
-  └── write_lock_->release_quiet()             # unlink + close（先 unlink 后 close）
-```
-
-### KeyDir 屏障 v2 时序（snapshot save / fold release）
-
-```
-BarrierGuard bg(kd)
-  ├── lock(barrier_mu_)                       # 屏障间互斥
-  ├── lock(gate_mu_)
-  │     └── barrier_active_.store(true, release)
-  └── for sh in shards_: sh.mu.lock(); sh.mu.unlock();   # 排干：逐分片加锁-放锁
-                                                # 写者拿到分片锁后看到 active → 退避到 gate_cv_
-~BarrierGuard bg
-  ├── lock(gate_mu_)
-  │     └── barrier_active_.store(false, release)
-  ├── gate_cv_.notify_all()                   # 唤醒退避写者
-  └── unlock(barrier_mu_)
-```
-
-读者（get / next / info / save_snapshot 的无锁遍历）不受影响——屏障
-期间照常并发，与 barrier 内的无锁遍历是读-读并发安全。
-
----
-
-## 附录 C. 与 thread-safety.md 的分工
-
-本文档与 [`docs/design/thread-safety.md`](../docs/design/thread-safety.md) 都
-覆盖 `Cask` 的并发语义，**受众不同**：
-
-| 维度       | `concurrency-zh.md`（本文档）                       | `thread-safety.md`              |
-|---|---|---|
-| 受众       | 用户 / 集成方 / README 引用的契约来源                | 内部设计审计 / SQA             |
-| 焦点       | 单 handle 多线程 + 跨进程共享 KeyDir + 文件锁仲裁   | 单 handle 各接口的锁边界与边界条件 |
-| 细节       | 锁 X 保护 Y 的代码定位（符号级）                    | 每个方法的并发合同 / 死锁论证 / 已知边界 case |
-| 历史与原因 | 较少（聚焦现状）                                    | 多（含 S11 / S13 / S14 等演进与设计权衡） |
-| 索引       | 三种 open 模式 / KeyDirRegistry / 文件锁 / 各模块   | handle 各 API + merge / backup / checkpoint |
-
-两份文档可能交叉——保持术语一致（`write_mu_` / `read_cache_mu_` / 256 shards
-/ `atomic<NodeChunk*>` / `IndexPool` N+1 / `merge_only` 等术语代码标识符
-**完全对齐**）。
-
----
-
-**文档版本**：2026 Phase 1 并发契约重写版
-**最后更新**：2026-07-06
-**维护者**：libbitcask C++ 团队
+| 锁 | 保护什么 | 备注 |
+| --- | --- | --- |
+| `Cask::write_mu_` | 活跃文件、序号分配、写入顺序 | 每个句柄一把；读取和合并不取 |
+| `Cask::ckpt_mu_` | 检查点与压缩收尾 | 不与 `write_mu_` 同时持有 |
+| `Cask::read_cache_mu_` | 数据文件句柄缓存 | 命中用共享锁，打开文件用独占锁 |
+| `IndexAuthority::writer_mu_` | 键值索引的更新、搬迁与账本 | 同目录共享句柄共用一把 |
+| `OkiState::mu_` | 内存增量 | `get` 会短暂持有 |
+| `OkiState::flush_mu_` | 落盘与清单提交 | 持有时不得取 `lane_mu_` |
+| `IndexPool` 的各把锁 | 车道登记、暂停、启动、维护队列 | 任一线程同时至多持一把 |
+
+新增代码时要守住几条：
+
+- 持有 `write_mu_` 时不向索引队列做可能阻塞的提交。
+- 独占维护任务内不取 `write_mu_`、不提交本库的索引任务、不等待索引追平。
+
+相关设计文档：
+
+- [`designs/index-pipeline-unordered-design-zh.md`](../designs/index-pipeline-unordered-design-zh.md)：索引流水线
+- [`designs/atomic-batch-read-visibility-design-zh.md`](../designs/atomic-batch-read-visibility-design-zh.md)：原子批可见性
