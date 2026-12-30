@@ -8,6 +8,9 @@
 > 变化）；`vec::HnswIndex` 新增 `BatchFilter` / `search_filtered()` / `kFilterBudgetMul`。
 > SOVERSION bump 到 9，下游 C++ 使用方需重新编译链接。C API 签名与盘上格式不变。
 >
+> **15.4.3 ABI**：无破坏。C API 只在 `bitcask_open_tuning_t` 尾部追加 `seal_ram_budget_bytes`（`struct_size` 前缀纪律）；
+> C++ 侧只新增一个私有成员函数（`TextPlugin::building_needs_seal`），既有类布局与盘上格式不变。SOVERSION 保持 15。
+>
 > **15.4.2 ABI**：无破坏。既有类布局与盘上格式不变；只有内部使用的 `IndexAuthority` 有变：`recover_row` 加
 > `run_cover` 参数并改为返回 `bool`，新增 `settle_merge_output`。SOVERSION 保持 15。
 >
@@ -1383,7 +1386,7 @@ while (auto e = (*it)->next()) {
 | `hnsw_build_nav_int8` | `bool` | `true` | S29-11-②：HNSW 建图导航 int8 混合精度（入选邻居 f32 精选，召回零损失；`false`=全 f32 回退闸）|
 | `builder_threads` | `std::size_t` | `0` | S27-4 P2：文本插件 builder 线程数。`0`=内联（默认）；`>=1`=DWPT 并行 builder |
 | `seal_v2_segments` | `bool` | `true` | S30-P2：封口段格式（`true`=v2 mmap 零驻留；`false`=v1 全量驻留回退）|
-| `seal_ram_budget_bytes` | `std::size_t` | `0` | S30-P2：building 段 RAM 预算（`>0` 超预算就地封口；`0`=关）|
+| `seal_ram_budget_bytes` | `std::size_t` | `16 MiB`（`16<<20`，`TextPluginConfig::kDefaultSealRamBudget`） | building 段 RAM 预算（S30-P2 定语义，S92 起缺省开）：**全部索引分片合计**，每段封口线 = 预算 / 分片数；`>0` 超预算就地封口（不落盘、堆内存即时归还）；`0` = 关（回到 S92 之前：只在攒满 65536 篇 / 自动 checkpoint / close 时封口）|
 | `merge_fan_in` | `std::size_t` | `8` | 段 merge fan-in |
 | `mmap_verify_crc` | `bool` | `true` | mmap 段是否校验 CRC |
 | `auto_compact_dead_ratio` | `double` | `0.0` | 后台自动 compaction 的 per-list 死占比阈值；`0`=关闭 |

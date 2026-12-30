@@ -6,7 +6,7 @@ C API 是 C++ `bitcask::Cask` 的薄 `extern "C"` 包装，编译产物：
 
 | 产物 | 说明 |
 |------|------|
-| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.4.2`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.2)` 单一真源派生）|
+| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.4.3`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.3)` 单一真源派生）|
 | `libbitcask.a` | 合并全部静态归档的单一 `.a`（定义 `BITCASK_STATIC_LIB` 去掉导出修饰）|
 
 符号导出由 `BITCASK_API` 宏控制（`bitcask_kv.h` §符号导出宏），Windows 下退化为 `__declspec(dllimport/dllexport)`，其它平台默认 `__attribute__((visibility("default")))`。
@@ -130,7 +130,7 @@ cl /DBITCASK_STATIC_LIB app.c /I<c_api 头目录> bitcask_static.lib   :: 静态
 
 ## 3. 版本信息
 
-版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.2)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
+版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.3)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
 
 ```c
 BITCASK_API int          bitcask_version_major(void);
@@ -140,7 +140,9 @@ BITCASK_API const char*  bitcask_version_string(void);   // "major.minor.patch"�
 ```
 
 - `bitcask_version_string()` 返回的是库内静态字符串（指向 `BITCASK_VERSION_STRING` 宏展开的字符串字面量），**不需要 free**。
-- 运行时返回值与 `libbitcask.so.15.4.2` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
+- 运行时返回值与 `libbitcask.so.15.4.3` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
+- 15.4.3 是 **PATCH**：C API 只在 `bitcask_open_tuning_t` **尾部追加** `seal_ram_budget_bytes` 一格（`struct_size` 前缀纪律，旧调用方不受影响），
+  类布局与盘上格式不变 ⇒ SOVERSION 保持 15。**缺省行为有变**：检索库在建段 RAM 预算缺省开（16 MiB），要旧行为显式设 0。
 - 15.4.2 是 **PATCH**：无 ABI 破坏（C API 零增删改，类布局与盘上格式不变），SOVERSION 保持 15。
   修复并发写入与合并 / 压缩、崩溃恢复的一组数据正确性缺陷，建议升级。
 - 15.4.1 是 **PATCH**：无 ABI 破坏（库代码零改动，C API 零增删改；类布局与盘上格式不变），SOVERSION 保持 15。
@@ -785,6 +787,7 @@ BITCASK_API bitcask_error_t bitcask_open_ex(const char* dirname,
 typedef struct {
     size_t    struct_size;         // bitcask_open_tuning_init 填 sizeof(本结构)
     int       segment_verify_crc;  // 1（缺省）= 开库逐节校验 BM25 段 CRC；0 = 只验页脚/目录
+    size_t    seal_ram_budget_bytes;  // S92：在建 BM25 段 RAM 预算（缺省 16 MiB；0 = 关）
 } bitcask_open_tuning_t;
 
 BITCASK_API void bitcask_open_tuning_init(bitcask_open_tuning_t* tuning);
@@ -812,6 +815,12 @@ BITCASK_API bitcask_error_t bitcask_open_ex2(const char* dirname,
   - `0`：只校验页脚 / 目录 CRC 与节边界，节内容信任盘——可信盘上的冷启动加速。
     注意：盘上损坏会读出错误数据而不是报错，风险自担。
   - 只影响 BM25 段；向量磁盘段（IVF / DiskANN）不受此格控制。
+- `seal_ram_budget_bytes`（S92 追加）：检索库在建 BM25 段的 RAM 预算，字节、近似记账、全部索引分片合计。
+  新写的文档先进堆上的在建段，`bitcask_flush_index` 只让它可见、不落盘；超预算就地封口成盘上 mmap 段、交还堆内存。
+  - 缺省 16 MiB（`init` 填）。按旧头文件编译的调用方（`struct_size` 不覆盖这一格）同样取缺省。
+  - `0` = 关闭：回到 S92 之前的行为——在建段只在攒满 65536 篇 / 自动 checkpoint / close 时封口，句柄打开期间
+    写入的每篇文档的倒排一直留在堆上（`feedbacks/2026-12-30-building-segment-unbounded-ram.md`）。
+  - 预算越小段越碎：checkpoint 静止点的 tiered merge 负责收敛，查询要归并的段数随之变多。
 - 与 `bitcask_merge_policy_t` 同一条纪律：不追加进 `bitcask_options_t`（改布局 ⇒ ABI 破坏）。
 
 ### 8.1d `bitcask_set_thread_limits`（6.6.0：进程级线程数上限）

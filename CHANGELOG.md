@@ -5,7 +5,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`15.4.2`**；库 `SOVERSION` = **`15`**（= major）；
+`bitcask_version_*` = **`15.4.3`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**，写过字符串数组 meta 的懒升 **`v7`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
@@ -16,6 +16,33 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 ---
 
 ## [Unreleased]
+
+---
+
+## [15.4.3] - 2026-12-30（S92：检索库在建段 RAM 预算缺省开启）
+
+> **版本语义**：PATCH **15.4.3**。C API 只在 `bitcask_open_tuning_t` **尾部追加**一格（`struct_size` 前缀纪律，旧调用方不受影响）⇒ `SOVERSION` 保持 **15**，下游换 `.so` 即可。
+> C++ 侧只新增一个私有成员函数，类布局与盘上格式不变。
+> **缺省行为有变**：检索库写入期间在建段超 16 MiB（近似）就地封口，盘上段数比以前多（checkpoint 静止点的 tiered merge 收敛）；要旧行为显式设 0。
+> 基线 = 15.4.2（标签 = 15.4.2）。来源：`feedbacks/2026-12-30-building-segment-unbounded-ram.md`。
+
+### 变更
+
+- **检索库在建段 RAM 预算缺省开启**（S92）：`seal_ram_budget_bytes`（`TextPluginConfig` / `SearchLayerConfig`）缺省 0 → `TextPluginConfig::kDefaultSealRamBudget`（16 MiB）。
+  此前缺省关闭时，在建 BM25 段只按 65536 篇 / 自动 checkpoint（同样 65536 篇）/ close 封口，`flush_index` 不封口——
+  句柄打开期间新写的每篇文档的倒排一直留在堆上（下游：n-gram、约 300 字节的文档 5 万篇 ≈ 150 MB，关句柄才回落）。
+- 预算改为**整个文本插件合计**：每个分片 building 段的封口线 = 预算 / 分片数（S45-4 起每个索引分片一个 building 段，
+  此前按段判，常驻上界 ≈ 预算 × 分片数）。
+
+### 新增
+
+- `bitcask_open_tuning_t::seal_ram_budget_bytes`（追加在尾部）：C 调用方可调 / 关闭上面的预算；`bitcask_open_tuning_init` 填缺省（S92）。
+
+### 验证
+
+- 全量 `ctest`（Linux x86_64，Release）：**1119 / 1119** 通过（含新增 `SealBudgetTest.*` 4 例、
+  C 侧 `test_open_tuning_seal_budget`、`bitcask_shard_segment_merge_test` 2 例）。
+- macOS（Apple 芯片）尚未复跑；Windows 未实测。
 
 ---
 
