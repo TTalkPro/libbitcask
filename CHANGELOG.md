@@ -5,7 +5,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`15.4.1`**；库 `SOVERSION` = **`15`**（= major）；
+`bitcask_version_*` = **`15.4.2`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
@@ -17,7 +17,13 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ## [Unreleased]
 
-> 盘上格式与 C API 不变。C++ 侧 `Cask` 在类尾追加了一个私有成员（既有成员偏移不变，对象只由 `Cask::open` 创建）。
+---
+
+## [15.4.2] - 2026-12-30（数据正确性修复：并发写入与合并 / 压缩、崩溃恢复）
+
+> **版本语义**：PATCH **15.4.2**。C API 零增删改，类布局与盘上格式不变 ⇒ `SOVERSION` 保持 **15**，下游换 `.so` 即可。
+> C++ 侧只有内部使用的 `IndexAuthority` 有变（`recover_row` 加参数并返回 `bool`，新增 `settle_merge_output`）。
+> 基线 = 15.4.1（标签 = d4c59e8）。**建议所有平台升级**：缺陷不限于 macOS。
 
 ### 修复
 
@@ -36,6 +42,10 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
   也从 1 次放宽到 16 次。
 - `compact` 选「全部文件」时漏掉空文件和只有墓碑的文件，它们会一直积累；现在一并收走。
 - 遍历途中 key 被删除、旧文件又被压缩删掉时，遍历报 `fold location disappeared`；现在跳过该 key。
+### 已随 15.4.1 标签发出（当时未写进 15.4.1 段，补记于此）
+
+> `Cask` 在类尾追加了一个私有成员（既有成员偏移不变，对象只由 `Cask::open` 创建）。
+
 - **同进程开多个库时读失败**：自动档的读句柄上限此前是每个库各取 `RLIMIT_NOFILE` 的一半，两个文件多的库就把 fd 用光，
   之后读取失败、应用自己也开不了文件（macOS 缺省软上限只有 256，最容易碰到）。现在自动档的库**平分**这一半，库开关时重算，
   先开的库当场让出超额的空闲句柄；读路径开文件撞 `EMFILE` / `ENFILE` 时，先回收本进程各库的空闲句柄再试。
@@ -48,6 +58,13 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 - 测试：`FileLifecycle.DeleteWhileMappedKeepsViewContent` 接受 Windows Server 2022 拒绝删除被映射文件的行为，
   改为验证「在途视图不受影响、映射解除后删得掉」（库的退休队列本就会重试，行为不变）。
 - C 头文件注释：`max_read_handles = 0` 是自动，不是不限。
+
+### 验证
+
+- 修复代码（ae96112）全量 `ctest`：Linux x86_64 **1108 / 1108**、macOS（Apple 芯片）**1111 / 1111** 通过。
+- 反复 `kill -9` 后重开逐键核对：macOS 410 轮、Linux 650 轮，失败 0；边写边压缩的压力测试错值 0、出错 0。
+- Linux TSan（压力 + 相关测试）无报告；ASan + UBSan 无报告（在最后一处原子批修复之前跑的）。
+- Windows 尚未实测。
 
 ---
 
@@ -3292,6 +3309,7 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
+[15.4.2]: https://github.com/davidalphafox/libbitcask/compare/15.4.1...15.4.2
 [15.4.1]: https://github.com/davidalphafox/libbitcask/compare/15.4.0...15.4.1
 [15.4.0]: https://github.com/davidalphafox/libbitcask/compare/15.3.0...15.4.0
 [15.3.0]: https://github.com/davidalphafox/libbitcask/compare/15.2.0...15.3.0
