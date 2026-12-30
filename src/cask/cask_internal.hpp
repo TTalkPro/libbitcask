@@ -47,6 +47,10 @@ peek_live_writer_active(const std::string& dirname);
 inline CaskFault io_fault(int errnum, std::string detail = {}) {
     return CaskFault{CaskError::kIo, errnum, std::move(detail)};
 }
+// 写入因合并领走更大的文件号被拒时，换新文件重写的次数上限（单条与原子批共用）。
+// 失败的写入其字节已在文件里、重开后可能又出现，所以不能轻易放弃。
+inline constexpr int kMergeRaceRetries = 16;
+
 inline CaskFault err(CaskError k, std::string detail = {}) {
     return CaskFault{k, 0, std::move(detail)};
 }

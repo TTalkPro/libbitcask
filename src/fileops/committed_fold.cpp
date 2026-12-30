@@ -95,8 +95,13 @@ fold_committed(DataFile& df, const CommittedRecordFn& on_record,
         const bool bad_crc = !r && r.error().kind == DataFileError::kBadCrc;
         if (!r && !bad_crc) return r;                       // IO 等错误原样上抛
         if (r && lve >= df.size()) return r;                // 干净读到文件尾
-        if (!opts.heal_gaps) return r;                      // 旧语义
-        // 已封口的文件在中间停下了：找下一处完好的记录。
+        // 旧语义：停在第一处。唯一例外是坏记录多到超限——写到一半被杀 / 掉电会留下
+        // 「长度已增长、内容全是 0」的一段（APFS 上 kill -9 打断 1 MiB 的写就能造出来），
+        // 全零按 27 字节一条解析，很快就超限。此前作为 kBadCrc 上抛，整个库打不开。
+        // 它与别的没写完的尾巴同类：后面没有完好记录 ⇒ 停在这里由调用方截断；有 ⇒
+        // 跳过坏区接着读（与超限之内的坏记录同样处理）。
+        if (!opts.heal_gaps && !bad_crc) return r;
+        // 文件在中间停下了：找下一处完好的记录。
         // 停在一个批头上 ⇒ 这个批不完整（区间越过文件尾，或区间内有坏记录）。
         // 整批作废：区间越过文件尾则后面没有别的东西了；否则从区间末尾之后找起——
         // 绝不把不完整的批的成员单独放出来（原子批：要么全有要么全无）。

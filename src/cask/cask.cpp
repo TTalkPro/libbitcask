@@ -1706,36 +1706,37 @@ Cask::write_and_keydir(std::span<const std::byte> key,
         return PersistedRecord{ord, w->offset, w->total_size, active_file_id_};
     }
 
-    // keydir 认为已存在更新的 entry → roll_active 切新文件后重试一次。
-    if (auto r = roll_active(); !r) return std::unexpected(r.error());
-    const std::uint64_t ord2 = authority_->alloc_ord();
-    // S13-F2: ord2 守卫——重试路径任何失败 return 都补 Skip，防 reorder
-    // buffer 空洞（ord 本身由 caller 的守卫覆盖）。
-    OrdSkipGuard g2(this, ord2);
-    codec::patch_data_record_ord(record, ord2);  // S29-7：重试换 ord2 重 patch
-    auto w2 = active_data_->write_encoded(record);
-    if (!w2) return std::unexpected(io_fault(w2.error().errnum,
-                                              std::string(active_data_->path())));
-    auto pr2 = authority_->apply_put(bytes_to_view(key), active_file_id_,
-                             w2->total_size, w2->offset, tstamp,
-                             ord2);
-    if (pr2 == oki::PutResult::kIndexUnavailable) {
-        return std::unexpected(err(
-            CaskError::kIndexCorrupt,
-            "oki unavailable while applying put retry"));
+    // 合并刚领了更大的文件号 → 换新文件重写。合并接连很快时换完又可能被拒，所以
+    // 有界地多试几次（此前只重试一次，之后把 kAlreadyExists 报给调用方）。
+    for (int attempt = 0; attempt < kMergeRaceRetries; ++attempt) {
+        if (auto r = roll_active(); !r) return std::unexpected(r.error());
+        const std::uint64_t ord2 = authority_->alloc_ord();
+        // S13-F2: ord2 守卫——被拒重来或失败 return 都补 Skip，防 reorder
+        // buffer 空洞（原始 ord 由 caller 的守卫覆盖）。
+        OrdSkipGuard g2(this, ord2);
+        codec::patch_data_record_ord(record, ord2);  // S29-7：重试换 ord2 重 patch
+        auto w2 = active_data_->write_encoded(record);
+        if (!w2) return std::unexpected(io_fault(w2.error().errnum,
+                                                  std::string(active_data_->path())));
+        auto pr2 = authority_->apply_put(bytes_to_view(key), active_file_id_,
+                                 w2->total_size, w2->offset, tstamp,
+                                 ord2);
+        if (pr2 == oki::PutResult::kIndexUnavailable) {
+            return std::unexpected(err(
+                CaskError::kIndexCorrupt,
+                "oki unavailable while applying put retry"));
+        }
+        if (pr2 == oki::PutResult::kAlreadyExists) continue;
+        // S6-P1: 原始 ord 在 keydir 竞争中落败（kAlreadyExists），数据已写入但
+        // keydir 未收录。发 Skip 填充 ord 空洞，防 reorder buffer stall。
+        // 必须在 caller 提交 ord2 的真任务之前提交（队列 FIFO 保序）。
+        complete_index_ord(ord);
+        g2.disarm();  // S13-F2: ord2 将由 caller 的真任务（Add）覆盖
+        maybe_flush_oki();  // S33-4：memdelta 阈值检查
+        return PersistedRecord{ord2, w2->offset, w2->total_size, active_file_id_};
     }
-    if (pr2 == oki::PutResult::kAlreadyExists) {
-        // S13-F2: ord 与 ord2 均未被真任务覆盖——g2 析构补 ord2 的 Skip，
-        // ord 由 caller 守卫补。
-        return std::unexpected(err(CaskError::kAlreadyExists));
-    }
-    // S6-P1: 原始 ord 在 keydir 竞争中落败（kAlreadyExists），数据已写入但
-    // keydir 未收录。发 Skip 填充 ord 空洞，防 reorder buffer stall。
-    // 必须在 caller 提交 ord2 的真任务之前提交（队列 FIFO 保序）。
-    complete_index_ord(ord);
-    g2.disarm();  // S13-F2: ord2 将由 caller 的真任务（Add）覆盖
-    maybe_flush_oki();  // S33-4：memdelta 阈值检查
-    return PersistedRecord{ord2, w2->offset, w2->total_size, active_file_id_};
+    return std::unexpected(err(CaskError::kAlreadyExists,
+                               "put rejected by concurrent merge"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1871,11 +1872,17 @@ void Cask::process_one_gc_round_locked() {
             combine.clear();
             return false;
         }
+        // 整段字节都落在此刻的 active 文件里。下面某条被拒会走 write_and_keydir
+        // 换文件（active_file_id_ 随之变化），其后各条的落点仍是这个文件——必须
+        // 用它登记，不能重读 active_file_id_：否则索引记成「新文件 + 旧偏移」，读
+        // 到别人的记录 / CRC 不符，旧文件里的真数据还会被下次 merge 当死字节清掉。
+        const std::uint32_t sub_file =
+            active_file_id_.load(std::memory_order_relaxed);
         std::uint64_t off = w->offset;
         for (auto* r : sub) {
             const auto sz = static_cast<std::uint32_t>(r->record.size());
             auto pr = authority_->apply_put(bytes_to_view(r->key),
-                                            active_file_id_, sz, off,
+                                            sub_file, sz, off,
                                             r->tstamp, r->rec.ord);
             if (pr == oki::PutResult::kIndexUnavailable) {
                 const auto e = err(
@@ -1901,7 +1908,7 @@ void Cask::process_one_gc_round_locked() {
             } else {
                 r->rec.offset = off;
                 r->rec.total_size = sz;
-                r->rec.file_id = active_file_id_;
+                r->rec.file_id = sub_file;
                 r->ok = true;
             }
             if (r->ok) {
@@ -3100,7 +3107,7 @@ Cask::put_batch_atomic(std::span<const BatchOp> in_ops, std::uint64_t tstamp,
                 "oki unavailable while applying atomic batch"));
         }
         if (pr == oki::PutResult::kOk) break;
-        if (attempt >= 2) {
+        if (attempt >= kMergeRaceRetries) {
             flush_tasks();
             return std::unexpected(err(
                 CaskError::kAlreadyExists,
@@ -3115,16 +3122,13 @@ Cask::put_batch_atomic(std::span<const BatchOp> in_ops, std::uint64_t tstamp,
             flush_tasks();
             return std::unexpected(r.error());
         }
+        // 重写全部 put 成员而不只是被拒的：换文件本身就领了新号，留在旧文件里的
+        // 成员下一次必然被拒——只重写被拒的会让两半轮流被拒，重试多少次都不成功。
         std::vector<std::uint64_t> pending_retry_ords;
-        for (const std::size_t idx : rejected) {
+        for (std::size_t idx = 0; idx < items.size(); ++idx) {
             auto& item = items[idx];
             const std::size_t i = item_ops[idx];
-            if (item.remove) {
-                flush_tasks();
-                return std::unexpected(err(
-                    CaskError::kInvalidOption,
-                    "atomic batch remove rejected by concurrent merge"));
-            }
+            if (item.remove) continue;
             const std::span<const std::byte> val(
                 arena.data() + vals[i].off, vals[i].len);
             std::vector<std::byte> record;
@@ -3993,6 +3997,26 @@ std::expected<CompactReport, CaskFault> Cask::compact(const CompactOptions& co) 
     // ② 选文件 + merge。
     std::vector<std::string> files;
     if (co.files == CompactOptions::FileSelection::kAll) {
+        // 目录先扫、active 后读：扫到的文件要么是读到的 active（排除），要么已封口。
+        // 等着删的退休文件不算（先取名单再扫：其间被删掉的不会出现在扫描结果里）。
+        std::vector<std::pair<std::uint32_t, std::string>> on_disk;
+        if (!opts_.merge_only) {
+            std::vector<std::string> retired;
+            {
+                std::lock_guard<std::mutex> rl(retired_mu_);
+                retired = retired_files_;
+            }
+            if (auto entries = fileops::scan_dir(dirname_)) {
+                for (const auto& e : *entries) {
+                    const auto fid = static_cast<std::uint32_t>(e.tstamp);
+                    if (std::none_of(retired.begin(), retired.end(), [&](const auto& p) {
+                            return fileops::parse_data_tstamp(p) == e.tstamp;
+                        })) {
+                        on_disk.emplace_back(fid, e.data_path);
+                    }
+                }
+            }
+        }
         // 与 needs_merge 同源、同一排除规则（active / merge_only 旁车排除 live writer 的文件）。
         auto fst = authority_->fstats();
         if (fst.empty()) fst = authority_->state().manifest_fstats();
@@ -4006,6 +4030,18 @@ std::expected<CompactReport, CaskFault> Cask::compact(const CompactOptions& co) 
                 continue;
             }
             files.push_back(merge::summarize(dirname_, f).filename);
+        }
+        // 账本只登记写过文档的文件：空文件（合并领号迫使写者换文件时留下）和只有
+        // 墓碑的文件不在其中，此前谁也不会选中它们，每次压缩都可能多留一个，一直
+        // 积累；有它们在，合并还得一直保留墓碑。「全部」按目录补齐。
+        if (!opts_.merge_only) {
+            for (const auto& [fid, path] : on_disk) {
+                if (exclude_id != 0 && fid == exclude_id) continue;
+                if (std::none_of(fst.begin(), fst.end(),
+                                 [&](const auto& f) { return f.file_id == fid; })) {
+                    files.push_back(path);
+                }
+            }
         }
     } else {
         auto n = needs_merge();
@@ -4354,7 +4390,7 @@ Cask::merge(std::vector<std::string> files, std::uint64_t now_sec) {
                               merge_plugins,
                               now_sec ? now_sec : now_sec_default());
     if (!r) {
-        return std::unexpected(err(CaskError::kIo, r.error().detail));
+        return std::unexpected(io_fault(r.error().errnum, r.error().detail));
     }
     if (r->records_stale != 0) {
         // S43-7：foreground 隔离诊断。合并 pinned 的旧视图与并发写者

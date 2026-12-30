@@ -26,7 +26,8 @@ struct CommittedFoldOptions {
     // （记录头损坏 / 校验连续失败 / 批区间账坏）就是损坏，不是尾巴：向后找到下一处
     // 完好的记录（DataFile::find_next_record）接着读，其后的记录照常放行。
     // on_gap 报告被跳过的区间 [from, to)。最多跳 kMaxHealedGaps 段，再多即
-    // 返回 kBadCrc。false（缺省）= 旧语义：停在第一处，由调用方决定是否截断。
+    // 返回 kBadCrc。false（缺省）= 旧语义：停在第一处，由调用方决定是否截断——
+    // 只有坏记录数超限（写到一半被杀留下的全零尾巴）时同样向后找，不报错。
     // 结束后 out_last_valid_end < 文件大小 ⟺ 末尾还有一段找不到完好记录的字节。
     bool heal_gaps = false;
     std::function<void(std::uint64_t from, std::uint64_t to)> on_gap;

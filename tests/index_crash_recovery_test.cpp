@@ -14,6 +14,7 @@ using bitcask::test::crash_exit;
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <thread>
@@ -28,6 +29,8 @@ using bitcask::test::crash_exit;
 #include <bitcask/index_authority.hpp>
 #include <bitcask/index.hpp>
 #include <bitcask/index_registry.hpp>
+#include <bitcask/merger.hpp>
+#include <bitcask/plugin_api.hpp>
 #include <bitcask/vector_plugin.hpp>
 
 namespace fs = std::filesystem;
@@ -148,6 +151,55 @@ BITCASK_CRASH_SCENARIO(oki_tomb_tail) {
     crash_exit(0);
 }
 
+
+// victim 写入后删除，墓碑随 run 全归并回收；视图里没有它，data 里墓碑还在。
+BITCASK_CRASH_SCENARIO(oki_collected_tombstone) {
+    CaskOptions o;
+    o.read_write = true;
+    auto oc = Cask::open(dir, o, &test_registry());
+    if (!oc) crash_exit(1);
+    auto& c = *oc;
+    auto& st = c->index_authority().state();
+    bitcask::oki::CompactionPolicyOptions pol;
+    pol.mode = bitcask::oki::CompactionMode::kFull;
+    pol.full_limit = 1;
+    st.set_compaction_policy(pol);
+    for (int i = 0; i < 20; ++i) {
+        if (!c->put(bytes("pad" + std::to_string(i)), bytes("v"))) crash_exit(2);
+    }
+    if (!c->put(bytes("victim"), bytes("old"))) crash_exit(2);
+    if (!c->checkpoint()) crash_exit(3);
+    if (!c->remove(bytes("victim"))) crash_exit(2);
+    if (!c->checkpoint()) crash_exit(3);
+    st.wait_compaction();
+    using LS = bitcask::oki::OkiState::LocateStatus;
+    if (st.locate("victim").status != LS::kMiss) crash_exit(4);  // 墓碑应已回收
+    if (!c->sync()) crash_exit(5);
+    crash_exit(0);
+}
+
+// victim 的旧值与墓碑在两个文件里，全部压缩后不正常关闭；压缩前的旧文件另存一份。
+BITCASK_CRASH_SCENARIO(compact_then_crash) {
+    CaskOptions o;
+    o.read_write = true;
+    auto oc = Cask::open(dir, o, &test_registry());
+    if (!oc) crash_exit(1);
+    auto& c = *oc;
+    for (int i = 0; i < 20; ++i) {
+        if (!c->put(bytes("pad" + std::to_string(i)), bytes("v"))) crash_exit(2);
+    }
+    if (!c->put(bytes("victim"), bytes("old"))) crash_exit(2);
+    if (!c->close_write_file()) crash_exit(3);
+    if (!c->remove(bytes("victim"))) crash_exit(2);
+    std::error_code ec;
+    fs::copy_file(bitcask::fileops::mk_data_filename(std::string(dir), 1),
+                  std::string(dir) + "/saved", ec);
+    if (ec) crash_exit(4);
+    bitcask::CompactOptions co;
+    co.files = bitcask::CompactOptions::FileSelection::kAll;
+    if (!c->compact(co)) crash_exit(5);
+    crash_exit(0);
+}
 
 // 打开期兜底：manifest 高估 data 覆盖（旧版本提交切面缺陷写出）。子进程把
 // 一个写者停在「data 已追加、尚未应用到 OKI」的窗口，模拟旧版本删掉该文件的
@@ -397,6 +449,165 @@ TEST(OkiCommitCut, DataWatermarkClampedToAppliedRecords) {
     fs::remove_all(dir);
 }
 
+
+std::uint32_t max_data_file(const fs::path& dir) {
+    std::uint32_t fid = 0;
+    for (const auto& e : fs::directory_iterator(dir)) {
+        if (const auto t = bitcask::fileops::parse_data_tstamp(e.path().string())) {
+            fid = std::max(fid, static_cast<std::uint32_t>(*t));
+        }
+    }
+    return fid;
+}
+
+// 合并把旧副本写进输出、尚未提交就崩溃：输出文件不在 manifest 里，恢复从头扫它。
+// 其间该 key 已被删除且墓碑已从 run 回收，视图里查不到——不得当成新数据装回去。
+TEST_F(IndexCrashRecoveryTest, StaleMergeCopyDoesNotResurrectDeletedKey) {
+    ASSERT_EQ(bitcask::test::spawn_crash_child("oki_collected_tombstone",
+                                               dir_.string()), 0);
+    const std::uint32_t last = max_data_file(dir_);
+    ASSERT_GT(last, 0u);
+    {
+        auto src = bitcask::fileops::DataFile::open(
+            bitcask::fileops::mk_data_filename(dir_.string(), last),
+            bitcask::fileops::DataFile::Mode::kRead, false, false);
+        ASSERT_TRUE(src);
+        auto out = bitcask::fileops::DataFile::open(
+            bitcask::fileops::mk_data_filename(dir_.string(), last + 1),
+            bitcask::fileops::DataFile::Mode::kCreate, false);
+        ASSERT_TRUE(out);
+        int copied = 0;
+        ASSERT_TRUE(bitcask::fileops::fold_committed(
+            *src, [&](const bitcask::codec::DataRecordView& v, std::uint64_t,
+                      std::uint32_t) {
+                if (v.type != bitcask::format::RecordType::kDoc) return;
+                if (std::string_view(reinterpret_cast<const char*>(v.key.data()),
+                                     v.key.size()) != "victim") return;
+                ASSERT_TRUE(out->write_buffered(v.type, v.tstamp, v.ord, v.key,
+                                                v.value));
+                ++copied;
+            }));
+        ASSERT_EQ(copied, 1);
+        ASSERT_TRUE(out->flush_batch());
+    }
+    CaskOptions o;
+    o.read_write = true;
+    for (int round = 0; round < 2; ++round) {
+        SCOPED_TRACE("reopen round " + std::to_string(round));
+        auto oc = Cask::open(dir_.string(), o, &test_registry());
+        ASSERT_TRUE(oc) << oc.error().detail;
+        EXPECT_FALSE((*oc)->get(bytes("victim"))) << "已删除的 key 复活";
+        for (int i = 0; i < 20; ++i) {
+            EXPECT_TRUE((*oc)->get(bytes("pad" + std::to_string(i))));
+        }
+        EXPECT_EQ((*oc)->status().key_count, 20u);
+        (*oc)->close();
+    }
+}
+
+// 压缩收尾逐个删旧文件，删到一半崩溃：墓碑所在的文件已删、旧值所在的还在。
+TEST_F(IndexCrashRecoveryTest, CrashWhileDeletingInputsKeepsDeletedKeysDeleted) {
+    ASSERT_EQ(bitcask::test::spawn_crash_child("compact_then_crash",
+                                               dir_.string()), 0);
+    const auto first = bitcask::fileops::mk_data_filename(dir_.string(), 1);
+    ASSERT_FALSE(fs::exists(first));
+    fs::rename(dir_ / "saved", first);
+    CaskOptions o;
+    o.read_write = true;
+    auto oc = Cask::open(dir_.string(), o, &test_registry());
+    ASSERT_TRUE(oc) << oc.error().detail;
+    auto& c = **oc;
+    EXPECT_FALSE(c.get(bytes("victim"))) << "已删除的 key 复活";
+    EXPECT_EQ(c.status().key_count, 20u);
+    // 墓碑只多留一轮：再压缩两次后回收干净。
+    bitcask::CompactOptions co;
+    co.files = bitcask::CompactOptions::FileSelection::kAll;
+    ASSERT_TRUE(c.compact(co));
+    ASSERT_TRUE(c.compact(co));
+    EXPECT_TRUE(records_of(dir_, "victim").empty());
+    EXPECT_FALSE(c.get(bytes("victim")));
+    c.close();
+}
+
+// 写到一半被杀：文件已变长、内容全是 0（APFS 上可复现）。应按没写完的尾巴处理，
+// 而不是坏记录超限、整个库打不开。
+TEST_F(IndexCrashRecoveryTest, ZeroFilledTailDoesNotBlockOpen) {
+    ASSERT_EQ(bitcask::test::spawn_crash_child("oki_collected_tombstone",
+                                               dir_.string()), 0);
+    const std::uint32_t last = max_data_file(dir_);
+    ASSERT_GT(last, 0u);
+    const std::string zeros(229376, '\0');
+    for (const auto fid : {last, last + 1}) {  // 活跃文件的尾巴；没写完的合并输出
+        std::ofstream f(bitcask::fileops::mk_data_filename(dir_.string(), fid),
+                        std::ios::binary | std::ios::app);
+        f.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        ASSERT_TRUE(f.good());
+    }
+    CaskOptions o;
+    o.read_write = true;
+    auto oc = Cask::open(dir_.string(), o, &test_registry());
+    ASSERT_TRUE(oc) << oc.error().detail;
+    EXPECT_FALSE((*oc)->get(bytes("victim")));
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_TRUE((*oc)->get(bytes("pad" + std::to_string(i))));
+    }
+    (*oc)->close();
+    EXPECT_EQ(fs::file_size(bitcask::fileops::mk_data_filename(dir_.string(),
+                                                               last + 1)), 0u);
+}
+
+// 搬迁第一条时把最后一条覆盖写掉，让它的搬迁作废。
+struct OverwriteLastOnRelocate final : bitcask::plugin::CaskPlugin {
+    using Status = bitcask::plugin::PluginStatus;
+    explicit OverwriteLastOnRelocate(Cask& c) : cask(c) {}
+    std::string_view name() const override { return "test"; }
+    Status open(const bitcask::plugin::OpenContext&) override { return Status::kOk; }
+    std::uint64_t watermark() const override { return 0; }
+    Status close() override { return Status::kOk; }
+    void on_put(const bitcask::plugin::PutEvent&, bitcask::plugin::PreparedPtr) override {}
+    void on_delete(const bitcask::plugin::DeleteEvent&) override {}
+    bitcask::plugin::FlushResult flush(const bitcask::plugin::FlushRequest&) override {
+        return {};
+    }
+    void on_relocate(const bitcask::plugin::RelocateEvent&) override {
+        if (!done) {
+            done = true;
+            wrote = static_cast<bool>(cask.put(bytes("z"), bytes("new")));
+        }
+    }
+    Cask& cask;
+    bool done = false;
+    bool wrote = false;
+};
+
+// 合并输出末尾的记录因并发覆盖而作废时，水位也必须盖住它：否则之后每次提交都把
+// 输出的水位停在它前面，崩溃恢复会重扫到这份旧副本。
+TEST_F(IndexCrashRecoveryTest, MergeOutputWatermarkCoversRejectedTail) {
+    CaskOptions o;
+    o.read_write = true;
+    auto oc = Cask::open(dir_.string(), o, &test_registry());
+    ASSERT_TRUE(oc) << oc.error().detail;
+    auto& c = **oc;
+    for (const char* k : {"a", "b", "z"}) ASSERT_TRUE(c.put(bytes(k), bytes("old")));
+    ASSERT_TRUE(c.close_write_file());
+    const std::vector<std::string> in{bitcask::fileops::mk_data_filename(
+        dir_.string(), max_data_file(dir_))};
+    OverwriteLastOnRelocate hook(c);
+    bitcask::plugin::CaskPlugin* plugins[] = {&hook};
+    auto r = bitcask::merge::run_merge(in, dir_.string(), c.index_authority(),
+                                       false, plugins, 0);
+    ASSERT_TRUE(r) << r.error().detail;
+    ASSERT_TRUE(hook.wrote);
+    ASSERT_EQ(r->records_stale, 1u) << "末尾那条应当作废";
+    const std::uint64_t size = fs::file_size(r->output_data_path);
+    auto cut = c.index_authority().capture_commit_cut(
+        [&]() -> std::optional<bitcask::oki::IndexAuthority::DataWms> {
+            return bitcask::oki::IndexAuthority::DataWms{{r->output_file_id, size}};
+        });
+    ASSERT_TRUE(cut);
+    EXPECT_EQ(cut->second.front().second, size);
+    c.close();
+}
 
 TEST_F(IndexCrashRecoveryTest, OverclaimedOkiManifestFallsBackToRebuild) {
     ASSERT_EQ(bitcask::test::spawn_crash_child("oki_overclaimed_manifest",

@@ -162,6 +162,9 @@ PutResult IndexAuthority::apply_batch(
     if (pre_apply_hook_) [[unlikely]] pre_apply_hook_();  // 测试缝（锁外）
     std::unique_lock lock(writer_mu_);
 
+    // 整批用同一个「最大文件号」裁决：领号（increment_file_id）不在 writer_mu_ 内，
+    // 逐条重读会让一批里前几条通过、后几条被拒。
+    const auto biggest = biggest_file_id_.load(std::memory_order_relaxed);
     std::vector<OkiState::WriteProbe> priors;
     priors.reserve(items.size());
     for (std::size_t i = 0; i < items.size(); ++i) {
@@ -172,8 +175,7 @@ PutResult IndexAuthority::apply_batch(
             return PutResult::kIndexUnavailable;
         }
         if (!item.remove &&
-            (item.file_id <
-                 biggest_file_id_.load(std::memory_order_relaxed) ||
+            (item.file_id < biggest ||
              (prior.status == OkiState::LocateStatus::kHit &&
               prior.ord > item.ord))) {
             rejected.push_back(i);
@@ -323,17 +325,28 @@ void IndexAuthority::account_recovery_row(std::string_view key,
                    tomb);
 }
 
-void IndexAuthority::recover_row(std::string_view key, std::uint32_t file_id,
+void IndexAuthority::settle_merge_output(std::uint32_t file_id,
+                                         std::uint64_t end) {
+    std::scoped_lock lock(writer_mu_);
+    note_applied(file_id, end);
+}
+
+bool IndexAuthority::recover_row(std::string_view key, std::uint32_t file_id,
                                  std::uint32_t total_size,
                                  std::uint64_t offset, std::uint64_t tstamp,
-                                 std::uint64_t ord, bool tomb) {
+                                 std::uint64_t ord, bool tomb,
+                                 std::uint64_t run_cover) {
     std::scoped_lock lock(writer_mu_);
     const auto prior = state_.locate(key);
     if (prior.status == OkiState::LocateStatus::kHit && prior.ord >= ord) {
         // 视图已覆盖（含 merge 搬迁副本：同 ord、索引仍指向原位置）。
         (void)increment_file_id_at_least(file_id);
         advance_ord(ord);
-        return;
+        return true;
+    }
+    if (!tomb && prior.status == OkiState::LocateStatus::kMiss &&
+        ord < run_cover) {
+        return false;
     }
     account_locked(prior, key, file_id, total_size, tstamp, ord, tomb);
     if (tomb) {
@@ -343,6 +356,7 @@ void IndexAuthority::recover_row(std::string_view key, std::uint32_t file_id,
         const RowLoc loc{file_id, total_size, offset, tstamp};
         state_.append_update(key, ord, false, &loc);
     }
+    return true;
 }
 
 void IndexAuthority::replay_row(std::string_view key, std::uint32_t file_id,

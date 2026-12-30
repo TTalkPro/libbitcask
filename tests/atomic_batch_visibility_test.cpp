@@ -346,6 +346,54 @@ TEST_F(AtomicBatchVisibilityTest, MergeRaceRewritePublishesWholeBatch) {
     c_->flush_index();
 }
 
+// 合并接连领号：换了文件又被拒，也要继续换，不把冲突报给调用方。
+TEST_F(AtomicBatchVisibilityTest, RepeatedMergeRacesStillSucceed) {
+    open();
+    auto& authority = c_->index_authority();
+    int left = 0;
+    authority.set_pre_apply_hook_for_test([&] {
+        if (left > 0) {
+            --left;
+            (void)authority.increment_file_id();
+        }
+    });
+    left = 6;
+    ASSERT_TRUE(c_->put(bytes("one"), bytes("v1")));
+    EXPECT_EQ(left, 0);
+    left = 6;
+    std::vector<Op> ops{put("head", "h1"), put("tail", "t1")};
+    auto r = c_->put_batch_atomic(ops);
+    ASSERT_TRUE(r) << r.error().detail;
+    EXPECT_EQ(left, 0);
+    authority.set_pre_apply_hook_for_test({});
+    EXPECT_EQ(value_of(*c_, "one"), "v1");
+    EXPECT_EQ(value_of(*c_, "head"), "h1");
+    EXPECT_EQ(value_of(*c_, "tail"), "t1");
+    c_->flush_index();  // 能排空即没有空号
+}
+
+// 一批里只有部分成员被拒（此处：某个 key 已有更大的 ord）时，重试必须能收敛。
+TEST_F(AtomicBatchVisibilityTest, PartialRejectionConverges) {
+    open();
+    auto& authority = c_->index_authority();
+    bool done = false;
+    authority.set_pre_apply_hook_for_test([&] {
+        if (std::exchange(done, true)) return;
+        // 批已落盘、应用之前，"b" 出现更新的版本 ⇒ 只有它被拒。
+        const auto fid = static_cast<std::uint32_t>(authority.info().biggest_file_id);
+        const auto ord = authority.alloc_ord();
+        ASSERT_EQ(authority.apply_put("b", fid, 40, 0, 1, ord),
+                  bitcask::oki::PutResult::kOk);
+    });
+    std::vector<Op> ops{put("a", "a1"), put("b", "b1"), put("c", "c1")};
+    auto r = c_->put_batch_atomic(ops);
+    authority.set_pre_apply_hook_for_test({});
+    ASSERT_TRUE(r) << r.error().detail;
+    EXPECT_EQ(value_of(*c_, "a"), "a1");
+    EXPECT_EQ(value_of(*c_, "b"), "b1");
+    EXPECT_EQ(value_of(*c_, "c"), "c1");
+}
+
 // 只含 kCheck 的批是「写锁下校验一组版本」承诺：不写字节、不分配 LSN、
 // 也不触发 bitcask.meta 懒升级。
 TEST_F(AtomicBatchVisibilityTest, CheckOnlyBatchDoesNotUpgradeMeta) {

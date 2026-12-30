@@ -301,6 +301,11 @@ bool Cask::try_data_only_recovery(
         return wms;
     };
 
+    std::uint64_t run_cover = 0;
+    for (const auto& r : oki.manifest_runs()) {
+        run_cover = std::max(run_cover, r.cover_ord);
+    }
+
     // 串行按 file_id 升序 fold：恢复期不需要并发抢 CPU，也保证同一
     // data file 内的 append/墓碑序不被打乱；跨文件乱序由 ord 裁决。
     for (const auto& e : entries) {
@@ -330,6 +335,7 @@ bool Cask::try_data_only_recovery(
         std::uint64_t current_end = start;
         std::uint64_t last_valid_end = start;
         bool flush_failed = false;
+        bool ambiguous = false;  // 见 IndexAuthority::recover_row
         fileops::CommittedFoldOptions fopts;
         fopts.out_last_valid_end = &last_valid_end;
         fopts.start_offset = start;
@@ -345,13 +351,17 @@ bool Cask::try_data_only_recovery(
             *df,
             [&](const codec::DataRecordView& view, std::uint64_t offset,
                 std::uint32_t total_size) {
-                if (flush_failed) return;
+                if (flush_failed || ambiguous) return;
                 // 与组合视图比对裁决（而非 wm 门）：视图已有同 key 且 ord ≥
                 // 者即已覆盖；否则记账 + 入行。见 IndexAuthority::recover_row。
-                authority_->recover_row(
-                    bytes_to_view(view.key), fid, total_size, offset,
-                    view.tstamp, view.ord,
-                    view.type == format::RecordType::kTombstone);
+                if (!authority_->recover_row(
+                        bytes_to_view(view.key), fid, total_size, offset,
+                        view.tstamp, view.ord,
+                        view.type == format::RecordType::kTombstone,
+                        run_cover)) {
+                    ambiguous = true;
+                    return;
+                }
                 current_end = offset + total_size;
 
                 // S43-3：恢复 flush 和普通写路径同一条协议（run fsync →
@@ -379,7 +389,7 @@ bool Cask::try_data_only_recovery(
                 authority_->advance_ord(view.ord);
             },
             fopts);
-        if (!fr || flush_failed) return false;
+        if (!fr || flush_failed || ambiguous) return false;
 
         // tail 的 torn write 语义与传统恢复一致：写打开且持锁时截掉尾部。
         // 这里一定不是 merge_only；RO 不截断，留给下一次可写 open。

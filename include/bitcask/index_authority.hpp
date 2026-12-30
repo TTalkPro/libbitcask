@@ -138,9 +138,16 @@ public:
     // 同 key 且 ord ≥ 本行 → 已覆盖/陈旧，跳过（不记账、不入行）；否则记账
     // 并**绕过 wm 门**入行。不再依赖 wm 门判定覆盖：wm 只是 ord 上界的近似，
     // 越过在途/持留行时会把真实 tail 挡在门外。
-    void recover_row(std::string_view key, std::uint32_t file_id,
-                     std::uint32_t total_size, std::uint64_t offset,
-                     std::uint64_t tstamp, std::uint64_t ord, bool tomb);
+    //
+    // run_cover = 已提交 run 的最大覆盖上界（排他）。视图没有这个 key、而本行 ord
+    // 却在 run 覆盖之内 ⇒ 分不清「从没入过索引」和「已被删除、墓碑已随全归并回收」
+    // （合并输出写到一半崩溃时的旧副本就是后者）。此时返回 false、什么也不做，
+    // 调用方改走 data 全量裁决：墓碑还在 data 里，按 ord 比得出对的结果。
+    [[nodiscard]] bool recover_row(std::string_view key, std::uint32_t file_id,
+                                   std::uint32_t total_size,
+                                   std::uint64_t offset, std::uint64_t tstamp,
+                                   std::uint64_t ord, bool tomb,
+                                   std::uint64_t run_cover);
 
     [[nodiscard]] bool adopt_manifest(const OkiManifest& manifest);
     // 全量重建：ledger 与 OkiState 一起换新。适用于 open 时 OKI 未加载、
@@ -196,6 +203,11 @@ public:
     [[nodiscard]] AuthorityInfo info() const;
     [[nodiscard]] std::vector<FStats> fstats() const;
     void set_pending_delete(std::uint32_t file_id) noexcept;
+    // 合并输出 [0, end) 的记录已全部裁决（搬迁成功，或因并发写入而作废）：登记为
+    // 已应用落点。只靠 relocate 登记不够——末尾几条作废时没有人推进落点，manifest
+    // 水位就永远停在它们之前；之后该 key 被删除、墓碑随 run 全归并回收，崩溃重开
+    // 会从水位重扫到这份旧副本，删掉的 key 因此复活。
+    void settle_merge_output(std::uint32_t file_id, std::uint64_t end);
     [[nodiscard]] std::uint32_t trim_fstats(std::span<const std::uint32_t> ids);
     void with_writer_lock(const std::function<void()>& fn);
 

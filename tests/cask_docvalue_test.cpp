@@ -4,6 +4,7 @@
 
 #include <bitcask/cask.hpp>
 #include <bitcask/index_registry.hpp>
+#include <bitcask/index_authority.hpp>  // 组提交 × 合并竞态的测试缝
 #include <bitcask/search_checkpoint.hpp>  // S14-3 段 carry 断言
 #include <bitcask/codec.hpp>
 #include <bitcask/data_file.hpp>  // parse_data_tstamp（S13 测试枚举 data 文件）
@@ -3310,6 +3311,65 @@ TEST_F(CaskDocValueTest, P9ReadHandleCapEvictsAndRereads) {
     (*c2)->close();
 }
 
+// 组提交把多个线程的 put 合成一次写。批里靠前的一条因合并领了新 file_id 被拒、
+// 换到新文件之后，靠后各条仍在旧文件里——此前按换过的编号登记，索引指向别人的
+// 记录（读报 key 不符 / CRC 错，合并随后还会清掉真数据）。
+TEST_F(CaskDocValueTest, GroupCommitKeepsFileIdAcrossMergeRace) {
+    CaskOptions o;
+    o.read_write = true;
+    auto oc = Cask::open(tmpdir_.string(), o, &test_registry());
+    ASSERT_TRUE(oc);
+    auto& c = **oc;
+    constexpr int kThreads = 6;
+    const auto key = [](int i) {
+        return std::vector<std::byte>{std::byte{'t'}, static_cast<std::byte>(i)};
+    };
+    const auto value = [](int i) {
+        return std::vector<std::byte>(static_cast<std::size_t>(30 + i * 17),
+                                      static_cast<std::byte>(i));
+    };
+    auto& auth = c.index_authority();
+    std::atomic<int> applies{0};
+    std::atomic<bool> first_in{false};
+    auth.set_pre_apply_hook_for_test([&] {
+        const int n = ++applies;
+        if (n == 1) {
+            // 首条由 leader 单独成批：停一下，让其余线程排进下一批。
+            first_in = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        } else if (n == 2) {
+            (void)auth.increment_file_id();  // 下一批已写盘、首条登记前，合并领号
+        }
+    });
+    std::vector<std::thread> ts;
+    std::atomic<int> failed{0};
+    ts.emplace_back([&] { if (!c.put(key(0), value(0))) ++failed; });
+    while (!first_in) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    for (int i = 1; i < kThreads; ++i) {
+        ts.emplace_back([&, i] { if (!c.put(key(i), value(i))) ++failed; });
+    }
+    for (auto& t : ts) t.join();
+    auth.set_pre_apply_hook_for_test({});
+    EXPECT_EQ(failed.load(), 0);
+    const auto check = [&](Cask& x, const char* when) {
+        for (int i = 0; i < kThreads; ++i) {
+            auto g = x.get_owned(key(i));
+            ASSERT_TRUE(g) << when << " key " << i << ": " << g.error().detail;
+            EXPECT_EQ(g->value, value(i)) << when << " key " << i;
+        }
+    };
+    check(c, "写后");
+    bitcask::CompactOptions co;
+    co.files = bitcask::CompactOptions::FileSelection::kAll;
+    auto r = c.compact(co);
+    ASSERT_TRUE(r) << r.error().detail;
+    check(c, "压缩后");
+    c.close();
+    auto again = Cask::open(tmpdir_.string(), o, &test_registry());
+    ASSERT_TRUE(again);
+    check(**again, "重开后");
+}
+
 #if !defined(_WIN32)
 namespace {
 // 作用域内压低 fd 软上限，离开时恢复。
@@ -3391,6 +3451,26 @@ TEST_F(CaskDocValueTest, ReadHandleBudgetSharedAcrossCasks) {
     cs[1]->close();
     EXPECT_EQ(count_read_failures(*cs[0], kFiles), 0);
     EXPECT_GT(cs[0]->read_handle_count(), 64u);  // 份额已还给剩下的库
+}
+
+// 合并的输入比 fd 上限还多也要能做完（此前一次打开全部输入，必然 EMFILE）。
+TEST_F(CaskDocValueTest, CompactMoreFilesThanFdLimit) {
+    constexpr int kFiles = 300;
+    make_many_files(tmpdir_ / "m", kFiles);
+    ScopedNofile lim(128);
+    ASSERT_TRUE(lim.ok());
+    CaskOptions o;
+    o.read_write = true;
+    auto c = Cask::open((tmpdir_ / "m").string(), o, &test_registry());
+    ASSERT_TRUE(c);
+    ASSERT_TRUE((*c)->remove(nofile_key(0)));  // 墓碑复制路径也要逐个打开输入
+    bitcask::CompactOptions co;
+    co.files = bitcask::CompactOptions::FileSelection::kAll;
+    auto r = (*c)->compact(co);
+    ASSERT_TRUE(r) << r.error().detail << " errno=" << r.error().errnum;
+    EXPECT_GE(r->files_merged, static_cast<std::uint64_t>(kFiles));
+    EXPECT_EQ(r->data_files_after, 1u);
+    EXPECT_EQ(count_read_failures(**c, kFiles), 1);  // 只有删掉的那条
 }
 
 // 显式「不限」的库把 fd 用光后，自己和别的库都不该读失败：回收空闲句柄重试。

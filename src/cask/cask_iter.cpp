@@ -308,8 +308,15 @@ Cask::read_located(std::string_view key, std::uint64_t ord, const oki::RowLoc& l
             total_sz = refreshed.loc.total_sz;
             continue;  // 按新位置重读同一条记录
         }
+        // 快照之后该 key 被删除（墓碑，或墓碑也已随 run 归并回收），旧文件随合并
+        // 删掉：与「有更新的版本」同样处理，不是读错误。
+        if (refreshed.status == oki::OkiState::LocateStatus::kMiss ||
+            (refreshed.status == oki::OkiState::LocateStatus::kHit &&
+             refreshed.tomb)) {
+            return LocatedStatus::kSuperseded;
+        }
         if (refreshed.status != oki::OkiState::LocateStatus::kHit ||
-            refreshed.tomb || !refreshed.has_loc || refreshed.ord == ord) {
+            !refreshed.has_loc || refreshed.ord == ord) {
             return std::unexpected(err(CaskError::kIo, "fold location disappeared"));
         }
         return LocatedStatus::kSuperseded;  // 本快照里的版本已不可读，该 key 有更新的版本

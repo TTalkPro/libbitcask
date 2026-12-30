@@ -1,6 +1,7 @@
 #include "bitcask/merger.hpp"
 
 #include <algorithm>
+#include <cerrno>   // EMFILE / ENFILE
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -11,9 +12,11 @@
 #include "bitcask/codec.hpp"
 #include "bitcask/data_file.hpp"
 #include "bitcask/format.hpp"
+#include "bitcask/io.hpp"  // max_open_files
 #include "bitcask/oki_merge_cursor.hpp"
 #include "bitcask/oki_state.hpp"
 #include "bitcask/plugin_api.hpp"  // S18-7：merge 参与协议（设计 §3.9）
+#include "bitcask/detail/committed_fold.hpp"
 #include "bitcask/detail/path_utf8.hpp"
 #include "bitcask/detail/scanner.hpp"
 
@@ -35,6 +38,87 @@ struct PendingUpdate {
     std::uint64_t  new_offset;
     std::uint64_t  tstamp;
     std::uint64_t  ord;
+};
+
+// 合并输入文件的读句柄。用到才开、开着的个数有上限：此前一次全打开，输入比
+// RLIMIT_NOFILE 多时（macOS 缺省软上限只有 256）合并必然失败，而文件越多越需要
+// 合并。上限取 rlimit 的四分之一（读句柄缓存最多占一半，其余留给写者与宿主）；
+// 撞上 EMFILE / ENFILE 时关掉较旧的一半再试。
+class SourcePool {
+public:
+    SourcePool() {
+        if (const auto lim = io::max_open_files()) {
+            cap_ = std::clamp<std::size_t>(
+                static_cast<std::size_t>(*lim) / 4, kMinOpen, kMaxOpen);
+        }
+    }
+
+    // 登记一个输入；同一 file_id 重复登记返回 false。
+    [[nodiscard]] bool add(std::uint32_t fid, std::string path) {
+        return entries_.try_emplace(fid, Entry{std::move(path), {}, 0}).second;
+    }
+    [[nodiscard]] bool contains(std::uint32_t fid) const {
+        return entries_.contains(fid);
+    }
+
+    // 返回的指针到下一次 get 为止有效（下一次可能把它淘汰）。
+    [[nodiscard]] std::expected<fileops::DataFile*, MergeFault>
+    get(std::uint32_t fid) {
+        Entry& e = entries_.at(fid);
+        e.used = ++clock_;
+        if (e.df) return &*e.df;
+        if (open_.size() >= cap_) close_oldest(open_.size() - cap_ + 1);
+        for (;;) {
+            auto df = fileops::DataFile::open(e.path,
+                                              fileops::DataFile::Mode::kRead,
+                                              /*sync*/ false,
+                                              /*mmap_enabled*/ false);
+            if (df) {
+                e.df.emplace(std::move(*df));
+                open_.push_back(fid);
+                return &*e.df;
+            }
+            const int en = df.error().errnum;
+            if ((en != EMFILE && en != ENFILE) || open_.empty()) {
+                return std::unexpected(
+                    io_fault(MergeError::kInputOpenFailed, en, e.path));
+            }
+            close_oldest((open_.size() + 1) / 2);
+        }
+    }
+
+    [[nodiscard]] std::vector<std::uint32_t> ids() const {
+        std::vector<std::uint32_t> out;
+        out.reserve(entries_.size());
+        for (const auto& [fid, e] : entries_) out.push_back(fid);
+        return out;
+    }
+
+private:
+    static constexpr std::size_t kMinOpen = 16;
+    static constexpr std::size_t kMaxOpen = 512;
+    struct Entry {
+        std::string                      path;
+        std::optional<fileops::DataFile> df;
+        std::uint64_t                    used = 0;
+    };
+
+    void close_oldest(std::size_t n) {
+        n = std::min(n, open_.size());
+        std::partial_sort(open_.begin(),
+                          open_.begin() + static_cast<std::ptrdiff_t>(n),
+                          open_.end(),
+                          [this](std::uint32_t a, std::uint32_t b) {
+                              return entries_.at(a).used < entries_.at(b).used;
+                          });
+        for (std::size_t i = 0; i < n; ++i) entries_.at(open_[i]).df.reset();
+        open_.erase(open_.begin(), open_.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+
+    std::unordered_map<std::uint32_t, Entry> entries_;
+    std::vector<std::uint32_t>               open_;  // 当前开着的
+    std::size_t                              cap_ = kMaxOpen;
+    std::uint64_t                            clock_ = 0;
 };
 
 // S43-7：OKI-driven merge。先钉住 runs + memdelta 的一致 ReadView，按
@@ -70,7 +154,7 @@ private:
 
     // 输入文件里的墓碑保留到输出（见 run() 中的说明）。
     [[nodiscard]] std::expected<void, MergeFault>
-    copy_tombstones(std::unordered_map<std::uint32_t, fileops::DataFile>& sources);
+    copy_tombstones(SourcePool& sources);
 
     void cleanup_partial_outputs() {
         std::error_code ec;
@@ -81,7 +165,20 @@ private:
     // 失败清理（分批版）：任何批 apply 过之后，输出已被索引引用——
     // 绝不能删；只在零 apply 时清残件。
     void fail_cleanup() {
-        if (!any_applied_) cleanup_partial_outputs();
+        if (!any_applied_) {
+            cleanup_partial_outputs();
+        } else {
+            settle_output();
+        }
+    }
+
+    // 输出里的记录都有了结论（见 settle_merge_output）。合并失败而输出保留时也
+    // 成立：没搬成的只是副本，原件仍在输入里、索引仍指向原件。
+    void settle_output() {
+        if (out_data_) {
+            authority_.settle_merge_output(stats_.output_file_id,
+                                           out_data_->size());
+        }
     }
 
     oki::IndexAuthority&            authority_;
@@ -100,6 +197,10 @@ private:
     // 目录内存在输入集之外的 data 文件 ⟹ 其中可能有同 key 的更旧记录，
     // 删除墓碑/过期记录后它们会在 data 重建时复活。此时墓碑必须随输出保留。
     bool                                       keep_tombs_ = false;
+    // 输入不止一个：收尾逐个删输入，删到一半崩溃会留下一部分。墓碑所在的先没了、
+    // 旧值所在的还在 ⇒ 从 data 重建时旧值复活。所以墓碑要等输入里没有它压着的旧
+    // 版本时才能丢（通常是再下一次合并）。
+    bool                                       multi_input_ = false;
 };
 
 std::expected<void, MergeFault> MergeRunner::apply_pending() {
@@ -144,6 +245,7 @@ std::expected<void, MergeFault> MergeRunner::apply_pending() {
     }
     pending_.clear();
     any_applied_ = true;
+    settle_output();
     return {};
 }
 
@@ -195,7 +297,7 @@ MergeRunner::copy_oki_record(const oki::OkiState::DeltaRow& row,
                 now_sec_);
             // 过期记录随输入删除；若别处还有同 key 的更旧版本，必须写一条
             // 墓碑（受害者 ord）背书本次删除，否则 data 重建会让旧版本复活。
-            if (removed && keep_tombs_) {
+            if (removed && (keep_tombs_ || multi_input_)) {
                 auto tw = out_data_->write_buffered(
                     format::RecordType::kTombstone, now_sec_, rec->ord,
                     rec->key, std::span<const std::byte>{});
@@ -234,7 +336,7 @@ MergeRunner::copy_oki_record(const oki::OkiState::DeltaRow& row,
 }
 
 std::expected<void, MergeFault> MergeRunner::copy_tombstones(
-    std::unordered_map<std::uint32_t, fileops::DataFile>& sources) {
+    SourcePool& sources) {
     struct Tomb {
         std::uint64_t ord = 0;
         std::uint64_t tstamp = 0;
@@ -242,8 +344,16 @@ std::expected<void, MergeFault> MergeRunner::copy_tombstones(
     };
     // 同 key 只保留输入里 ord 最大的一条墓碑。
     std::unordered_map<std::string, Tomb> tombs;
-    for (auto& [fid, df] : sources) {
-        auto folded = df.fold(
+    for (const std::uint32_t fid : sources.ids()) {
+        auto src = sources.get(fid);
+        if (!src) return std::unexpected(src.error());
+        fileops::DataFile& df = **src;
+        // 输入都已封口：坏区跳过接着读（同恢复）。此前用裸 fold，坏记录一超限整个
+        // 合并就失败，而这种文件正该靠合并清掉。
+        fileops::CommittedFoldOptions fopts;
+        fopts.heal_gaps = true;
+        auto folded = fileops::fold_committed(
+            df,
             [&](const codec::DataRecordView& v, std::uint64_t,
                 std::uint32_t) {
                 if (v.type != format::RecordType::kTombstone) return;
@@ -256,14 +366,47 @@ std::expected<void, MergeFault> MergeRunner::copy_tombstones(
                     it->second.value.assign(v.value.begin(), v.value.end());
                 }
             },
-            /*tolerate_crc_errors=*/true);
+            {}, fopts);
         if (!folded) {
             return std::unexpected(io_fault(MergeError::kInputReadFailed,
                                             folded.error().errnum,
                                             std::string(df.path())));
         }
     }
+    // 输入之外没有别的文件时，只需留下「输入里还有更旧版本」的墓碑。
+    std::unordered_set<std::string> shadowing;
+    if (!keep_tombs_ && !tombs.empty()) {
+        for (const std::uint32_t fid : sources.ids()) {
+            auto src = sources.get(fid);
+            if (!src) return std::unexpected(src.error());
+            fileops::CommittedFoldOptions fopts;
+            fopts.heal_gaps = true;
+            fopts.keep_batch_values = false;
+            auto folded = fileops::fold_committed(
+                **src,
+                [&](const codec::DataRecordView& v, std::uint64_t,
+                    std::uint32_t) {
+                    if (v.type != format::RecordType::kDoc) return;
+                    std::string k(reinterpret_cast<const char*>(v.key.data()),
+                                  v.key.size());
+                    const auto it = tombs.find(k);
+                    if (it != tombs.end() && v.ord <= it->second.ord) {
+                        shadowing.insert(std::move(k));
+                    }
+                },
+                {}, fopts);
+            if (!folded) {
+                return std::unexpected(io_fault(MergeError::kInputReadFailed,
+                                                folded.error().errnum,
+                                                std::string((*src)->path())));
+            }
+        }
+    }
     for (const auto& [key, t] : tombs) {
+        if (!keep_tombs_ && !shadowing.contains(key)) {
+            stats_.records_tombs += 1;
+            continue;
+        }
         // 组合视图里已有更新的行（新 put 或更新的墓碑）⟹ 本墓碑在 data
         // 重建中必然被压过，可以安全丢弃；其余（含视图里墓碑已被 run 归并
         // 丢弃的 miss）一律保留。
@@ -300,10 +443,7 @@ MergeRunner::run(std::span<const std::string> input_data_paths,
     }
     oki_view_ = std::move(*view);
 
-    std::unordered_set<std::uint32_t> input_ids;
-    std::unordered_map<std::uint32_t, fileops::DataFile> sources;
-    input_ids.reserve(input_data_paths.size());
-    sources.reserve(input_data_paths.size());
+    SourcePool sources;
     for (const auto& path : input_data_paths) {
         const auto in_tstamp = fileops::parse_data_tstamp(path);
         if (!in_tstamp) {
@@ -312,21 +452,16 @@ MergeRunner::run(std::span<const std::string> input_data_paths,
                 "merge input is not a data file: " + path));
         }
         const auto fid = static_cast<std::uint32_t>(*in_tstamp);
-        if (!input_ids.insert(fid).second) {
+        if (!sources.add(fid, path)) {
             return std::unexpected(io_fault(
                 MergeError::kInputOpenFailed, 0,
                 "duplicate merge input file_id " + std::to_string(fid)));
         }
-        auto df = fileops::DataFile::open(path,
-                                           fileops::DataFile::Mode::kRead,
-                                           /*sync*/ false,
-                                           /*mmap_enabled*/ false);
-        if (!df) {
-            return std::unexpected(io_fault(MergeError::kInputOpenFailed,
-                                            df.error().errnum, path));
-        }
-        sources.emplace(fid, std::move(*df));
+        // 逐个开一遍：有打不开的输入就在创建输出之前失败。
+        if (auto df = sources.get(fid); !df) return std::unexpected(df.error());
     }
+
+    multi_input_ = input_data_paths.size() > 1;
 
     // 先把 OKI 游标全部就位，再创建输出。任何视图/输入读取失败都不会
     // 消耗 output file_id 或留下 data 残件。
@@ -348,7 +483,7 @@ MergeRunner::run(std::span<const std::string> input_data_paths,
                                             std::string(output_dir)));
         }
         for (const auto& e : *all) {
-            if (!input_ids.contains(static_cast<std::uint32_t>(e.tstamp))) {
+            if (!sources.contains(static_cast<std::uint32_t>(e.tstamp))) {
                 keep_tombs_ = true;
                 break;
             }
@@ -395,15 +530,13 @@ MergeRunner::run(std::span<const std::string> input_data_paths,
                 MergeError::kInputReadFailed, 0,
                 "live OKI row has no data location"));
         }
-        if (!input_ids.contains(row.loc.file_id)) continue;
-        auto it = sources.find(row.loc.file_id);
-        if (it == sources.end()) {
-            return std::unexpected(io_fault(
-                MergeError::kInputOpenFailed, 0,
-                "merge source handle missing for file_id " +
-                std::to_string(row.loc.file_id)));
+        if (!sources.contains(row.loc.file_id)) continue;
+        auto src = sources.get(row.loc.file_id);
+        if (!src) {
+            fail_cleanup();
+            return std::unexpected(src.error());
         }
-        if (auto copied = copy_oki_record(row, it->second); !copied) {
+        if (auto copied = copy_oki_record(row, **src); !copied) {
             fail_cleanup();
             return std::unexpected(copied.error());
         }
@@ -415,7 +548,7 @@ MergeRunner::run(std::span<const std::string> input_data_paths,
     // 墓碑保留：原实现只复制活行，输入里的墓碑随输入删除——同 key 的旧
     // put 若在未参与合并的文件里，任何一次 data 重建（manifest 损坏、
     // Level A 重开、运行期受控重建）都会让已删除的 key 复活。
-    if (keep_tombs_) {
+    if (keep_tombs_ || multi_input_) {
         if (auto t = copy_tombstones(sources); !t) {
             fail_cleanup();
             return std::unexpected(t.error());
@@ -442,6 +575,8 @@ MergeRunner::run(std::span<const std::string> input_data_paths,
         fail_cleanup();
         return std::unexpected(ap.error());
     }
+
+    settle_output();  // 末尾可能是墓碑、过期记录的背书，或搬迁全部作废的副本
 
     std::sort(stats_.stuck_file_ids.begin(), stats_.stuck_file_ids.end());
     stats_.stuck_file_ids.erase(
