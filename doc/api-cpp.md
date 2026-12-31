@@ -8,6 +8,10 @@
 > 变化）；`vec::HnswIndex` 新增 `BatchFilter` / `search_filtered()` / `kFilterBudgetMul`。
 > SOVERSION bump 到 9，下游 C++ 使用方需重新编译链接。C API 签名与盘上格式不变。
 >
+> **15.4.5 ABI**：无破坏。C API 零增删改；C++ 侧 `Cask` 的私有嵌套结构 `RecoverySnapshots` 尾部追加一格
+> （`replay_wm`，只在 open 内部用，`Cask` 类布局不变），查询解析器的空白判定换成 ASCII 白名单（内部函数）。
+> 既有类布局与盘上格式不变。SOVERSION 保持 15。
+>
 > **15.4.4 ABI**：无破坏。C API 零增删改；C++ 侧只新增私有成员函数与类尾追加私有成员
 > （`TextPlugin` 追加 `merge_tier` / `seg_counts_of` / `pick_merge_group` / `segments_need_merge` /
 > `schedule_segment_merge` / `merge_pending_`；`SegmentSet` 追加 `replace_pending` / `committed_below_id_`），
@@ -1589,7 +1593,9 @@ struct QueryNode {
 };
 
 // 解析查询字符串为 QueryNode AST。
-// 语法：以空白分割 token;+term MUST;-term MUST_NOT;裸 term SHOULD;
+// 语法：以空白分割 token（**只认 ASCII 空白**：空格 \t \n \r \f \v——UTF-8 续字节
+//       如 0xA0 不是空白；15.4.5 起 macOS 的 UTF-8 区域下 std::isspace(0xA0)
+//       为真会把「无咎」这类词从中间切开）;+term MUST;-term MUST_NOT;裸 term SHOULD;
 //       所有 SHOULD 时返回单一 SHOULD 节点。
 [[nodiscard]] auto parse_query(std::string_view input) -> QueryNode;
 

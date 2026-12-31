@@ -53,7 +53,9 @@ struct QueryNode {
 
 // 解析查询字符串为 QueryNode AST。
 // 语法规则：
-//   - 以空白分割 token
+//   - 以空白分割 token（只认 ASCII 空白：空格 \t \n \r \f \v——UTF-8 续字节
+//     如 0xA0 不是空白，15.4.5 起 macOS 的 UTF-8 区域下 std::isspace(0xA0)
+//     为真会把「无咎」这类词从中间切开）
 //   - `+term` → MUST
 //   - `-term` → MUST_NOT
 //   - `term`  → SHOULD
@@ -61,7 +63,7 @@ struct QueryNode {
 // 空字符串返回空 children 的 SHOULD 节点。
 [[nodiscard]] auto parse_query(std::string_view input) -> QueryNode;
 
-// S13-D9：递归下降解析（括号嵌套 + 引号短语）。语法：
+// S13-D9：递归下降解析（括号嵌套 + 引号短语）。空白同上（只认 ASCII）。语法：
 //   expr    := clause+
 //   clause  := [+|-] primary          （+ = MUST，- = MUST_NOT，裸 = SHOULD）
 //   primary := '(' expr ')' | '"' 任意字符 '"' | token（含 field:term^boost）

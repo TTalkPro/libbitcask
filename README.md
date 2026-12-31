@@ -1,7 +1,7 @@
 # libbitcask
 
 [![CI](https://github.com/TTalkPro/libbitcask/actions/workflows/ci.yml/badge.svg)](https://github.com/TTalkPro/libbitcask/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-15.4.4-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-15.4.5-blue)](CHANGELOG.md)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C)](#环境要求)
 [![Docs](https://img.shields.io/badge/docs-中文-green)](doc/README.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-purple)](LICENSE)
@@ -12,9 +12,10 @@ libbitcask 是一个嵌入式存储与检索引擎：以 C++23 实现 Bitcask �
 对外有两套接口：稳定的 **C API**（`libbitcask.so` / `.dylib` / `bitcask.dll`，适合 Python、Rust、Go、Java、Erlang 等语言绑定），
 以及功能更全的 **C++23 接口**（静态库）。支持 Linux、macOS、Windows 和 BSD。
 
-> **请使用 15.4.4 或更新版本。** 15.4.2 修复了并发写入与合并 / 压缩、崩溃恢复中的一组数据正确性缺陷（所有平台都受影响）；
+> **请使用 15.4.5 或更新版本。** 15.4.2 修复了并发写入与合并 / 压缩、崩溃恢复中的一组数据正确性缺陷（所有平台都受影响）；
 > 15.4.3 把检索库「在建段」的 RAM 预算缺省打开（16 MiB），写入期间堆上的倒排不再一直涨到关句柄为止；
-> 15.4.4 让检索段数收敛（写入期就合并，盘上段数不再随写入线性涨）——详见[更新日志](CHANGELOG.md)。
+> 15.4.4 让检索段数收敛（写入期就合并，盘上段数不再随写入线性涨）；
+> 15.4.5 修了「干净关闭的库每次开库都在 open 内回存一整份 checkpoint」与 macOS 上布尔查询把汉字从中间切开——详见[更新日志](CHANGELOG.md)。
 
 ## 目录
 
@@ -591,7 +592,7 @@ build/tests/bitcask_torture /tmp/torture crash --rounds 200 --seed 3
 
 ## 版本与兼容性
 
-遵循语义化版本，当前版本 **15.4.4**，动态库 `SOVERSION` 为 **15**。
+遵循语义化版本，当前版本 **15.4.5**，动态库 `SOVERSION` 为 **15**。
 
 - **C API**：主版本号不变时保持二进制兼容，换动态库即可升级。
 - **C++ 接口**：升级后请重新编译。

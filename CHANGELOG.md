@@ -5,7 +5,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`15.4.4`**；库 `SOVERSION` = **`15`**（= major）；
+`bitcask_version_*` = **`15.4.5`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**，写过字符串数组 meta 的懒升 **`v7`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
@@ -17,9 +17,15 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ## [Unreleased]
 
-> **版本语义**：建议 PATCH。C API 零增删改；`Cask` 的私有嵌套结构 `RecoverySnapshots` 尾部追加一格（只在 open 内部用，
-> `Cask` 类布局不变），盘上格式不变 ⇒ `SOVERSION` 保持 **15**。来源：strake 第十轮 Q 线（下游 CL-31 复测「15.4.4 开库后首查慢约
-> 10 ms」的调查；首查本身没有退化，见下「验证」，查出来的是开库路径）。
+---
+
+## [15.4.5] - 2026-12-31（开库回存阈值修正 + 布尔查询空白只认 ASCII）
+
+> **版本语义**：PATCH **15.4.5**。C API 零增删改；C++ 侧 `Cask` 的私有嵌套结构 `RecoverySnapshots` 尾部追加一格
+> （`replay_wm`，只在 open 内部用，`Cask` 类布局不变），查询解析器的空白判定换成 ASCII 白名单（内部函数，不改签名）。
+> 盘上格式不变 ⇒ `SOVERSION` 保持 **15**，下游换 `.so` 即可。
+> 基线 = 15.4.4（标签 = 15.4.4）。来源：strake 第十轮 Q 线（下游 CL-31 复测「15.4.4 开库后首查慢约
+> 10 ms」的调查；首查本身没有退化，见下「验证」，查出来的是开库路径）、macOS 深测的布尔查询汉字切分。
 
 ### 修复
 
@@ -33,6 +39,10 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
   先在上面的 post-recovery checkpoint 里、在 open 线程上同步做完了（15.4.3 写出的 174 段碎段库，15.4.4 开库 1.4 s，其中合并与
   回存约 1.2 s）。现在开库只投递，合并在维护线程上做，结果随下一次 checkpoint / close 提交；合并做完、提交之前，被合并掉的已提交段文件
   照旧留在盘上（与写入期合并相同）。
+- **布尔查询解析的空白只认 ASCII**（macOS）：`query_parser.cpp` 用 `std::isspace` 逐字节判空白。它跟随进程的 C 区域设置——
+  macOS 的 UTF-8 区域（JVM 启动时 `setlocale(LC_ALL, "")`）下 `isspace(0xA0)` 为真，UTF-8 续字节 `0xA0`（如「无」E6 97 A0）
+  会把 `parse_query_tree` 的叶子切开、丢掉这个字节 ⇒ `bool_search` 搜不到「无咎」这类词（`search_text` 不受影响）。
+  glibc 为假，Linux 不复现。改成 ASCII 白名单（空格 `\t \n \r \f \v`），去掉 `<cctype>`。
 
 ### 验证
 
@@ -53,6 +63,9 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
   `TbbRuntime.HostOnPrivateTbbIsRejected` 按设计跳过，两条 RSS 探针 disabled；新增两条与 `SegMergeTest.*` 各重复 10–20 次全过。
 - macOS arm64（AppleClang，Release，LTO 关，部署目标 14.0）：`bitcask_cask_docvalue_test` 117 / `bitcask_checkpoint_recovery_test`
   13 / `bitcask_text_plugin_test` 27 全过；全量 `ctest` 未跑。
+- 布尔查询空白：新增 `QueryParser.Utf8ContinuationBytesAreNotWhitespace`（切到 UTF-8 区域后核扁平 / 树形两种解析：
+  「无咎」「丅x」不被切开，ASCII 空白照旧切分）。mac（clang）撤掉修复时挂、带修复 13/13；
+  Linux trixie（gcc）13/13，`inverted_test` 全套 102/102。
 
 ---
 
@@ -3466,6 +3479,7 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
+[15.4.5]: https://github.com/TTalkPro/libbitcask/compare/15.4.4...15.4.5
 [15.4.4]: https://github.com/TTalkPro/libbitcask/compare/15.4.3...15.4.4
 [15.4.3]: https://github.com/TTalkPro/libbitcask/compare/15.4.2...15.4.3
 [15.4.2]: https://github.com/TTalkPro/libbitcask/compare/15.4.1...15.4.2

@@ -10,6 +10,36 @@
 
 ---
 
+## 🟢 S94 · 开库回存阈值只看 ckpt 水位之上 + 布尔查询空白只认 ASCII（2026-12-31 立项、同日完成，随 15.4.5 发版）
+
+> 来源：strake 第十轮 Q 线（下游 CL-31 复测「15.4.4 开库后首查慢约 10 ms」的调查——首查本身没有退化，
+> 查出来的是开库路径）、macOS 深测的布尔查询汉字切分。
+> 工作面：`src/cask/cask_recovery.cpp`、`include/bitcask/cask.hpp`、`src/bm25/query_parser.cpp`、
+> `include/bitcask/query.hpp`；测试 `tests/cask_docvalue_test.cpp`、`tests/inverted_test.cpp`；
+> 文档 `doc/api-c.md`、`doc/api-cpp.md`、`doc/recovery-unified-checkpoint-design-zh.md`。
+
+**设计取舍**：
+- **回存阈值**：恢复从 `replay_floor_of(min 组件水位)` 起重放，水位之下多放 `kReplayFloorMargin`（4096）篇保险区——
+  它们早在 checkpoint 里、全被 key + LSN 判重跳过，却也算进「重分析文档数」。于是干净关闭的库每次 open 都达阈值，
+  在 open 线程上白做一整轮回存（bm25 flush + 段合并 + 成对写盘）。改成只数各组件 ckpt 水位（`replay_wm`）之上的文档；
+  保险区照旧重放（回存也消不掉它），崩溃后水位之上真有大量重分析时照旧回存。
+- **合并时机**：连带发现 S93 说的「开库只投递合并」此前并不成立——那次合并其实先在 post-recovery 回存里、
+  在 open 线程上同步做完了。现在开库只投递，合并在维护线程上做，结果随下一次 checkpoint / close 提交。
+- **查询空白**：查询语法的空白只认 ASCII（空格 `\t \n \r \f \v`）。⛔ `std::isspace`：它跟随进程的 C 区域设置，
+  macOS 的 UTF-8 区域下 `isspace(0xA0)` 为真，UTF-8 续字节会把布尔叶子从中间切开、丢掉该字节
+  （「无咎」搜不到；`search_text` 不受影响）；glibc 为假，Linux 不复现。
+
+| 项 | 状态 |
+|---|---|
+| S94-1 `RecoverySnapshots` 追加 `replay_wm`（各组件 ckpt 水位；私有嵌套结构，`Cask` 类布局不变、盘上格式不变、C API 零增删改） | ✅ |
+| S94-2 `replay_search_from_data`：`recovered_docs` 只数 `ord >= replay_wm` 的文档；保险区照旧重放但不触发回存 | ✅ |
+| S94-3 开库只投递段合并（不再借 post-recovery 回存那条同步路径），结果随下一次 checkpoint / close 提交 | ✅ |
+| S94-4 查询解析器空白判定改 ASCII 白名单（`is_ascii_space`），去掉 `<cctype>`；`query.hpp` 的语法注释同步 | ✅ |
+| S94-5 测试：`CaskDocValueTest.CleanReopenSkipsPostRecoveryCheckpoint` / `CrashTailAboveCheckpointStillResaves`、`QueryParser.Utf8ContinuationBytesAreNotWhitespace`（切 UTF-8 区域后核扁平 / 树形两种解析） | ✅ |
+| S94-6 文档：`api-c.md` §3 / §13.5、`api-cpp.md` §7.5 / ABI 注记、`recovery-unified-checkpoint-design-zh.md` §7.2 step 6；CHANGELOG `[15.4.5]` | ✅ |
+
+---
+
 ## 🟢 S93 · 检索段数收敛（写入期合并到收敛）+ 生成的惰性表移出源码树（2026-12-30 立项、2026-12-31 编码完成，随 15.4.4 发版）
 
 > 来源：下游反馈 [`feedbacks/2026-12-30-segment-count-grows-without-checkpoint.md`](feedbacks/2026-12-30-segment-count-grows-without-checkpoint.md)

@@ -6,7 +6,7 @@ C API 是 C++ `bitcask::Cask` 的薄 `extern "C"` 包装，编译产物：
 
 | 产物 | 说明 |
 |------|------|
-| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.4.4`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.4)` 单一真源派生）|
+| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.4.5`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.5)` 单一真源派生）|
 | `libbitcask.a` | 合并全部静态归档的单一 `.a`（定义 `BITCASK_STATIC_LIB` 去掉导出修饰）|
 
 符号导出由 `BITCASK_API` 宏控制（`bitcask_kv.h` §符号导出宏），Windows 下退化为 `__declspec(dllimport/dllexport)`，其它平台默认 `__attribute__((visibility("default")))`。
@@ -130,7 +130,7 @@ cl /DBITCASK_STATIC_LIB app.c /I<c_api 头目录> bitcask_static.lib   :: 静态
 
 ## 3. 版本信息
 
-版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.4)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
+版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.5)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
 
 ```c
 BITCASK_API int          bitcask_version_major(void);
@@ -140,7 +140,10 @@ BITCASK_API const char*  bitcask_version_string(void);   // "major.minor.patch"�
 ```
 
 - `bitcask_version_string()` 返回的是库内静态字符串（指向 `BITCASK_VERSION_STRING` 宏展开的字符串字面量），**不需要 free**。
-- 运行时返回值与 `libbitcask.so.15.4.4` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
+- 运行时返回值与 `libbitcask.so.15.4.5` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
+- 15.4.5 是 **PATCH**：C API 零增删改，类布局与盘上格式不变，SOVERSION 保持 15。
+  修了「干净关闭的检索库每次开库都在 open 内回存一整份 checkpoint」（回存阈值改为只数各组件 ckpt 水位之上的文档）
+  与 macOS 上布尔查询的空白判定（只认 ASCII 空白，不再把含 `0xA0` 续字节的汉字从中间切开）。
 - 15.4.4 是 **PATCH**：C API 零增删改，类布局与盘上格式不变，SOVERSION 保持 15。
   **缺省行为有变**：检索库的 BM25 段合并不再只等 checkpoint——写入期封口后就合并到收敛，
   盘上段数不再随写入量线性涨（同一负载 5 万篇 68 → 5 段），代价是合并写放大
@@ -1942,7 +1945,9 @@ BITCASK_API bitcask_error_t bitcask_bool_search(bitcask_t* cask,
                                                 bitcask_fault_t* fault);
 ```
 
-语法（`parse_query` / `parse_query_tree`）：空白分词；`+term` 必须、`-term` 排除、裸词可选（有必须词时只加分、不扩大候选）；
+语法（`parse_query` / `parse_query_tree`）：空白分词（**只认 ASCII 空白**：空格 `\t \n \r \f \v`——
+UTF-8 续字节如 `0xA0` 不是空白；15.4.5 起，macOS 的 UTF-8 区域下 `std::isspace(0xA0)` 为真会把「无咎」这类词切开）；
+`+term` 必须、`-term` 排除、裸词可选（有必须词时只加分、不扩大候选）；
 含 `(` 或 `"` 时走树形解析——括号分组（组自身也可带 `+` / `-`）、`"…"` 短语叶子（短语过分析器切词，需 `index_positions`）。
 **没有 `AND` / `OR` / `NOT` 关键字**：它们按普通词处理（`beta AND alpha` = `beta`、`AND`、`alpha` 三个可选词）。普通叶子不过分析器，
 按原样逐字节比对（词要写成入库后的形态）。带 `+` 的混合查询建议加括号走树形解析：`(+beta alpha)`。

@@ -305,6 +305,10 @@ open(dirname, opts, &registry)
 6. ① 收尾（post-recovery ckpt）：search 模式 + `recovered_docs >=
    1000` + 读写模式 → 调 `save_search_ckpt_paired` 把刚 fold 出的成果
    落盘。best-effort，失败仅降级下次启动速度
+   - **`recovered_docs` 只数各组件 ckpt 水位（`replay_wm`）之上的文档**（15.4.5 起）：
+     重放起点 `replay_floor_of(min 组件水位)` 之下多放的 `kReplayFloorMargin`（4096）
+     篇保险区照旧重放、几乎全被 key + LSN 判重跳过，不计入该计数——否则干净关闭的库
+     每次 open 都达阈值，在 open 线程上白做一整轮回存（bm25 flush + 段合并 + 成对写盘）
 
 ### 7.3 崩溃恢复时序图
 
@@ -335,7 +339,7 @@ open(dirname)
    │     └─ hint fold (纯 KV 无 search / 无 snapshot 时)
    │
    └─ ① post-recovery paired save        ←── §7.2 step 6
-         (search mode + docs ≥ 1000 时立即回存 ckpt)
+         (search mode + ckpt 水位之上的 docs ≥ 1000 时立即回存 ckpt)
 ```
 
 `fold_one` 内的 hint fold 路径仅在「无 search 模式且无快照」时启用
