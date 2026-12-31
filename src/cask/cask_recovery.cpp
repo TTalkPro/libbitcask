@@ -705,6 +705,8 @@ std::expected<void, CaskFault> Cask::replay_search_from_data(
     // 完成皆幂等）。起点：replay_floor 之下的记录必已在各组件 ckpt 里，直接
     // 跳过（S45 之前每次重开都全量重新分词）。
     const std::uint64_t replay_floor = recovery.replay_floor;
+    // 各组件 ckpt 实际覆盖水位(≥ replay_floor);全量 fold 时为 0。
+    const std::uint64_t replay_wm = std::max(recovery.replay_wm, replay_floor);
     // 重放用自己的分发器：shared_dir 时在线车道（dispatcher_）已在并行接收写入。
     IndexDispatcher replay;
     IndexPool* rpool = nullptr;
@@ -880,7 +882,10 @@ std::expected<void, CaskFault> Cask::replay_search_from_data(
                         if (dv->has_meta) {
                             t.meta.assign(dv->meta.begin(), dv->meta.end());
                         }
-                        ++recovered_docs;
+                        // 只数各组件 ckpt 水位之上的:[replay_floor, replay_wm) 是
+                        // kReplayFloorMargin 的保险区,每次 open 都要重放、几乎全被
+                        // key+LSN 判重跳过,回存也消不掉它(见下方 ①)。
+                        if (view.ord >= replay_wm) ++recovered_docs;
                         submit_replay(std::move(t));
                     }
                 }
@@ -1129,6 +1134,7 @@ Cask::load_recovery_snapshots() {
         }
         recovery.replay_floor =
             replay_wm == UINT64_MAX ? 0 : plugin::replay_floor_of(replay_wm);
+        recovery.replay_wm = replay_wm == UINT64_MAX ? 0 : replay_wm;
         // 「全组件健康」才走字节水位快路径；任一组件 .prev 回退 → 字节水位
         // 不可信，退全量 fold。保守以 all_components_ok 近似「非 .prev」
         // （load 内部已用 manifest base_wm 校验），再叠加 snap_loaded 双重门。

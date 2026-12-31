@@ -4929,6 +4929,81 @@ TEST_F(CaskDocValueTest, OpenAfterCrashResavesCheckpoint) {
     fs::remove_all(img, ec);
 }
 
+// Q(post-recovery 回存只数 ckpt 水位之上的文档):干净 close 后重开,恢复只重放
+// kReplayFloorMargin(4096)保险区——那些文档已在 ckpt 里,全被 key+LSN 判重跳过。
+// 此前它们也计入「重分析文档数」:库超过 4096 篇时每次 open 都在 open 内回存整份
+// checkpoint(bm25 flush + 段合并到收敛 + 写盘),开库白多一截(5 万篇约 +30%)。
+// vector_dim = 1 同下游 strake。(vector_dim = 0 时实测重开的组件水位取到 0、每次全量重放,是另一回事,不在本条范围。)
+TEST_F(CaskDocValueTest, CleanReopenSkipsPostRecoveryCheckpoint) {
+    namespace fs = std::filesystem;
+    auto opts = v31_opts(1);
+    constexpr int kDocs = 6000;  // > kReplayFloorMargin + 回存阈值
+    {
+        auto c = Cask::open(tmpdir_.string(), opts, &test_registry());
+        ASSERT_TRUE(c);
+        for (int i = 0; i < kDocs; ++i) {
+            bitcask::DocInput doc;
+            std::string text = "cherry grape n" + std::to_string(i);
+            doc.text = sv_bytes(text);
+            ASSERT_TRUE((*c)->put_doc(sv_bytes("cr_" + std::to_string(i)), doc,
+                                      static_cast<std::uint32_t>(2000 + i)));
+        }
+        (*c)->close();
+    }
+    const auto ckpt = tmpdir_ / "bm25.ckpt";
+    ASSERT_TRUE(fs::exists(ckpt));
+    const auto old = fs::file_time_type::clock::now() - std::chrono::hours(1);
+    fs::last_write_time(ckpt, old);
+
+    auto r = Cask::open(tmpdir_.string(), opts, &test_registry());
+    ASSERT_TRUE(r);
+    EXPECT_EQ(fs::last_write_time(ckpt), old) << "干净重开不应在 open 内回存 checkpoint";
+    auto hits = (*r)->search_text("cherry", 2 * kDocs);
+    ASSERT_TRUE(hits);
+    EXPECT_EQ(hits->hits.size(), static_cast<std::size_t>(kDocs));
+    (*r)->close();
+}
+
+// Q 的反面:ckpt 之后又写了超过阈值的文档(崩溃镜像)——它们在 ckpt 水位之上,仍要在
+// open 内回存。
+TEST_F(CaskDocValueTest, CrashTailAboveCheckpointStillResaves) {
+    namespace fs = std::filesystem;
+    auto opts = v31_opts(0);
+    auto c = Cask::open(tmpdir_.string(), opts, &test_registry());
+    ASSERT_TRUE(c);
+    auto put_n = [&](int from, int to) {
+        for (int i = from; i < to; ++i) {
+            bitcask::DocInput doc;
+            std::string text = "cherry grape n" + std::to_string(i);
+            doc.text = sv_bytes(text);
+            ASSERT_TRUE((*c)->put_doc(sv_bytes("ct_" + std::to_string(i)), doc,
+                                      static_cast<std::uint32_t>(2000 + i)));
+        }
+    };
+    put_n(0, 6000);
+    (*c)->flush_index();
+    ASSERT_TRUE((*c)->checkpoint());
+    put_n(6000, 7500);  // ckpt 水位之上 1500 篇 > 回存阈值 1000
+    (*c)->flush_index();
+    auto img = crash_image(tmpdir_, "tail");
+    (*c)->close();
+    const auto ckpt = img / "bm25.ckpt";
+    ASSERT_TRUE(fs::exists(ckpt));
+    const auto old = fs::file_time_type::clock::now() - std::chrono::hours(1);
+    fs::last_write_time(ckpt, old);
+    {
+        auto r = Cask::open(img.string(), opts, &test_registry());
+        ASSERT_TRUE(r);
+        EXPECT_NE(fs::last_write_time(ckpt), old) << "ckpt 之上的重分析量过阈值应在 open 内回存";
+        auto hits = (*r)->search_text("cherry", 10000);
+        ASSERT_TRUE(hits);
+        EXPECT_EQ(hits->hits.size(), 7500u);
+        (*r)->close();
+    }
+    std::error_code ec;
+    fs::remove_all(img, ec);
+}
+
 // S17-6①：manifest 损坏 → 全量 fold 兜底，全部文档仍可恢复。
 TEST_F(CaskDocValueTest, S17ManifestCorruptionFallsBackToFullFold) {
     namespace fs = std::filesystem;

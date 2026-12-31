@@ -1983,6 +1983,9 @@ public:
         // S45-5：重放起点——replay_floor_of(min(docmap/各插件覆盖水位))；任一
         // 组件未载入 = 0（全量重放）。fold 跳过 ord 低于它的记录（免重分析）。
         std::uint64_t replay_floor = 0;
+        // min(docmap/各插件覆盖水位) 本身(未减 kReplayFloorMargin);任一组件未载入 = 0。
+        // post-recovery 回存的阈值只数它之上的文档(见 replay_search_from_data ①)。
+        std::uint64_t replay_wm = 0;
     };
     [[nodiscard]] std::expected<RecoverySnapshots, CaskFault>
     load_recovery_snapshots();

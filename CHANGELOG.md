@@ -17,6 +17,43 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ## [Unreleased]
 
+> **版本语义**：建议 PATCH。C API 零增删改；`Cask` 的私有嵌套结构 `RecoverySnapshots` 尾部追加一格（只在 open 内部用，
+> `Cask` 类布局不变），盘上格式不变 ⇒ `SOVERSION` 保持 **15**。来源：strake 第十轮 Q 线（下游 CL-31 复测「15.4.4 开库后首查慢约
+> 10 ms」的调查；首查本身没有退化，见下「验证」，查出来的是开库路径）。
+
+### 修复
+
+- **干净关闭的检索库每次开库都在 open 内回存一整份 checkpoint**：恢复从 `replay_floor_of(min 组件水位)` 起重放，
+  水位之下多放 `kReplayFloorMargin`（4096）篇保险区——它们早在 checkpoint 里，全被 key + LSN 判重跳过——却也计入
+  「重分析文档数」。于是库里只要有 1000 篇以上（回存阈值；水位不足 4096 时保险区就是全库），每次 open 都达阈值，在 open
+  线程上做 post-recovery checkpoint：bm25 flush、段合并（S93 起合并到收敛）、写 bm25 / docmap / OKI 等成对文件并落盘。
+  现在只数各组件 checkpoint 水位**之上**的文档；保险区照旧重放，只是不再触发回存（回存也消不掉它，下一次 open 照样要放）。
+  崩溃后水位之上真有大量重分析时照旧回存。
+- 连带：S93 说的「开库时段集未收敛就投递一次合并，检索载入完成后在维护线程上做，不拖慢开库」此前并不成立——那次合并其实
+  先在上面的 post-recovery checkpoint 里、在 open 线程上同步做完了（15.4.3 写出的 174 段碎段库，15.4.4 开库 1.4 s，其中合并与
+  回存约 1.2 s）。现在开库只投递，合并在维护线程上做，结果随下一次 checkpoint / close 提交；合并做完、提交之前，被合并掉的已提交段文件
+  照旧留在盘上（与写入期合并相同）。
+
+### 验证
+
+- 新增 `CaskDocValueTest.CleanReopenSkipsPostRecoveryCheckpoint`（6000 篇干净关闭后重开，`bm25.ckpt` 不被改写；修前失败）与
+  `CaskDocValueTest.CrashTailAboveCheckpointStillResaves`（checkpoint 之上 1500 篇的崩溃镜像，重开照旧回存）。
+  `SegMergeTest.S93OpenConvergesLegacyFragments`（3000 篇碎段库）此前实际走的是 open 内回存那条同步路径，现在走投递路径，照旧通过。
+- 开库耗时（strake `libstrake-kv` 链本库，n-gram，5 万篇仿邮件摘要 / 带 120 词正文，各 8–10 轮中位；Linux 机器负载 6–15，
+  macOS 空闲）：
+
+  | | Linux x86_64 15.4.4 → 本修复 | macOS arm64 15.4.4 → 本修复 |
+  |---|---|---|
+  | 摘要库（11–13 段）开库 | 266 → **194 ms** | 112 → **91 ms** |
+  | 带正文库（11–12 段）开库 | 325 → **239 ms** | 142 → **119 ms** |
+  | 15.4.3 写出的碎段库（144–174 段）首次开库 | 1436 → **228 ms**（合并改到后台） | 862 → **101 ms** |
+
+  开库后第一次查询不变（合并在后台做时也没有变慢）。
+- 全量 `ctest`（Linux x86_64，RelWithDebInfo，LTO 关，系统 oneTBB / ICU）：总 1128，**1125 通过**，
+  `TbbRuntime.HostOnPrivateTbbIsRejected` 按设计跳过，两条 RSS 探针 disabled；新增两条与 `SegMergeTest.*` 各重复 10–20 次全过。
+- macOS arm64（AppleClang，Release，LTO 关，部署目标 14.0）：`bitcask_cask_docvalue_test` 117 / `bitcask_checkpoint_recovery_test`
+  13 / `bitcask_text_plugin_test` 27 全过；全量 `ctest` 未跑。
+
 ---
 
 ## [15.4.4] - 2026-12-31（S93：检索段数收敛 + 生成的惰性表移出源码树）
