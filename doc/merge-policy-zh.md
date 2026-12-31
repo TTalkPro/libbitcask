@@ -53,12 +53,24 @@ KV `merge()` 重写的是 data 文件，不重写段（merge 收尾的死 postin
 
 | 场合 | 判据 | 每次做多少 | 触发条件 |
 |------|------|-----------|---------|
-| checkpoint 静止点（`TextPlugin::maybe_merge_segments`：手动 / 自动 checkpoint、merge 收尾、close） | 单段 `live ≤ doc_count / 2`（写死）；否则同层段数 ≥ `merge_fan_in` 的同层收敛 | 至多一组（`merge_fan_in` 个） | 本库有写入使 bm25 脏（不写的库，flush 是空操作） |
+| 段合并收敛（`TextPlugin::maybe_merge_segments`，S93 起） | 单段 `live ≤ doc_count / 2`（写死）；否则**最低的满层**（层 = ⌊log<sub>`merge_fan_in`</sub>(doc_count)⌋，同层段数 ≥ `merge_fan_in`）取最老的 `merge_fan_in` 个；全死段直接摘除 | **循环到收敛**（没有死点组、每层 < `merge_fan_in` 段） | ① 写入期每次封口后（预算 / 64K 篇；经 `run_serialized` 投递，去重）；② 开库载入的段集未收敛时（检索载入完成后执行）；③ 每次 checkpoint / close 的 flush——**没有新写入也做**（S93 之前不写的库 flush 是空操作） |
 | `Cask::compact`（`TextPlugin::reclaim_segments`） | 段内死文档占比 ≥ `CompactOptions::segment_dead_ratio`（缺省 **0.2**，[0, 1] 可配；1 = 只摘全死段） | 全部够格段（每组 `merge_fan_in` 个，循环到没有） | 调用即做，不需要写入 |
 
 两处走同一条换入路径（登记输出段 → key 定位重指 → 摘除输入段），都在「本库暂停应用」的独占维护上下文里执行
-（checkpoint 的 flush 本身就在这里；compact 借 checkpoint 的同一个独占闭包），所以无并发写 / 删、无死位补拷窗口；
-查询并发安全（输入段由 pin 续命）。清单随该次 checkpoint 提交，被回收段的文件随之删除。
+（checkpoint 的 flush 本身就在这里；写入期 / 开库后的收敛经 `run_serialized` 投递到同一个维护通道；compact 借
+checkpoint 的同一个独占闭包），所以无并发写 / 删 / 封口、无死位补拷窗口；查询并发安全（输入段由 pin 续命）。
+清单随下一次 checkpoint 提交，被回收的已提交段的文件随之删除；**从未进过已提交清单的段**（上次 checkpoint 之后才
+封口 / 合并出来的）被合并掉时文件当场删（崩溃恢复不会找它；删不掉——Windows 上仍被在途查询映射——就照旧等提交）。
+崩溃 = 回退到上次提交的清单 + 重放，合并输出成孤儿文件被忽略。
+
+**段数收敛（S93）。** 层宽等于 `merge_fan_in` 倍：`merge_fan_in` 个同层段之和恰好落在上一层，所以收敛态每层少于
+`merge_fan_in` 段，段数 ≤ (`merge_fan_in` − 1) × 层数；封口段大小相近（≈ 预算 / 分片数）时收敛后的段数约等于
+「文档数 / 封口段大小」的 `merge_fan_in` 进制各位数字之和。每篇文档每升一层重写一次，写放大 ≈ 1 + 层数
+（封口段 → 最大段之间的层数，log<sub>8</sub>(文档数 / 封口段大小)）。S93 之前：只在 checkpoint 静止点、每次一组、
+2 倍一层——S92 的预算封口让只 `flush_index` 不 checkpoint 的写入方段数线性涨（下游 5 万篇 62 段），
+层又按 2 倍分，段大小稍有参差就散在相邻几层凑不满一组（`feedbacks/2026-12-30-segment-count-grows-without-checkpoint.md`）。
+收敛的代价落在维护线程上：合并期间本库应用暂停（写入排队、查询照常），单次合并的时长与输入文档数成正比。
+没有段大小上限——最高层满 `merge_fan_in` 个时照样合并（与 S93 之前相同）。
 逐段现状：`Cask::segment_stats()` / C `bitcask_segment_stats`（每段 `doc_count` / `live_docs` / 盘上字节）。
 
 ### 1.3 向量死节点回收：什么时候发生

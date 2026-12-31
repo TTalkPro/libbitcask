@@ -52,6 +52,7 @@ public:
         auto lc = SearchCheckpoint::read(manifest_path(dir));
         if (!lc) return set;  // 无清单 = 空段集（首次 open）
         set->next_seg_id_ = lc->watermark;
+        set->committed_below_id_ = set->next_seg_id_;  // S93:载入的段都算已提交
         bool decoded = false;
         for (const auto& s : lc->sections) {
             if (!s.crc_ok) return nullptr;
@@ -107,6 +108,7 @@ public:
             if (id + 1 > next) next = id + 1;
         }
         set->next_seg_id_ = next;
+        set->committed_below_id_ = set->next_seg_id_;  // S93:载入的段都算已提交
         if (stale_segments != nullptr) *stale_segments = stale;
         return set;
     }
@@ -179,23 +181,49 @@ public:
     // 内存态移除;段文件 unlink 延后到 commit **之后**(先清单后删文件——
     // 崩溃窗口只留孤儿段文件,open 忽略;原 drop 反序有「清单仍列已删文件
     // → open 整体拒收 → 退全量重建」窗口,顺带修正)。
+    //
+    // S93:从未进过任何已提交清单的段(seg_id ≥ committed_below_id_:上次 commit 之后才封口 /
+    // 合并出来的)没有清单引用它,崩溃恢复也不会去找它 ⇒ 文件当场删,不等 commit。写入期
+    // 封口后马上被合并掉的小段由此不在盘上堆到下一次 checkpoint(下游同步 5 万篇期间没有
+    // checkpoint,被合并掉的输入段会一直占盘)。删不掉(Windows 上仍被在途查询映射)就照旧
+    // 排进 pending_unlink_,commit 时再删。
     [[nodiscard]] bool drop_pending(std::uint64_t seg_id) {
-        std::unique_lock lk(list_mu_);  // 结构变更 vs 查询 snapshot
-        for (std::size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].seg_id != seg_id) continue;
-            pending_unlink_.push_back(entries_[i].filename);
-            pending_unlink_.push_back(entries_[i].filename + ".live");  // v2 sidecar(缺失无害)
-            entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
-            // 段对象由在途查询的 shared_ptr 引用续命(pin),此处只摘列表。
-            segments_.erase(segments_.begin() + static_cast<std::ptrdiff_t>(i));
-            return true;
+        std::vector<std::string> unlink_now;
+        bool found = false;
+        {
+            std::unique_lock lk(list_mu_);  // 结构变更 vs 查询 snapshot
+            found = drop_locked(seg_id, unlink_now);
         }
-        return false;
+        unlink_or_defer(std::move(unlink_now));
+        return found;
+    }
+
+    // S93:merge 换入——登记输出段并摘除全部输入段,**同一把锁内**完成。分两步(先
+    // add_prebuilt_pending、再逐个 drop_pending)时,两步之间拿到的查询快照里输入段与输出段
+    // 并存:同一批文档出现两份,N / df 翻倍、分数整体偏低,翻页结果前后不一致(S93 起合并在
+    // 写入期随时发生,下游分页查询撞得上;此前只在 checkpoint 时做,窗口难撞)。
+    // 返回实际摘除的输入段数(不在集内的 id 忽略)。
+    std::size_t replace_pending(std::shared_ptr<SealedSegment> merged, std::string fname,
+                                std::uint64_t seg_id, std::uint64_t hi_lsn,
+                                std::span<const std::uint64_t> input_ids) {
+        std::vector<std::string> unlink_now;
+        std::size_t dropped = 0;
+        {
+            std::unique_lock lk(list_mu_);
+            entries_.push_back(Entry{std::move(fname), seg_id, hi_lsn, merged->doc_count()});
+            segments_.push_back(std::move(merged));
+            for (auto id : input_ids) {
+                if (drop_locked(id, unlink_now)) ++dropped;
+            }
+        }
+        unlink_or_defer(std::move(unlink_now));
+        return dropped;
     }
 
     // 提交清单(segments.manifest,过渡期)+ 清理已 drop 的段文件。
     [[nodiscard]] bool commit() {
         if (!commit_manifest()) return false;
+        committed_below_id_ = next_seg_id_;  // S93:此前分配的号都可能已被清单引用
         for (const auto& f : pending_unlink_) {
             std::error_code ec;
             std::filesystem::remove(bitcask::detail::from_utf8(join(dir_, f)), ec);
@@ -330,6 +358,7 @@ public:
         std::uint64_t nid = 0;
         for (const auto& e : set->entries_) nid = std::max(nid, e.seg_id + 1);
         set->next_seg_id_ = nid;
+        set->committed_below_id_ = set->next_seg_id_;  // S93:载入的段都算已提交
         return set;
     }
 
@@ -357,6 +386,32 @@ public:
     }
 
 private:
+    // 持 list_mu_(unique)。摘除 seg_id;要当场删的文件(从未提交的段,见 drop_pending)追加到
+    // unlink_now,其余排进 pending_unlink_ 等 commit。不在集内 ⇒ false。
+    bool drop_locked(std::uint64_t seg_id, std::vector<std::string>& unlink_now) {
+        std::size_t i = 0;
+        while (i < entries_.size() && entries_[i].seg_id != seg_id) ++i;
+        if (i == entries_.size()) return false;
+        const bool never_committed = !dir_.empty() && seg_id >= committed_below_id_;
+        auto& sink = never_committed ? unlink_now : pending_unlink_;
+        sink.push_back(entries_[i].filename);
+        sink.push_back(entries_[i].filename + ".live");  // v2 sidecar(缺失无害)
+        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+        // 段对象由在途查询的 shared_ptr 引用续命(pin),此处只摘列表。
+        segments_.erase(segments_.begin() + static_cast<std::ptrdiff_t>(i));
+        return true;
+    }
+    // 锁外删文件(不持 list_mu_ 做 I/O);删不掉的排回 pending_unlink_。
+    void unlink_or_defer(std::vector<std::string> files) {
+        for (auto& f : files) {
+            std::error_code ec;
+            if (!std::filesystem::remove(bitcask::detail::from_utf8(join(dir_, f)), ec) && ec) {
+                std::unique_lock lk(list_mu_);
+                pending_unlink_.push_back(std::move(f));
+            }
+        }
+    }
+
     static constexpr std::uint32_t kManifestMagic = 0x464D4753;  // 'SGMF'
     static constexpr std::uint32_t kManifestVersion = 1;
 
@@ -464,6 +519,9 @@ private:
     std::vector<Entry> entries_;                              // 与 segments_ 平行
     std::vector<std::shared_ptr<SealedSegment>> segments_;
     std::vector<std::string> pending_unlink_;  // drop_pending → commit 后删
+    // S93:seg_id < 它的段可能被已提交清单(segments.manifest / bm25.ckpt 及其 .prev)引用;
+    // ≥ 它的段是上次 commit 之后才分配的,drop 时可立即删文件(见 drop_pending)。
+    std::uint64_t committed_below_id_ = 0;
 };
 
 }  // namespace bitcask::search

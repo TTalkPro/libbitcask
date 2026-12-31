@@ -3,7 +3,9 @@
 // （经 shim）与 Cask 集成测试承担。
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <filesystem>
+#include <map>
 #include <string>
 
 #include "bitcask/index.hpp"
@@ -1568,5 +1570,204 @@ TEST(TextPlugin, S40RekeyAcrossSealMergeNoDangling) {
     EXPECT_EQ(count(b, "roundtwo"), kKeys / 2);
     b.on_delete(s40_key(1), ord + 1, 2 * kKeys + 1);
     EXPECT_EQ(count(b, "roundtwo"), kKeys / 2 - 1);
+    fs::remove_all(dir);
+}
+
+// ===========================================================================
+// S93:段数收敛(下游 Astrolabe CL-31:15.4.3 预算封口后 5 万篇 62 段、只增不减)。
+// 无宿主(standalone)时写入期不投递合并,收敛全在 flush——这里验 flush 一次就收敛到
+// 「每层 < fan_in 段」(层 = floor(log_fan_in(doc_count))),以及不写的库 flush 也会收敛。
+// ===========================================================================
+namespace {
+
+unsigned s93_tier(std::size_t docs, std::size_t fan_in) {
+    unsigned t = 0;
+    for (; docs >= fan_in; docs /= fan_in) ++t;
+    return t;
+}
+
+// 每层段数 < fan_in ⇒ 返回空串;否则返回违例描述。
+std::string s93_unconverged(const search::SegmentSet& set, std::size_t fan_in) {
+    std::map<unsigned, std::size_t> tiers;
+    for (const auto& seg : set.snapshot()) {
+        if (seg->doc_count() > 0) ++tiers[s93_tier(seg->doc_count(), fan_in)];
+    }
+    std::string bad;
+    for (const auto& [t, n] : tiers) {
+        if (n >= fan_in) bad += "tier " + std::to_string(t) + " has " + std::to_string(n) + "; ";
+    }
+    return bad;
+}
+
+std::size_t s93_seg_files(const fs::path& dir) {
+    std::size_t n = 0;
+    for (const auto& e : fs::directory_iterator(dir / "bm25_segments")) {
+        const auto name = e.path().filename().string();
+        if (name.starts_with("seg-") && name.ends_with(".seg")) ++n;
+    }
+    return n;
+}
+
+void s93_write(text::TextPlugin& p, index::Index& idx, std::uint64_t from, std::uint64_t to) {
+    for (std::uint64_t ord = from; ord < to; ++ord) {
+        const std::string key = "k" + std::to_string(ord);
+        host_put_row(idx, key, ord);
+        p.apply_text(key, ord, "converge corpus payload filler word" + std::to_string(ord));
+    }
+}
+
+}  // namespace
+
+// 预算碎段:旧实现每次 flush 只合一组(且 2 倍一层),一次 flush 后仍有满层;S93 一次收敛。
+TEST(TextPlugin, S93FlushConvergesInOnePass) {
+    const fs::path dir = fs::temp_directory_path() / "bitcask_tp_s93_one_pass";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string dir_s = dir.string();  // OpenContext::dir 是 view
+    index::Index idx;
+    auto cfg = make_cfg();
+    cfg.seal_ram_budget_bytes = 2048;  // 每段几篇
+    cfg.merge_fan_in = 4;
+    text::TextPlugin a(cfg, idx, idx, idx);
+    plugin::OpenContext ctx;
+    ctx.dir = dir_s;
+    ASSERT_EQ(a.open(ctx), plugin::PluginStatus::kOk);
+
+    constexpr std::uint64_t kDocs = 2000;
+    s93_write(a, idx, 0, kDocs);
+    const auto before = a.segment_set()->segment_count();
+    ASSERT_GE(before, 64u) << "预算封口应产生大量碎段(无宿主:写入期不合并)";
+
+    plugin::FlushRequest req;
+    req.watermark = kDocs;
+    ASSERT_EQ(a.flush(req).status, plugin::PluginStatus::kOk);
+    EXPECT_EQ(s93_unconverged(*a.segment_set(), cfg.merge_fan_in), "");
+    // 段数上界:(fan_in − 1) × 层数,层数 ≤ log4(2000) + 1 = 6。
+    EXPECT_LE(a.segment_set()->segment_count(), 3u * 6u) << "before=" << before;
+    // 被合并掉的段文件随本次提交删除:盘上段文件数 = 段数。
+    EXPECT_EQ(s93_seg_files(dir), a.segment_set()->segment_count());
+    auto r = a.search_text("converge", kDocs + 5);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(r->size(), kDocs);
+    fs::remove_all(dir);
+}
+
+// 没有新写入(dirty 为假)的库:flush 仍要收敛并提交——15.4.3 留下的碎段库开着反复
+// checkpoint 原先是空操作,段数永远降不下来。
+TEST(TextPlugin, S93IdleFlushConvergesLegacyFragments) {
+    const fs::path dir = fs::temp_directory_path() / "bitcask_tp_s93_idle";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string dir_s = dir.string();  // OpenContext::dir 是 view
+    constexpr std::uint64_t kDocs = 600;
+    auto cfg = make_cfg();
+    cfg.seal_ram_budget_bytes = 2048;
+    text::TextPlugin::ChainState st;
+    std::size_t fragments = 0;
+    {
+        index::Index idx;
+        auto legacy = cfg;
+        legacy.merge_fan_in = 0;  // 造一个「不合并」留下的碎段库
+        text::TextPlugin a(legacy, idx, idx, idx);
+        plugin::OpenContext ctx;
+        ctx.dir = dir_s;
+        ASSERT_EQ(a.open(ctx), plugin::PluginStatus::kOk);
+        s93_write(a, idx, 0, kDocs);
+        plugin::FlushRequest req;
+        req.watermark = kDocs;
+        ASSERT_EQ(a.flush(req).status, plugin::PluginStatus::kOk);
+        fragments = a.segment_set()->segment_count();
+        st = a.chain_state();
+    }
+    ASSERT_GE(fragments, 32u);
+
+    cfg.merge_fan_in = 4;
+    auto reopen = [&](text::TextPlugin& p, index::Index& idx) {
+        for (std::uint64_t ord = 0; ord < kDocs; ++ord) {
+            host_put_row(idx, "k" + std::to_string(ord), ord);
+        }
+        plugin::OpenContext c2;
+        c2.dir = dir_s;
+        c2.committed_base_watermark = st.base_gen;
+        c2.committed_chain_watermark = st.chain_wm;
+        c2.committed_chain_seq = st.next_seq - 1;
+        return p.open(c2);
+    };
+    {
+        index::Index idx;
+        text::TextPlugin b(cfg, idx, idx, idx);
+        ASSERT_EQ(reopen(b, idx), plugin::PluginStatus::kOk);
+        ASSERT_EQ(b.segment_set()->segment_count(), fragments);
+        ASSERT_FALSE(b.dirty());
+        plugin::FlushRequest req;
+        req.watermark = st.chain_wm;
+        ASSERT_EQ(b.flush(req).status, plugin::PluginStatus::kOk);
+        EXPECT_EQ(s93_unconverged(*b.segment_set(), cfg.merge_fan_in), "");
+        EXPECT_LT(b.segment_set()->segment_count(), fragments);
+        st = b.chain_state();
+    }
+    // 收敛结果已提交:再开就是收敛后的段集,文档一篇不少。
+    index::Index idx;
+    text::TextPlugin c(cfg, idx, idx, idx);
+    ASSERT_EQ(reopen(c, idx), plugin::PluginStatus::kOk);
+    EXPECT_EQ(s93_unconverged(*c.segment_set(), cfg.merge_fan_in), "");
+    EXPECT_EQ(s93_seg_files(dir), c.segment_set()->segment_count());
+    auto r = c.search_text("converge", kDocs + 5);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(r->size(), kDocs);
+    fs::remove_all(dir);
+}
+
+// 合并换入与查询并发:查询快照里不能同时出现输入段与输出段(否则同一批文档算两份,
+// N / df 翻倍、分数整体偏低、结果重复)。S93 之前换入分两步(先登记输出、再逐个摘输入),
+// 只在 checkpoint 时做,窗口难撞;S93 起写入期随时合并,改为一把锁内原子换。
+TEST(TextPlugin, S93MergeSwapIsAtomicForQueries) {
+    const fs::path dir = fs::temp_directory_path() / "bitcask_tp_s93_swap";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string dir_s = dir.string();
+    index::Index idx;
+    auto cfg = make_cfg();
+    cfg.seal_ram_budget_bytes = 2048;
+    cfg.merge_fan_in = 2;  // 合并组最多、换入窗口最多
+    text::TextPlugin a(cfg, idx, idx, idx);
+    plugin::OpenContext ctx;
+    ctx.dir = dir_s;
+    ASSERT_EQ(a.open(ctx), plugin::PluginStatus::kOk);
+    constexpr std::uint64_t kDocs = 3000;
+    for (std::uint64_t ord = 0; ord < kDocs; ++ord) {
+        const std::string key = "k" + std::to_string(ord);
+        host_put_row(idx, key, ord);
+        a.apply_text(key, ord, "swap");  // 全部同分:分数只随全局 N / df 变
+    }
+    // 先封掉 building:flush 里的封口有「先切空槽再登记」的微秒级不可见窗口(NRT 语义,
+    // 与本条无关),不让它混进来。
+    a.flush_building_now();
+    ASSERT_GE(a.segment_set()->segment_count(), 64u);
+    const auto base = a.search_text("swap", kDocs * 2);
+    ASSERT_TRUE(base.has_value());
+    ASSERT_EQ(base->size(), kDocs);
+    const double score = base->front().score;
+
+    std::atomic<bool> done{false};
+    std::atomic<std::size_t> bad{0};
+    std::atomic<std::size_t> queries{0};
+    std::thread reader([&] {
+        while (!done.load(std::memory_order_acquire)) {
+            auto r = a.search_text("swap", kDocs * 2);
+            queries.fetch_add(1, std::memory_order_relaxed);
+            if (!r.has_value() || r->size() != kDocs || r->front().score != score) {
+                bad.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    plugin::FlushRequest req;
+    req.watermark = kDocs;
+    const auto st = a.flush(req).status;  // 一次收敛 ≈ 数百组合并,与查询并发
+    done.store(true, std::memory_order_release);
+    reader.join();
+    ASSERT_EQ(st, plugin::PluginStatus::kOk);
+    EXPECT_EQ(bad.load(), 0u) << "queries=" << queries.load();
+    EXPECT_GT(queries.load(), 0u);
     fs::remove_all(dir);
 }

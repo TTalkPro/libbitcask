@@ -199,6 +199,12 @@ TEST_P(MetaFilterQueryTest, TiedScoresPrefixStableAndPageable) {
         ASSERT_TRUE(cask_->put_doc(sv_bytes(key), doc, 1000));
     }
     cask_->flush_index();
+    if (GetParam() != 0) {
+        // 同分序只在两次封口 / 段合并之间稳定(segment_query.hpp)。S93 起预算封口后的段合并在
+        // 维护线程上异步做,flush_index 不等它 ⇒ 先 checkpoint(排在已投递的合并之后执行,自己也
+        // 收敛到底),让下面的多次查询落在同一个段集上;收敛后仍是多段。
+        ASSERT_TRUE(cask_->checkpoint());
+    }
     for (const char* which : {"text", "phrase", "bool"}) {
         auto run = [&](std::size_t k, std::size_t off) {
             const std::string w = which;

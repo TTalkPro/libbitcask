@@ -5,14 +5,17 @@
 #include <bitcask/thread_pool.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #if defined(__GLIBC__)
@@ -819,4 +822,165 @@ TEST_F(SealBudgetTest, S92ZeroBudgetDisables) {
   for (const auto& s : *stats) sealed += s.doc_count;
   EXPECT_EQ(sealed, 3000u) << "checkpoint 照旧全量封口";
   (*c)->close();
+}
+
+// ---- S93:写入期段数收敛(下游 Astrolabe CL-31)----------------------------------------------
+// 15.4.3 起预算封口每 ~预算 / 分片数 就封一个小段,合并却只在 checkpoint 静止点、每次一组;
+// 只 flush_index 不 checkpoint 的写入方(下游同步 5 万篇)段数线性涨:62 段、目录 83 → 108 MB。
+// S93:封口后经独占维护闭包投递收敛(不等 checkpoint),层宽 = fan_in 倍,每层 < fan_in 段。
+// 判据(任何 checkpoint / close 之前):段集收敛、盘上段文件数 = 段数(被合并掉、从未提交过的
+// 段当场删)。合并在维护线程上异步做,flush_index 不等它 ⇒ 有界轮询。
+namespace {
+
+unsigned s93_tier(std::uint64_t docs, std::size_t fan_in) {
+  unsigned t = 0;
+  for (; docs >= fan_in; docs /= fan_in) ++t;
+  return t;
+}
+
+// 每层段数 < fan_in 时返回空串,否则返回违例描述。
+std::string s93_unconverged(const std::vector<bitcask::text::SegmentStat>& stats,
+                            std::size_t fan_in) {
+  std::map<unsigned, std::size_t> tiers;
+  for (const auto& s : stats) {
+    if (s.doc_count > 0) ++tiers[s93_tier(s.doc_count, fan_in)];
+  }
+  std::string bad;
+  for (const auto& [t, n] : tiers) {
+    if (n >= fan_in) bad += "tier " + std::to_string(t) + " has " + std::to_string(n) + "; ";
+  }
+  return bad;
+}
+
+std::size_t s93_seg_files(const std::filesystem::path& dir) {
+  std::size_t n = 0;
+  for (const auto& e : std::filesystem::directory_iterator(dir / "bm25_segments")) {
+    const auto name = e.path().filename().string();
+    if (name.starts_with("seg-") && name.ends_with(".seg")) ++n;
+  }
+  return n;
+}
+
+}  // namespace
+
+class SegMergeTest : public SealBudgetTest {
+ protected:
+  static constexpr std::size_t kFanIn = 8;  // SearchLayerConfig 缺省
+
+  static void write_docs(Cask& c, int from, int to) {
+    for (int i = from; i < to; ++i) {
+      const std::string text = s92_text(i);
+      bitcask::DocInput doc;
+      doc.text = sv_bytes(text);
+      ASSERT_TRUE(c.put_doc(sv_bytes(key_for(i)), doc, static_cast<std::uint32_t>(i)));
+    }
+    c.flush_index();
+  }
+
+  // 有界轮询到段集收敛(维护线程异步合并),返回最后一次的段统计。
+  static std::vector<bitcask::text::SegmentStat> wait_converged(Cask& c) {
+    std::vector<bitcask::text::SegmentStat> stats;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    for (;;) {
+      auto r = c.segment_stats();
+      EXPECT_TRUE(r);
+      if (!r) return stats;
+      stats = *r;
+      if (s93_unconverged(stats, kFanIn).empty() ||
+          std::chrono::steady_clock::now() > deadline) {
+        return stats;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+
+  static std::uint64_t total_docs(const std::vector<bitcask::text::SegmentStat>& stats) {
+    std::uint64_t n = 0;
+    for (const auto& s : stats) n += s.doc_count;
+    return n;
+  }
+};
+
+// 不 checkpoint、只 flush_index:写入期就收敛,段数有上界,合并掉的段文件不留在盘上。
+TEST_F(SegMergeTest, S93SegmentsConvergeWithoutCheckpoint) {
+  auto opts = whitespace_options();
+  opts.search_config->seal_ram_budget_bytes = 64u << 10;  // 每段几十篇:碎段制造机
+  auto c = Cask::open(tmpdir_.string(), opts, &test_registry());
+  ASSERT_TRUE(c) << c.error().detail;
+  constexpr int kDocs = 6000;
+  write_docs(**c, 0, kDocs);
+  const auto stats = wait_converged(**c);
+  EXPECT_EQ(s93_unconverged(stats, kFanIn), "") << "segments=" << stats.size();
+  // 上界 (fan_in − 1) × 层数;6000 篇 ⇒ 层 0..4(8^4 = 4096)。旧实现这里约 150 段。
+  EXPECT_LE(stats.size(), (kFanIn - 1) * 5);
+  EXPECT_GT(total_docs(stats), 0u) << "预算应已封出段";
+  EXPECT_EQ(s93_seg_files(tmpdir_), stats.size()) << "被合并掉的未提交段文件应当场删除";
+  auto r = (*c)->search_text("aa000017", 10);  // 合并换入的段照样可搜
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->hits.size(), 1u);
+  r = (*c)->search_text("aa005999", 10);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->hits.size(), 1u);
+  (*c)->close();
+
+  // 重开:合并结果随 close 的 checkpoint 提交,文档一篇不少。
+  auto c2 = Cask::open(tmpdir_.string(), opts, &test_registry());
+  ASSERT_TRUE(c2) << c2.error().detail;
+  const auto st2 = wait_converged(**c2);
+  EXPECT_EQ(s93_unconverged(st2, kFanIn), "");
+  EXPECT_EQ(total_docs(st2), static_cast<std::uint64_t>(kDocs));
+  for (int i : {0, 1234, kDocs - 1}) {
+    char w[16];
+    std::snprintf(w, sizeof(w), "aa%06d", i);
+    auto h = (*c2)->search_text(w, 10);
+    ASSERT_TRUE(h);
+    EXPECT_EQ(h->hits.size(), 1u) << w;
+  }
+  (*c2)->close();
+}
+
+// 15.4.3 留下的碎段库(这里用 merge_fan_in = 0 造):重开后不写入也自行收敛,close 提交。
+TEST_F(SegMergeTest, S93OpenConvergesLegacyFragments) {
+  auto opts = whitespace_options();
+  opts.search_config->seal_ram_budget_bytes = 64u << 10;
+  constexpr int kDocs = 3000;
+  std::size_t fragments = 0;
+  {
+    auto legacy = opts;
+    legacy.search_config->merge_fan_in = 0;
+    auto c = Cask::open(tmpdir_.string(), legacy, &test_registry());
+    ASSERT_TRUE(c) << c.error().detail;
+    write_docs(**c, 0, kDocs);
+    (*c)->close();
+  }
+  {
+    auto legacy = opts;
+    legacy.search_config->merge_fan_in = 0;
+    auto c = Cask::open(tmpdir_.string(), legacy, &test_registry());
+    ASSERT_TRUE(c) << c.error().detail;
+    auto st = (*c)->segment_stats();
+    ASSERT_TRUE(st);
+    fragments = st->size();
+    (*c)->close();
+  }
+  ASSERT_GE(fragments, 2 * kFanIn) << "要先有一个未收敛的碎段库";
+
+  auto c = Cask::open(tmpdir_.string(), opts, &test_registry());
+  ASSERT_TRUE(c) << c.error().detail;
+  const auto stats = wait_converged(**c);
+  EXPECT_EQ(s93_unconverged(stats, kFanIn), "") << "fragments=" << fragments;
+  EXPECT_LT(stats.size(), fragments);
+  EXPECT_EQ(total_docs(stats), static_cast<std::uint64_t>(kDocs));
+  (*c)->close();
+
+  auto c2 = Cask::open(tmpdir_.string(), opts, &test_registry());
+  ASSERT_TRUE(c2) << c2.error().detail;
+  auto st2 = (*c2)->segment_stats();
+  ASSERT_TRUE(st2);
+  EXPECT_EQ(st2->size(), stats.size()) << "收敛结果应随 close 提交";
+  EXPECT_EQ(s93_seg_files(tmpdir_), st2->size()) << "被合并掉的已提交段文件应随提交删除";
+  auto h = (*c2)->search_text("aa002999", 10);
+  ASSERT_TRUE(h);
+  EXPECT_EQ(h->hits.size(), 1u);
+  (*c2)->close();
 }

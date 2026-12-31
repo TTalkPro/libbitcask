@@ -406,9 +406,10 @@ TEST(NfkcInert, TableOracleExhaustive) {
     //      bug（U+1100 U+1161 没合成 U+AC00）正是漏在这一条上，而旧断言对
     //      那张错表是绿的。
     //   ② 单向——只看表内成员，从不检查该被排除的码点是否真被排除。
-    // 于是一张**别的 ICU 版本生成的表**能安然通过。这不是假想：inert_table.hpp
-    // 是源码树内的共享生成物，system ICU 与 vendored ICU 版本可以不同，两棵
-    // 构建树会互相覆盖这份表（见 CMakeLists.txt 里 generate_inert_table 的注释）。
+    // 于是一张**别的 ICU 版本生成的表**能安然通过。这不是假想：15.4.3 及以前
+    // inert_table.hpp 是源码树内的共享生成物，system ICU 与 vendored ICU 版本
+    // 可以不同，两棵构建树会互相覆盖这份表。现在它生成在各自的构建树里（见
+    // CMakeLists.txt 里 generate_inert_table 的注释），这里仍是兜底。
     // 改成双向比对后，任何版本错配都在这里立刻变红。
     std::size_t inert_count = 0;
     for (char32_t cp = 0x80; cp <= 0xFFFF; ++cp) {
@@ -420,8 +421,9 @@ TEST(NfkcInert, TableOracleExhaustive) {
         const bool icu_says = icu_is_nfkc_cf_inert(cp);
         ASSERT_EQ(in_table, icu_says)
             << "cp=U+" << std::hex << static_cast<int>(cp) << std::dec
-            << "：表与当前 ICU 不一致——多半是 inert_table.hpp 由另一个 ICU "
-               "版本生成（源码树内共享），重新构建本树即可复现/修复";
+            << "：表与当前 ICU 不一致——多半是拿到了另一个 ICU 版本生成的 "
+               "inert_table.hpp（如源码树里旧版留下的那份、或 include 路径里"
+               "别处的同名头），删掉它并重新构建本树";
         if (in_table) ++inert_count;
     }
     EXPECT_GT(inert_count, 27000u);  // CJK 基本区+扩展 A+标点

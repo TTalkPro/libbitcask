@@ -614,10 +614,11 @@ private:
     [[nodiscard]] bool building_needs_seal(const search::SealedSegment& bld) const;
     // S45-7：flush_building 的组合并（若干分片 building 段 → 一个段文件）。
     bool merge_building_slots(const std::vector<BuildingSlot*>& group);
-    // S30-P3:checkpoint 静止点的段合并(策略见 text_plugin_config.hpp
-    // merge_fan_in)。契约:reducer 上下文 + builder 已排干(与
-    // flush_building 同点)——合并期间无并发写/删,查询经 pin 并发安全。
-    void maybe_merge_segments();
+    // S30-P3 / S93:段合并收敛(策略见 text_plugin_config.hpp merge_fan_in)——反复选组合并,
+    // 直到没有死点回收组、每层段数 < merge_fan_in(kMaxMergeRoundsPerPass 只防死循环)。返回合并组数。
+    // 契约:独占维护上下文(checkpoint 的 flush、run_serialized 闭包;无宿主的 standalone =
+    // 单线程)——合并期间无并发写/删/封口,查询经 pin 并发安全。
+    std::size_t maybe_merge_segments();
     // S88：把 inputs 合成一个新段并换入（maybe_merge_segments / reclaim_segments 共用）。
     // 失败 ⇒ 输入原样保留、返回 false。契约同 maybe_merge_segments。
     bool merge_segment_group(
@@ -653,6 +654,32 @@ private:
 
     // OpenContext::read_only：不封段（封段要写文件）。放在类尾，不挪动既有成员的偏移。
     bool read_only_ = false;
+
+    // ---- S93:段数收敛(类尾追加,不挪动既有成员的偏移)----
+    // 一次收敛至多做的合并组数——只防选组逻辑出错时死循环,不是时长预算:收敛欠下的活是确定的
+    // (每篇文档每升一层重写一次),写入期每次封口后就还,正常一次只有 0–层数 组;15.4.3 留下的
+    // 几十个碎段开库后一次还清(下游 5 万篇 62 段约 10 组)。
+    static constexpr std::size_t kMaxMergeRoundsPerPass = 1024;
+    // 段所在的层:floor(log_fan_in(doc_count))。fan_in 个同层段之和恰落在上一层,收敛后每层 < fan_in 段
+    // ⇒ 段数 ≤ (fan_in − 1) × 层数。
+    [[nodiscard]] static unsigned merge_tier(std::size_t doc_count, std::size_t fan_in) noexcept;
+    // 段的 (doc_count, live_doc_count),清单序。
+    struct SegCounts {
+        std::size_t docs = 0;
+        std::size_t live = 0;
+    };
+    // 段集视图(段对象指针 const / 非 const 皆可)→ SegCounts(只在 text_plugin.cpp 实例化)。
+    template <class Segs>
+    [[nodiscard]] static std::vector<SegCounts> seg_counts_of(const Segs& segs);
+    // 从 segs(清单序)里选下一组要合并的段下标;空 = 已收敛。① 死点回收优先;② 最低的满层。
+    [[nodiscard]] std::vector<std::size_t> pick_merge_group(std::span<const SegCounts> segs) const;
+    // 当前段集是否需要合并。任意线程可调(查段集快照,shared 锁)。
+    [[nodiscard]] bool segments_need_merge() const;
+    // 写入期封口 / 开库后:需要合并就经 run_serialized 投递一次收敛(去重;无宿主或只读 = 不投递,
+    // 留给 checkpoint 的 flush)。任意线程可调。
+    void schedule_segment_merge();
+    // 合并收敛请求在途(同 compact_pending_)。
+    std::atomic<bool> merge_pending_{false};
 };
 
 }  // namespace bitcask::text

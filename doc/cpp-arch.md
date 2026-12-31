@@ -154,7 +154,7 @@ c_api                       bitcask_shared
 | `int8_kernels.hpp`、`cpu_features.hpp`、`cpu_relax.hpp` | int8 距离内核；CPU 特性检测；自旋提示与预取 |
 | `atomic_shared_ptr.hpp`、`snapshot_cell.hpp`、`seq_gate.hpp` | 原子共享指针；不可变快照发布；序号校验读 |
 | `tbb_isolate.hpp`、`thread_local_buffer.hpp` | 并行任务隔离；线程局部缓冲 |
-| `icu_util.hpp`、`inert_table.hpp`、`stop_words.hpp` | ICU 接入；规范化免处理区间表（由工具生成）；默认停用词 |
+| `icu_util.hpp`、`inert_table.hpp`、`stop_words.hpp` | ICU 接入；规范化免处理区间表（构建期生成，在构建树 `generated/include/bitcask/detail/`，源码树里没有）；默认停用词 |
 
 ## 3. 源文件
 
@@ -235,7 +235,7 @@ c_api                       bitcask_shared
 | target | 用途 |
 |---|---|
 | `bitcask_migrate`、`migrate_le`、`vec_engine_migrate` | 离线迁移工具；第二个是保留的旧入口 |
-| `gen_inert_table`、`generate_inert_table` | 编译期生成 `detail/inert_table.hpp` |
+| `gen_inert_table`、`generate_inert_table` | 编译期生成 `detail/inert_table.hpp`（输出到 `<构建目录>/generated/include/`，经 `bitcask_text` / `bitcask_static` 的包含路径传给使用方；安装时装进 `include/bitcask/detail/`） |
 | `check` | 用 ctest 并行运行测试 |
 | `bitcask_bench`、`bitcask_oki_compaction_bench` | 基准测试，需 `BITCASK_BUILD_BENCHMARKS=ON` |
 | `bitcask_torture` | 压力与强杀测试，手工运行 |

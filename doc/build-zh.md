@@ -290,11 +290,11 @@ buildtool 完成，**需要 Python 3**，找不到会告警并回落全量数据
 - `bitcask_migrate` — 统一纪元迁移入口：`detect` / `be2le`（v1 大端 → 当前）/ `tstamp64`（u32 → u64，5.0 flag-day）/ `hintord`（hint 补 ord，5.1 flag-day）
 - `migrate_le` — v1 大端 → 当前纪元（旧入口，等价于 `bitcask_migrate be2le`）
 - `vec_engine_migrate` — HNSW / IVF-RaBitQ / DiskANN 离线引擎切换（S32-M4）
-- `gen_inert_table` — NFKC 惰性区间表代码生成器（构建期自动执行）
+- `gen_inert_table` — NFKC 惰性区间表代码生成器（构建期自动执行）。生成的 `bitcask/detail/inert_table.hpp` 写在**构建目录**的 `generated/include/` 下，不写源码树——每个构建目录一份、跟着它链接的 ICU 版本走；源码树可以只读（例如只读挂进容器构建）。旧版本（15.4.3 及以前）会在源码树 `include/bitcask/detail/` 留下一份，配置时发现就报错并给出删除命令，删掉即可
 
 ## 安装
 
 ```bash
-cmake --install build   # C++ 头文件、四个 C 头文件、libbitcask.{so,a}
+cmake --install build   # C++ 头文件（含构建期生成的 bitcask/detail/inert_table.hpp）、四个 C 头文件、libbitcask.{so,a}
 ```
 

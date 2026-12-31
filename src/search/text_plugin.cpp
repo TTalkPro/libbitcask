@@ -220,6 +220,7 @@ void TextPlugin::apply_text_in(BuildingSlot& slot, std::string_view key,
         }
         if (building_needs_seal(*bld)) {
             flush_building_slot(slot);  // S30-P2 / S92:RAM 预算就地封口
+            schedule_segment_merge();   // S93:封出的小段尽早合并,不等 checkpoint
         }
     } else {
         // 无在建段 / 无可索引词项(向量-only、全停用词):没有 LSN 守卫可查,原文照进 LRU。
@@ -409,6 +410,7 @@ void TextPlugin::apply_job_impl_in(BuildingSlot& slot, const ReduceJob& job,
             }
             if (building_needs_seal(*bld)) {
                 flush_building_slot(slot);  // S30-P2 / S92:RAM 预算就地封口
+                schedule_segment_merge();   // S93:封出的小段尽早合并,不等 checkpoint
             }
         }
     } else {
@@ -557,6 +559,7 @@ void TextPlugin::rebuild_index(
         doc_texts_.put(ord, text);
         if (bld->doc_count() >= kBuildingFlushDocThreshold) {
             flush_building();
+            schedule_segment_merge();  // S93
         }
     });
 
@@ -1794,53 +1797,124 @@ bool TextPlugin::init_segment_set(std::string_view dir, bool loaded) {
 
 
 
-// S30-P3:checkpoint 静止点的 tiered 段合并。策略(每 flush 至多一组,摊销):
+// S30-P3 / S93:段合并收敛。选组(pick_merge_group):
 // ① 死点回收:live ≤ 1/2 doc_count 的段(mmap 段不可原地压实,merge 是
 //    唯一物理回收路径;单段自合并也值得);
-// ② 同层收敛:tier = bit_width(doc_count) 同层段数 ≥ merge_fan_in →
-//    该层最老 fan_in 个(entries 序 = 年龄序)。
-// 换入协议:静止点无并发写/删(flush 契约)→ 无死位补拷窗口;查询并发
-// 安全(输入段在 drop_pending 前持续可查,之后由 pin 续命;清单提交随
-// 本次 ckpt 的 save_component_base,崩溃 = 回退合并前状态,输出文件成
-// 孤儿被忽略)。key 定位批量重指 O(输出文档),与合并本身同量级。
-void TextPlugin::maybe_merge_segments() {
-    if (!segment_set_ || config_.merge_fan_in == 0) return;
-    const auto segs = segment_set_->segments_view();      // reducer 静止点安全
-    const auto entries = segment_set_->entries_view();
+// ② 同层收敛:层 = floor(log_fan_in(doc_count)),取**最低**的满层(段数 ≥ fan_in)
+//    里最老的 fan_in 个(entries 序 = 年龄序)。
+// S93 之前每次 flush 只合一组、层按 bit_width(2 倍一层)分,且只在 checkpoint 静止点做:
+// S92 的预算封口每 ~预算/分片数 就封一个小段,而自动 checkpoint 要 65536 篇,于是写入期
+// 段数线性涨(下游 5 万篇 62 段),每次 checkpoint 只减 fan_in − 1 个;2 倍一层又让段大小
+// 稍有参差就散在相邻几层、凑不满 fan_in。现在:① 每次调用循环到收敛(有界);② 层宽 =
+// fan_in 倍——fan_in 个同层段之和恰好落在上一层,收敛后每层 < fan_in 段,段数上界
+// (fan_in − 1) × 层数;③ 写入期封口后经 run_serialized 投递收敛(schedule_segment_merge),
+// 不再等 checkpoint。
+// 换入协议:独占维护上下文无并发写/删/封口 → 无死位补拷窗口;查询并发安全(输入段在
+// drop_pending 前持续可查,之后由 pin 续命)。清单提交随下一次 checkpoint 的
+// save_component_base,崩溃 = 回退到上次提交的清单(输入段文件只在提交后删;从未进过清单的
+// 输入段 drop 时即删,见 SegmentSet::drop_pending),输出文件成孤儿被忽略。key 定位批量重指
+// O(输出文档),与合并本身同量级。
+unsigned TextPlugin::merge_tier(std::size_t doc_count, std::size_t fan_in) noexcept {
+    unsigned t = 0;
+    if (fan_in < 2) return t;
+    for (; doc_count >= fan_in; doc_count /= fan_in) ++t;
+    return t;
+}
 
+std::vector<std::size_t> TextPlugin::pick_merge_group(std::span<const SegCounts> segs) const {
+    const std::size_t fan_in = config_.merge_fan_in;
     std::vector<std::size_t> pick;
+    if (fan_in == 0) return pick;
     // ① 死点回收优先。
-    for (std::size_t i = 0; i < segs.size(); ++i) {
-        const auto dc = segs[i]->doc_count();
-        if (dc > 0 && segs[i]->live_doc_count() * 2 <= dc) pick.push_back(i);
-        if (pick.size() >= config_.merge_fan_in) break;
+    for (std::size_t i = 0; i < segs.size() && pick.size() < fan_in; ++i) {
+        const auto dc = segs[i].docs;
+        if (dc > 0 && segs[i].live * 2 <= dc) pick.push_back(i);
     }
-    // ② 同层收敛(仅当无死点回收组)。
-    if (pick.empty()) {
-        std::unordered_map<unsigned, std::vector<std::size_t>> tiers;
-        for (std::size_t i = 0; i < segs.size(); ++i) {
-            const auto dc = segs[i]->doc_count();
-            if (dc == 0) continue;
-            tiers[static_cast<unsigned>(std::bit_width(dc))].push_back(i);
+    // fan_in = 1 只做死点回收(同层「合并」一个段不减段数,循环不会收敛)。
+    if (!pick.empty() || fan_in < 2) return pick;
+    // ② 同层收敛:最低的满层(小段合并便宜,且合出的段可能凑满上一层)。
+    std::map<unsigned, std::vector<std::size_t>> tiers;
+    for (std::size_t i = 0; i < segs.size(); ++i) {
+        if (segs[i].docs == 0) continue;
+        tiers[merge_tier(segs[i].docs, fan_in)].push_back(i);
+    }
+    for (auto& [t, v] : tiers) {
+        if (v.size() >= fan_in) {
+            v.resize(fan_in);  // 最老 fan_in 个(entries 序)
+            return std::move(v);
         }
-        for (auto& [t, v] : tiers) {
-            if (v.size() >= config_.merge_fan_in) {
-                v.resize(config_.merge_fan_in);  // 最老 fan_in 个(entries 序)
-                pick = std::move(v);
-                break;
+    }
+    return pick;
+}
+
+template <class Segs>
+std::vector<TextPlugin::SegCounts> TextPlugin::seg_counts_of(const Segs& segs) {
+    std::vector<SegCounts> out;
+    out.reserve(segs.size());
+    for (const auto& s : segs) out.push_back({s->doc_count(), s->live_doc_count()});
+    return out;
+}
+
+bool TextPlugin::segments_need_merge() const {
+    if (!segment_set_ || config_.merge_fan_in == 0) return false;
+    // snapshot = shared 锁下拷贝:与分片线程封口(add_pending)并发安全。
+    return !pick_merge_group(seg_counts_of(segment_set_->snapshot())).empty();
+}
+
+void TextPlugin::schedule_segment_merge() {
+    if (read_only_ || !host_ || !segment_set_ || config_.merge_fan_in == 0) return;
+    if (merge_pending_.load(std::memory_order_acquire)) return;  // 常态早退,免得每次封口都拷快照
+    if (!segments_need_merge()) return;
+    if (merge_pending_.exchange(true, std::memory_order_acq_rel)) return;
+    // 独占维护上下文:本库应用暂停(无并发写/删/封口),满足 maybe_merge_segments 的契约。
+    // 清单不在这里提交(不碰 checkpoint 水位);seg_dirty_ 置位,随下一次 checkpoint / close 提交。
+    host_->run_serialized([this] {
+        // 合并抛出(bad_alloc 等,宿主吞掉记错)也要清在途位,否则本句柄此后再不投递。
+        struct ClearPending {
+            std::atomic<bool>& flag;
+            ~ClearPending() { flag.store(false, std::memory_order_release); }
+        } clear{merge_pending_};
+        (void)maybe_merge_segments();
+    });
+}
+
+std::size_t TextPlugin::maybe_merge_segments() {
+    if (!segment_set_ || config_.merge_fan_in == 0 || read_only_) return 0;
+    // 全死段直接摘除(同 compact / reclaim_segments ①):不值得重写,合出来也是空段。
+    {
+        std::vector<std::uint64_t> dead_ids;
+        const auto segs = segment_set_->segments_view();
+        const auto entries = segment_set_->entries_view();
+        for (std::size_t i = 0; i < segs.size(); ++i) {
+            if (segs[i]->doc_count() > 0 && segs[i]->live_doc_count() == 0) {
+                dead_ids.push_back(entries[i].seg_id);
             }
         }
+        for (auto id : dead_ids) (void)segment_set_->drop_pending(id);
+        if (!dead_ids.empty()) {
+            seg_dirty_.store(true, std::memory_order_relaxed);
+            cache_.invalidate();  // 同 merge_segment_group:段集统计变了
+        }
     }
-    if (pick.empty()) return;
-
-    std::vector<std::shared_ptr<const search::SealedSegment>> inputs;
-    std::vector<std::uint64_t> input_ids;
-    inputs.reserve(pick.size());
-    for (auto i : pick) {
-        inputs.push_back(segs[i]);
-        input_ids.push_back(entries[i].seg_id);
+    std::size_t rounds = 0;
+    while (rounds < kMaxMergeRoundsPerPass) {
+        const auto segs = segment_set_->segments_view();  // 独占上下文安全
+        const auto entries = segment_set_->entries_view();
+        const auto pick = pick_merge_group(seg_counts_of(segs));
+        if (pick.empty()) break;
+        std::vector<std::shared_ptr<const search::SealedSegment>> inputs;
+        std::vector<std::uint64_t> input_ids;
+        inputs.reserve(pick.size());
+        input_ids.reserve(pick.size());
+        for (auto i : pick) {
+            inputs.push_back(segs[i]);
+            input_ids.push_back(entries[i].seg_id);
+        }
+        // 失败即停:输入原样保留,下一次封口 / checkpoint 再试(不在同一处反复撞盘错)。
+        if (!merge_segment_group(inputs, input_ids)) break;
+        ++rounds;
     }
-    (void)merge_segment_group(inputs, input_ids);
+    return rounds;
 }
 
 // S88:段组合并 + 换入(原 maybe_merge_segments 尾部原样提出,reclaim_segments 共用)。
@@ -1863,8 +1937,9 @@ bool TextPlugin::merge_segment_group(
         return false;
     }
 
-    // 换入:登记输出 → key 定位重指 → 摘除输入。
-    segment_set_->add_prebuilt_pending(merged, fname, new_id, mr.out_hi_lsn);
+    // 换入:key 定位重指 → 登记输出并摘除输入(S93:一把锁内原子换,查询快照里不会同时看到
+    // 输入与输出——见 SegmentSet::replace_pending)。重指先做:独占上下文无并发写/删,
+    // 读 key 定位的只有 explain,它经定位里的 shared_ptr 直接用段对象,不看段集。
     {
         std::unique_lock lk(key_loc_mu_);
         for (std::size_t si = 0; si < inputs.size(); ++si) {
@@ -1883,7 +1958,7 @@ bool TextPlugin::merge_segment_group(
             }
         }
     }
-    for (auto id : input_ids) (void)segment_set_->drop_pending(id);
+    (void)segment_set_->replace_pending(merged, fname, new_id, mr.out_hi_lsn, input_ids);
     seg_dirty_.store(true, std::memory_order_relaxed);
     // S81:统计重定基准(N / Σdl / df 变了,影响所有缓存条目的分;选择性失效碰不到)⇒ 整缓存失效。
     // 放在新视图可见之后:进行中的查询拿旧统计算出的结果因失效代号前进(S45-6)不会写回。
@@ -2011,6 +2086,9 @@ plugin::PluginStatus TextPlugin::open(const plugin::OpenContext& ctx) {
 
     // S45-4：每宿主分片一个 building 段（BuilderPool 退役，分片线程即 builder）。
     set_shards(ctx.shards);
+    // S93:载入的段集未收敛(15.4.3 及以前的预算碎段库)⇒ 投递一次收敛。开库期间宿主把
+    // run_serialized 暂存到检索载入完成后才执行(Cask::finish_search_load),不拖慢开库。
+    if (r.loaded) schedule_segment_merge();
     if (config_.builder_threads > 0 && host_) {
         host_->log(plugin::LogLevel::kWarn,
                    "text: builder_threads is ignored since S45-4 "
@@ -2114,7 +2192,9 @@ plugin::FlushResult TextPlugin::flush(const plugin::FlushRequest& req) {
     // S27-3 Slice B2b 步骤 1：同时封口 building_ 到段集（段集持久化源）。
     plugin::FlushResult res;
     // S45-4：flush 在宿主独占维护上下文执行（本库暂停应用）——无需排干。
-    if (!dirty() && !req.force_rebase) {
+    // S93:没有新写入但段集未收敛(15.4.3 及以前留下的碎段库、上次合并失败)也要合并并提交,
+    // 否则不写的库反复 checkpoint 永远收敛不了。
+    if (!dirty() && !req.force_rebase && !segments_need_merge()) {
         res.covered_ord = chain_.chain_wm;
     } else if ((flush_building(), maybe_merge_segments(),
                 save_component_base(dir_, req.watermark))) {

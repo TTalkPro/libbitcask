@@ -820,7 +820,8 @@ BITCASK_API bitcask_error_t bitcask_open_ex2(const char* dirname,
   - 缺省 16 MiB（`init` 填）。按旧头文件编译的调用方（`struct_size` 不覆盖这一格）同样取缺省。
   - `0` = 关闭：回到 S92 之前的行为——在建段只在攒满 65536 篇 / 自动 checkpoint / close 时封口，句柄打开期间
     写入的每篇文档的倒排一直留在堆上（`feedbacks/2026-12-30-building-segment-unbounded-ram.md`）。
-  - 预算越小段越碎：checkpoint 静止点的 tiered merge 负责收敛，查询要归并的段数随之变多。
+  - 预算越小封出的段越碎：S93 起每次封口后在维护线程上做 tiered merge 收敛（不等 checkpoint），收敛态段数
+    ≤ 7 × 层数（`merge_fan_in` = 8），代价是合并写放大（每升一层每篇重写一次）；见 `doc/merge-policy-zh.md` §1.2。
 - 与 `bitcask_merge_policy_t` 同一条纪律：不追加进 `bitcask_options_t`（改布局 ⇒ ABI 破坏）。
 
 ### 8.1d `bitcask_set_thread_limits`（6.6.0：进程级线程数上限）

@@ -17,6 +17,75 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ## [Unreleased]
 
+> **版本语义（建议）**：PATCH。C API 零增删改；C++ 侧 `TextPlugin` 只在类尾追加私有成员（同 15.4.2 / 15.4.3 先例），
+> `TextPlugin::maybe_merge_segments`（私有）返回值 `void` → `std::size_t`；`SegmentSet`（内部头）新增 `replace_pending`、
+> 类尾追加一个成员。盘上格式不变。
+> **缺省行为有变**：检索库写入期在维护线程上合并 BM25 段（不再只在 checkpoint 时），盘上段数与目录变小、写入多出合并写放大。
+> 基线 = 15.4.3。来源：`feedbacks/2026-12-30-segment-count-grows-without-checkpoint.md`。
+> **构建系统**：生成的 `inert_table.hpp` 移出源码树（库代码、C API、类布局与盘上格式不变）。
+> **升级须知**：旧版本在源码树留下的 `include/bitcask/detail/inert_table.hpp` 要删掉（配置时会报错并给出命令）。
+
+### 修复
+
+- **预算封口后 BM25 段数随写入一直涨**（S93）：15.4.3（S92）起在建段每「16 MiB / 分片数」就地封口成一个小段，
+  合并却只在 checkpoint 静止点做、每次只合一组；只 `flush_index`、不 checkpoint 的写入方（自动 checkpoint 要 65536 篇）
+  写入期间完全不合并——下游同步 5 万封邮件 62 段、search 目录 83 → 108 MB，有数据启动空闲多约 30 MB；
+  之后每次 checkpoint / 开关库只少 7 段，**不写的库 checkpoint 是空操作，永远收敛不了**。现在：
+  - 合并**循环到收敛**（每层 < `merge_fan_in` 段、没有死点回收组），不再每次一组；全死段直接摘除。
+  - 层宽改为 `merge_fan_in` 倍（层 = ⌊log<sub>fan_in</sub>(doc_count)⌋，原为 2 倍一层 `bit_width`）：`fan_in` 个同层段之和
+    恰落在上一层，收敛态段数 ≤ (`fan_in` − 1) × 层数；2 倍一层时段大小稍有参差就散在相邻几层，凑不满一组。
+    选组改为最低的满层优先（原为哈希表遍历序）。
+  - 时机：写入期每次封口后（经 `run_serialized` 投递到维护线程，去重）、开库载入的段集未收敛时（检索载入完成后执行，
+    不拖慢开库）、每次 checkpoint / close——**没有新写入也做**。合并结果随下一次 checkpoint 提交（与此前相同）。
+  - 从未进过已提交清单的段（上次 checkpoint 之后封口 / 合并出来的）被合并掉时**文件当场删**，不在盘上堆到下一次
+    checkpoint；删不掉（Windows 上仍被在途查询映射）就照旧等提交时删。
+  - 无宿主的 standalone `TextPlugin`（测试 / 旧 `SearchLayer` 路径）写入期不投递，收敛全在 flush。
+  - 同一负载（strake `tests/kv/seg-merge-repro.lisp`：n-gram，正文 120 词，每 500 篇 `flush_index`，4 分片，本机 Fedora x86_64）：
+
+    | | 15.4.3 | S93 |
+    |---|---|---|
+    | 5 万篇写完（无 checkpoint）段数 / bm25 目录 / 整库 | 68 / 79.4 MB / 132.3 MB | **5 / 55.5 MB / 108.4 MB** |
+    | close 后 → 重开 → 空闲 checkpoint → close 的段数 | 55 → 48 → 41 → 34 | **6 → 6 → 6 → 6** |
+    | 重开后 RssAnon / glibc 已用 | 58.1 / 22.1 MB | **53.3 / 19.9 MB** |
+    | 5 万篇写入墙钟（含每 500 篇 `flush_index`） | 1.9 s | 2.4 s |
+    | 累计写出（wchar，含 KV 数据 53 MB） | 132 MB | 237 MB |
+    | 显式 checkpoint / 空闲 checkpoint | 92 / 37 ms | 65 / 8 ms |
+    | 20 万篇写完段数 / bm25 目录 / 写入墙钟 / 累计写出 | 256 / 318.6 MB / 8.5 s / 571 MB | **11 / 225.2 MB / 10.2 s / 986 MB** |
+
+    写放大：每篇文档每升一层重写一次（封口段约 800 篇时 5 万篇约 3 次），写入墙钟多 20–26%；合并在维护线程上做，
+    期间本库应用暂停（写入排队、查询照常），20 万篇以内单次最长约 0.25 s。
+- **段合并换入与查询并发时，查询可能把同一批文档算两份**（S93 发现，S30-P3 起就有）：换入原先分两步——先登记输出段、
+  再逐个摘输入段——两步之间拿到的查询快照里输入与输出并存，N / df 翻倍、分数整体偏低、结果可能重复。此前合并只在
+  checkpoint 时做，窗口极难撞上；S93 起写入期随时合并，改为 `SegmentSet::replace_pending` 一把锁内原子换。
+
+### 变更
+
+- 同分结果的次序（段序 + 段内 docid，`segment_query.hpp`）本来就只在两次封口 / 段合并之间稳定；S93 起合并在写入后的
+  维护线程上异步做、`flush_index` 不等它，写入刚停的一小段时间里连续分页查询仍可能遇到一次重排。要稳定的分页先
+  `checkpoint()`（排在已投递的合并之后执行，自己也收敛到底）。`MetaFilterQueryTest.TiedScoresPrefixStableAndPageable`
+  的多段参数据此在写完后先 checkpoint。
+- **生成的 `inert_table.hpp` 不再写进源码树**：`gen_inert_table` 的输出从 `include/bitcask/detail/` 挪到构建目录的
+  `generated/include/bitcask/detail/`（被 `add_subdirectory` 时落在下游给的子构建目录里），包含路径经 `bitcask_text`、
+  `bitcask_static` 的 `BUILD_INTERFACE` 传给使用方。构建不再写源码树，下游可以把本库源码只读挂进容器构建。
+  vendored ICU 的 Windows（MSVC）构建不在此列：ICU 本身只能在 `third_party/icu` 里就地构建。
+- 每个构建目录各有一份表，跟着本目录链接的 ICU 版本走；15.4.3 的「每次构建都重跑生成器」随之改回正常的增量规则
+  （生成器重链才重新生成），`generate_inert_table` 目标名保留。那条重跑规则防的是 system / vendored ICU 两棵构建树互相覆盖
+  源码树里的同一份表，共享不存在了，问题也就没有了。
+- **配置期检查旧残留**：源码树里还有旧版生成的 `include/bitcask/detail/inert_table.hpp` 时直接报错并给出删除命令——它与新位置同名，
+  包含路径次序对不上的 TU 会静默拿到它（可能是别的 ICU 版本的表）。不替用户删文件；`include/bitcask/detail/.gitignore`
+  那行保留，旧检出里没删的残留不会出现在 `git status` 里。
+- **安装**：`cmake --install` 改从构建目录装 `bitcask/detail/inert_table.hpp`（公开头 `text_utils.hpp` 要它）；
+  `install(DIRECTORY include/bitcask)` 排除源码树里同名的残留，不会装错版本。
+
+### 验证
+
+- 新增 `TextPlugin.S93FlushConvergesInOnePass` / `S93IdleFlushConvergesLegacyFragments` / `S93MergeSwapIsAtomicForQueries`、
+  `SegMergeTest.S93SegmentsConvergeWithoutCheckpoint` / `S93OpenConvergesLegacyFragments`。前四条在退回旧行为（每次一组、
+  不投递、不写不合并）时失败，换入那条在退回两步换入时失败（3 / 3 次）。
+- 全量 `ctest`（Linux x86_64，RelWithDebInfo，LTO 关，系统 oneTBB 2022.2 / ICU 77）：**1124 / 1124** 通过（总 1126：`LargeFile` /
+  `TbbRuntime.HostOnPrivateTbbIsRejected` 按设计跳过，两条 RSS 探针 disabled）。
+- macOS（Apple 芯片）全量 `ctest`：**1127 / 1127** 通过（S93）。
+
 ---
 
 ## [15.4.3] - 2026-12-30（S92：检索库在建段 RAM 预算缺省开启）

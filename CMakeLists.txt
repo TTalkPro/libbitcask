@@ -999,23 +999,50 @@ target_link_libraries(vec_engine_migrate
     PRIVATE bitcask_cask bitcask_io
             bitcask_warnings bitcask_sanitizers)
 
-set(INERT_TABLE_HPP
-    "${CMAKE_CURRENT_SOURCE_DIR}/include/bitcask/detail/inert_table.hpp")
-# **每次构建都重新生成**，而不是 add_custom_command(OUTPUT ...) 那种按时间戳
-# 判定的增量规则。
+# 生成物放**构建树**，不进源码树：每棵构建树各有一份，表跟着本树链接的 ICU 走。
+# 目录布局 generated/include/bitcask/detail/ 与源码树 include/ 同构，消费者照旧写
+# `#include "bitcask/detail/inert_table.hpp"`；BITCASK_GENERATED_INCLUDE_DIR 经
+# bitcask_text / bitcask_static 的 BUILD_INTERFACE 传给所有 include text_utils.hpp
+# 的目标，安装时从这里装进 include/bitcask/detail/（见下方 Install 规则）。
+# 被 add_subdirectory 时 CMAKE_CURRENT_BINARY_DIR 是下游给的那棵子构建目录，
+# 同样落在构建树里——源码树可以只读（下游把本库源码只读挂进容器编也成立）。
+set(BITCASK_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/include")
+set(INERT_TABLE_HPP "${BITCASK_GENERATED_INCLUDE_DIR}/bitcask/detail/inert_table.hpp")
+file(MAKE_DIRECTORY "${BITCASK_GENERATED_INCLUDE_DIR}/bitcask/detail")
+
+# 15.4.3 及以前把这份表生成在**源码树** include/bitcask/detail/ 下（已 gitignore）。
+# 旧检出里多半还留着一份：它与 include/ 同名同路径，凡是 include 路径里源码树
+# include/ 排在 generated/include 前面的 TU（下游自己加 -I 的情形无从保证次序）
+# 都会静默拿到它——那是**别的构建、可能是别的 ICU 版本**的表。不替用户删源码树
+# 里的文件，直接停下并给出删除命令；它是纯构建产物，删掉总是安全的。
+set(_bitcask_stale_inert "${CMAKE_CURRENT_SOURCE_DIR}/include/bitcask/detail/inert_table.hpp")
+if(EXISTS "${_bitcask_stale_inert}")
+    message(FATAL_ERROR
+        "libbitcask: 源码树里有旧版构建留下的生成头:\n"
+        "  ${_bitcask_stale_inert}\n"
+        "该表现在生成在构建树（${INERT_TABLE_HPP}），源码树里这份会遮住它、"
+        "让部分 TU 拿错 ICU 版本的表。它是构建产物（已 gitignore），请删除后重新配置:\n"
+        "  cmake -E rm -f \"${_bitcask_stale_inert}\"")
+endif()
+
+# 正常的增量规则：OUTPUT 只 DEPENDS 生成器可执行文件（DEPENDS 写目标名，CMake
+# 同时加目标级与文件级依赖）。ICU 换了（换 system / vendored 来源、升级系统库）
+# 生成器就会重链、比表新，于是重新生成。
 #
-# 为什么：表的内容取决于 gen_inert_table 链接的那个 ICU 的版本，而
-# inert_table.hpp 在**源码树**里、被所有构建树共享。ICU 现在有 system 与
-# vendored 两个来源，版本可以不同（实测 system 76.1 / vendored 78.3）。
-# 旧的 OUTPUT 规则只 DEPENDS 可执行文件：另一棵树刚写过这份表之后，本树的
-# exe 比表旧 → 命令被判为最新、直接跳过 → **本树拿着别人 ICU 版本的表编译
-# 自己的 TU**。实测复现过：vendored 78.3 生成表后，system 76.1 的树重建
-# bitcask_text 时沿用了 Unicode 17 的表。
+# 15.4.3 及以前是 add_custom_target(ALL) 每次构建都重跑，理由是那份表在**源码树**
+# 里被所有构建树共享：另一棵树（不同 ICU 版本，实测 system 76.1 / vendored 78.3）
+# 刚写过它，本树的 exe 比它旧，OUTPUT 规则就判为最新、沿用别人的表。表挪进各自的
+# 构建树后，共享不存在了，这个理由随之消失。
 #
-# 无条件重跑的代价由生成器自己消掉：它内容不变就不落盘（写 .tmp 后比对），
-# 所以 mtime 不动，下游 TU 不会每次构建都重编。
-# 兜底在 tests/analyzer_test.cpp 的 NfkcInert.TableOracleExhaustive——它把表
-# 与**当前链接的 ICU** 双向逐码点比对，版本错配即红。
+# 生成器「内容不变不落盘」的行为保留：生成器因无关改动重链（它链 bitcask_io）
+# 时，表的 mtime 不动，下游 TU 不重编（Ninja 对 custom command 开 restat；
+# Makefile / VS 下只是每次多跑一遍生成器，不重编）。
+# 兜底仍是 tests/analyzer_test.cpp 的 NfkcInert.TableOracleExhaustive——把表与
+# **当前链接的 ICU** 双向逐码点比对，版本错配即红。
+#
+# 多配置生成器（VS / Ninja Multi-Config）：输出路径不分配置。表只取决于 ICU 版本，
+# 与 Debug / Release 无关；命令里的生成器按当前配置解析（$<TARGET_FILE>），
+# Windows 下它与 ICU DLL 同在 bin/（见文件开头 CMAKE_RUNTIME_OUTPUT_DIRECTORY 段）。
 if(NOT WIN32 AND NOT "${BITCASK_SANITIZE}" STREQUAL "")
     # 生成器被插桩后会在构建期跑一次：关掉它退出时的泄漏检测——它是构建工具，
     # ICU 的静态缓存若被判泄漏不该打断构建（测试进程的检测不受影响；Windows 无 LSan）。
@@ -1023,13 +1050,16 @@ if(NOT WIN32 AND NOT "${BITCASK_SANITIZE}" STREQUAL "")
 else()
     set(_inert_gen_cmd gen_inert_table)
 endif()
-add_custom_target(generate_inert_table ALL
+add_custom_command(
+    OUTPUT "${INERT_TABLE_HPP}"
     COMMAND ${_inert_gen_cmd} "${INERT_TABLE_HPP}"
     DEPENDS gen_inert_table
-    BYPRODUCTS "${INERT_TABLE_HPP}"
     COMMENT "Generating NFKC inert range table"
     VERBATIM
 )
+# 目标名保留：bitcask_text / tests 的 add_dependencies 与 CI clang-tidy 那步
+# （--target generate_inert_table）都按名字引用它。
+add_custom_target(generate_inert_table ALL DEPENDS "${INERT_TABLE_HPP}")
 
 # ---------------------------------------------------------------------------
 # cppjieba — jieba 中文分词（header-only，依赖 limonp）。
@@ -1064,7 +1094,8 @@ add_library(bitcask_text STATIC
     src/text/jieba_analyzer.cpp
     src/text/text_encoding.cpp   # S38：ICU ucnv 编码转换（GB18030 等 → UTF-8）
 )
-target_include_directories(bitcask_text PUBLIC include)
+target_include_directories(bitcask_text PUBLIC include
+    "$<BUILD_INTERFACE:${BITCASK_GENERATED_INCLUDE_DIR}>")  # 生成的 detail/inert_table.hpp
 target_link_libraries(bitcask_text
     PUBLIC  ${BITCASK_ICU_TARGETS}
     PRIVATE bitcask_warnings bitcask_sanitizers cppjieba
@@ -1215,7 +1246,8 @@ endif()
 # 归档不含第三方对象（ICU / zlib / TBB 各自成库），故静态链接的下游必须
 # 一并链上它们。原 custom-target 版没有任何 usage requirement，下游只能手工
 # 猜；这里补成 INTERFACE 依赖（纯增量，不改任何既有目标的链接）。
-target_include_directories(bitcask_static INTERFACE include)
+target_include_directories(bitcask_static INTERFACE include
+    "$<BUILD_INTERFACE:${BITCASK_GENERATED_INCLUDE_DIR}>")  # text_utils.hpp 要生成的 inert_table.hpp
 target_link_libraries(bitcask_static INTERFACE
     ZLIB::ZLIB TBB::tbb ${BITCASK_ICU_TARGETS} unordered_dense::unordered_dense)
 
@@ -1281,6 +1313,12 @@ endif()
 install(DIRECTORY include/bitcask
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     FILES_MATCHING PATTERN "*.hpp"
+    PATTERN "inert_table.hpp" EXCLUDE   # 源码树里不该有；有也是旧构建的残留，不装
+)
+# 公开头 text_utils.hpp include 了生成的 detail/inert_table.hpp：装本构建树那份
+# （与本次链接的 ICU 一致），落到与源码树同构的 include/bitcask/detail/。
+install(FILES "${INERT_TABLE_HPP}"
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/bitcask/detail
 )
 # bitcask_c.h 是伞头，包含另外三个，须一起装。
 install(FILES c_api/bitcask_c.h c_api/bitcask_kv.h c_api/bitcask_text.h c_api/bitcask_vec.h

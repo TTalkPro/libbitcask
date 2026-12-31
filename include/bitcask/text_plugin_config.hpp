@@ -50,10 +50,13 @@ struct TextPluginConfig {
     // 0 = 关闭(回到旧行为)。
     static constexpr std::size_t kDefaultSealRamBudget = std::size_t{16} << 20;
     std::size_t          seal_ram_budget_bytes = kDefaultSealRamBudget;
-    // S30-P3:段合并扇入。checkpoint 静止点触发 tiered merge:① 死点占比
-    // ≥1/2 的段(物理回收——mmap 段不可原地压实,merge 是唯一回收路径)
-    // ② 同量级(log2 doc_count 层)段数 ≥ fan_in → 合并该层最老 fan_in 个。
-    // 每次 flush 至多一组(摊销)。0 = 关闭(段数只增,不建议)。
+    // S30-P3 / S93:段合并扇入。tiered merge:① 死点占比 ≥1/2 的段(物理回收——mmap 段
+    // 不可原地压实,merge 是唯一回收路径)② 最低的满层(层 = floor(log_fan_in(doc_count)),
+    // 段数 ≥ fan_in)→ 合并该层最老 fan_in 个。S93 起每次循环到收敛(每层 < fan_in 段 ⇒
+    // 段数 ≤ (fan_in − 1) × 层数),时机:写入期每次封口后(独占维护闭包)、开库载入未收敛时、
+    // 每次 checkpoint / close(不写也做)。此前只在 checkpoint、每次一组、2 倍一层——预算封口
+    // 下段数随写入线性涨(feedbacks/2026-12-30-segment-count-grows-without-checkpoint.md)。
+    // 0 = 关闭(段数只增,不建议);1 = 只做死点回收。
     std::size_t          merge_fan_in = 8;
     // S21-A6:载入 v2 段时跳过 CRC 校验(可信盘/大库加速冷启动的 opt-in;
     // 默认恒校验。跳过后盘损坏由 mmap 读出错误数据,风险自担)。
