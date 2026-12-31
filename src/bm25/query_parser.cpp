@@ -1,7 +1,6 @@
 #include "bitcask/query.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -50,6 +49,13 @@ static constexpr bool is_plus_prefix(std::string_view sv) {
 
 static constexpr bool is_minus_prefix(std::string_view sv) {
     return sv.size() >= 2 && sv[0] == '-';
+}
+
+// 查询语法里的空白只认 ASCII（空格 \t \n \r \f \v）。⛔ std::isspace：它跟随进程的 C 区域设置，
+// macOS 的 UTF-8 区域（JVM 启动时 setlocale(LC_ALL, "")）下 isspace(0xA0) 为真（实测；0x85 等其他高位字节
+// 依平台而定），UTF-8 续字节 0xA0（如「无」E6 97 A0）会把布尔叶子从中间切开、丢掉这个字节；glibc 为假。
+static constexpr bool is_ascii_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
 // 合法字段名字符：字母/数字/下划线（R5：避免 http://、12:30 被误判为字段限定）。
@@ -111,7 +117,7 @@ auto parse_query(std::string_view input) -> QueryNode {
     std::string_view remaining = input;
 
     while (!remaining.empty()) {
-        while (!remaining.empty() && std::isspace(static_cast<unsigned char>(remaining[0]))) {
+        while (!remaining.empty() && is_ascii_space(remaining[0])) {
             remaining.remove_prefix(1);
         }
         if (remaining.empty()) break;
@@ -170,7 +176,7 @@ struct TreeParser {
 
     void skip_ws() {
         while (pos < in.size() &&
-               std::isspace(static_cast<unsigned char>(in[pos]))) {
+               is_ascii_space(in[pos])) {
             ++pos;
         }
     }
@@ -212,7 +218,7 @@ struct TreeParser {
                 // 普通 token：读到空白 / ')' / '"'。
                 const std::size_t start = pos;
                 while (pos < in.size() && in[pos] != ')' && in[pos] != '"' &&
-                       !std::isspace(static_cast<unsigned char>(in[pos]))) {
+                       !is_ascii_space(in[pos])) {
                     ++pos;
                 }
                 auto tok = in.substr(start, pos - start);

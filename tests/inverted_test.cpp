@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <clocale>
 
 #include <atomic>
 #include <functional>
@@ -473,6 +474,50 @@ TEST(QueryParser, WhitespaceOnly) {
     auto node = parse_query("   \t\n  ");
     EXPECT_EQ(node.op, QueryOp::SHOULD);
     EXPECT_TRUE(node.term.empty());
+}
+
+// 查询语法的空白只认 ASCII：UTF-8 续字节（0xA0、0x85 …）不是空白。macOS 的 UTF-8 区域下
+// std::isspace(0xA0) 为真，「无」(E6 97 A0) 曾在 parse_query_tree 的叶子里被切成「E6 97」（glibc 不受影响）。
+namespace {
+struct Utf8Locale {
+    std::string old;
+    bool ok = false;
+    Utf8Locale() {
+        if (const char* cur = std::setlocale(LC_CTYPE, nullptr)) old = cur;
+        for (const char* name : {"en_US.UTF-8", "C.UTF-8", "UTF-8", ""}) {
+            if (std::setlocale(LC_CTYPE, name) != nullptr) { ok = true; break; }
+        }
+    }
+    ~Utf8Locale() { std::setlocale(LC_CTYPE, old.c_str()); }
+};
+
+void collect_terms(const QueryNode& n, std::vector<std::string>& out) {
+    if (!n.term.empty()) out.push_back(n.term);
+    for (const auto& c : n.children) collect_terms(c, out);
+}
+}  // namespace
+
+TEST(QueryParser, Utf8ContinuationBytesAreNotWhitespace) {
+    Utf8Locale loc;
+    (void)loc.ok;  // 换不了区域也照跑：在 C 区域下同样必须成立
+
+    auto flat = parse_query("+无咎 丅x");
+    ASSERT_EQ(flat.children.size(), 2u);
+    EXPECT_EQ(flat.children[0].op, QueryOp::MUST);
+    EXPECT_EQ(flat.children[0].term, "无咎");
+    EXPECT_EQ(flat.children[1].term, "丅x");
+
+    auto single = parse_query("谢_0020无咎");
+    EXPECT_EQ(single.term, "谢_0020无咎");
+
+    std::vector<std::string> terms;
+    collect_terms(parse_query_tree("(+无咎 丅)"), terms);
+    EXPECT_EQ(terms, (std::vector<std::string>{"无咎", "丅"}));
+
+    // ASCII 空白照旧切分
+    terms.clear();
+    collect_terms(parse_query_tree("(无\t丅\n谢)"), terms);
+    EXPECT_EQ(terms, (std::vector<std::string>{"无", "丅", "谢"}));
 }
 
 // S8.6：字段限定 field:term。
