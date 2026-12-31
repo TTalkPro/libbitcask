@@ -5,7 +5,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；
 版本遵循语义化版本。**3.0.0 起三套版本号统一**（S12-7 后单一真源 =
 `project(libbitcask VERSION ...)`）：CHANGELOG 发布版本 = 库 `VERSION` = C API 产品版本
-`bitcask_version_*` = **`15.4.3`**；库 `SOVERSION` = **`15`**（= major）；
+`bitcask_version_*` = **`15.4.4`**；库 `SOVERSION` = **`15`**（= major）；
 盘上格式版本独立于库版本：`bitcask.meta` = **`v5`**（基线；使用原子批的目录懒升 **`v6`**，写过字符串数组 meta 的懒升 **`v7`**），
 hint = 历史 BCH4/BCH5（新库停写），OKI = **BCOK v1/v2/v3 / BCOM v1-v4**，
 keydir 快照 = 历史 BCKS v3/v4（不再生成），
@@ -17,11 +17,15 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
 
 ## [Unreleased]
 
-> **版本语义（建议）**：PATCH。C API 零增删改；C++ 侧 `TextPlugin` 只在类尾追加私有成员（同 15.4.2 / 15.4.3 先例），
+---
+
+## [15.4.4] - 2026-12-31（S93：检索段数收敛 + 生成的惰性表移出源码树）
+
+> **版本语义**：PATCH **15.4.4**。C API 零增删改；C++ 侧 `TextPlugin` 只在类尾追加私有成员（同 15.4.2 / 15.4.3 先例），
 > `TextPlugin::maybe_merge_segments`（私有）返回值 `void` → `std::size_t`；`SegmentSet`（内部头）新增 `replace_pending`、
-> 类尾追加一个成员。盘上格式不变。
+> 类尾追加一个成员。类布局与盘上格式不变 ⇒ `SOVERSION` 保持 **15**，下游换 `.so` 即可。
 > **缺省行为有变**：检索库写入期在维护线程上合并 BM25 段（不再只在 checkpoint 时），盘上段数与目录变小、写入多出合并写放大。
-> 基线 = 15.4.3。来源：`feedbacks/2026-12-30-segment-count-grows-without-checkpoint.md`。
+> 基线 = 15.4.3（标签 = 15.4.3）。来源：`feedbacks/2026-12-30-segment-count-grows-without-checkpoint.md`。
 > **构建系统**：生成的 `inert_table.hpp` 移出源码树（库代码、C API、类布局与盘上格式不变）。
 > **升级须知**：旧版本在源码树留下的 `include/bitcask/detail/inert_table.hpp` 要删掉（配置时会报错并给出命令）。
 
@@ -42,7 +46,7 @@ keydir 快照 = 历史 BCKS v3/v4（不再生成），
   - 无宿主的 standalone `TextPlugin`（测试 / 旧 `SearchLayer` 路径）写入期不投递，收敛全在 flush。
   - 同一负载（strake `tests/kv/seg-merge-repro.lisp`：n-gram，正文 120 词，每 500 篇 `flush_index`，4 分片，本机 Fedora x86_64）：
 
-    | | 15.4.3 | S93 |
+    | | 15.4.3 | 15.4.4 |
     |---|---|---|
     | 5 万篇写完（无 checkpoint）段数 / bm25 目录 / 整库 | 68 / 79.4 MB / 132.3 MB | **5 / 55.5 MB / 108.4 MB** |
     | close 后 → 重开 → 空闲 checkpoint → close 的段数 | 55 → 48 → 41 → 34 | **6 → 6 → 6 → 6** |
@@ -3425,6 +3429,8 @@ clang 构建 job / -Werror 库构建护栏 / 三套版本号单一真源。
   `migrate_le` 迁移或从源头重灌数据。
 - 协议：[Apache License 2.0](LICENSE)。
 
+[15.4.4]: https://github.com/TTalkPro/libbitcask/compare/15.4.3...15.4.4
+[15.4.3]: https://github.com/TTalkPro/libbitcask/compare/15.4.2...15.4.3
 [15.4.2]: https://github.com/TTalkPro/libbitcask/compare/15.4.1...15.4.2
 [15.4.1]: https://github.com/TTalkPro/libbitcask/compare/15.4.0...15.4.1
 [15.4.0]: https://github.com/TTalkPro/libbitcask/compare/15.3.0...15.4.0

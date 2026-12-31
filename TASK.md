@@ -10,6 +10,43 @@
 
 ---
 
+## 🟢 S93 · 检索段数收敛（写入期合并到收敛）+ 生成的惰性表移出源码树（2026-12-30 立项、2026-12-31 编码完成，随 15.4.4 发版）
+
+> 来源：下游反馈 [`feedbacks/2026-12-30-segment-count-grows-without-checkpoint.md`](feedbacks/2026-12-30-segment-count-grows-without-checkpoint.md)
+>（Astrolabe CL 版 🟡：预算封口后 BM25 段数随写入一直涨——同步 5 万封 62 段、search 目录 83 → 108 MB；
+> 不写的库 checkpoint 是空操作，永远收敛不了）。
+> 病因：S92 的预算封口每「16 MiB / 分片数」就地封一个小段，而段合并只在 checkpoint 静止点做、每次只合一组、
+> 层宽按 2 倍一层分（凑不满一组就散在相邻几层）；只 `flush_index` 不 checkpoint 的写入方在写入期完全不合并。
+> 工作面：`include/bitcask/text_plugin.hpp`、`src/search/text_plugin.cpp`、`include/bitcask/segment_set.hpp`、
+> `include/bitcask/text_plugin_config.hpp`；构建 `CMakeLists.txt`、`tools/gen_inert_table.cpp`、`tests/CMakeLists.txt`；
+> 文档 `doc/merge-policy-zh.md`、`doc/api-c.md`、`doc/api-cpp.md`、`doc/build-zh.md`、`doc/cpp-arch.md`。
+
+**设计取舍**：
+- **合并时机**：写入期每次封口后经 `run_serialized` 投递到维护线程（去重）、开库载入的段集未收敛时（检索载入完成后）、
+  每次 checkpoint / close（**没有新写入也做**）。合并在独占维护上下文里跑，本库应用暂停（写入排队、查询照常）。
+- **层宽**：`fan_in` 个同层段之和恰落在上一层 ⇒ 收敛态每层 < `fan_in` 段，段数 ≤ (`fan_in` − 1) × 层数；
+  选组取**最低的满层**（小段合并便宜）。`fan_in` = 0 关、1 只做死点回收。
+- **写放大**：每篇文档每升一层重写一次（封口段 ≈ 800 篇时 5 万篇约 3 次），写入墙钟多 20–26%。
+- **换入原子性**：输出段登记与输入段摘除在同一把锁内完成（`SegmentSet::replace_pending`），
+  否则两步之间拿到的查询快照里输入与输出并存 ⇒ 同一批文档算两份。
+- **未提交段的删除**：从未进过已提交清单的段（上次 commit 之后才封口 / 合并出来的）被合并掉时文件当场删，
+  不在盘上堆到下一次 checkpoint；删不掉（Windows 上仍被在途查询映射）就照旧等提交时删。
+- **构建**：生成的 `inert_table.hpp` 挪到构建目录的 `generated/include/`（每棵构建树一份、跟着它链接的 ICU 版本走，
+  源码树可以只读）；源码树里的旧残留改由配置期报错并给出删除命令。
+
+| 项 | 状态 |
+|---|---|
+| S93-1 `TextPlugin::maybe_merge_segments()` 改为循环到收敛（每层 < `merge_fan_in` 段、没有死点回收组）；全死段直接摘除 | ✅ |
+| S93-2 层宽改为 `merge_fan_in` 倍（层 = ⌊log<sub>fan_in</sub>(doc_count)⌋），选组取最低的满层；死点回收优先 | ✅ |
+| S93-3 时机：写入期每次封口后（经 `run_serialized` 投递、去重）、开库载入未收敛时、每次 checkpoint / close（不写也做） | ✅ |
+| S93-4 `SegmentSet::replace_pending`：输出段登记与输入段摘除同一把锁内完成，修「合并换入与查询并发时同一批文档算两份」 | ✅ |
+| S93-5 `SegmentSet::committed_below_id_`：从未进过已提交清单的段被合并掉时文件当场删 | ✅ |
+| S93-6 生成的 `inert_table.hpp` 移到构建目录 `generated/include/`；配置期检查源码树旧残留并给出删除命令；安装规则改从构建目录装 | ✅ |
+| S93-7 测试：`TextPlugin.S93FlushConvergesInOnePass` / `S93IdleFlushConvergesLegacyFragments` / `S93MergeSwapIsAtomicForQueries`、`SegMergeTest.S93SegmentsConvergeWithoutCheckpoint` / `S93OpenConvergesLegacyFragments` | ✅ |
+| S93-8 文档：`merge-policy-zh.md` §1.2、`api-c.md` §3 / §8.1c、`api-cpp.md` ABI 注记、`build-zh.md`、`cpp-arch.md`；README 版本与内存 / 段数提示；CHANGELOG `[15.4.4]` | ✅ |
+
+---
+
 ## 🟢 S92 · macOS 深测与数据正确性修复（2026-12-30，随 15.4.2 / 15.4.3 发版）
 
 起因：首次在 macOS 上支持本库，对文件打开、参数配置、性能、合并压缩、快速连续写入做深测，查出一组全平台都有的缺陷。

@@ -1,7 +1,7 @@
 # libbitcask
 
 [![CI](https://github.com/TTalkPro/libbitcask/actions/workflows/ci.yml/badge.svg)](https://github.com/TTalkPro/libbitcask/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-15.4.3-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-15.4.4-blue)](CHANGELOG.md)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C)](#环境要求)
 [![Docs](https://img.shields.io/badge/docs-中文-green)](doc/README.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-purple)](LICENSE)
@@ -12,8 +12,9 @@ libbitcask 是一个嵌入式存储与检索引擎：以 C++23 实现 Bitcask �
 对外有两套接口：稳定的 **C API**（`libbitcask.so` / `.dylib` / `bitcask.dll`，适合 Python、Rust、Go、Java、Erlang 等语言绑定），
 以及功能更全的 **C++23 接口**（静态库）。支持 Linux、macOS、Windows 和 BSD。
 
-> **请使用 15.4.3 或更新版本。** 15.4.2 修复了并发写入与合并 / 压缩、崩溃恢复中的一组数据正确性缺陷（所有平台都受影响）；
-> 15.4.3 把检索库「在建段」的 RAM 预算缺省打开（16 MiB），写入期间堆上的倒排不再一直涨到关句柄为止——详见[更新日志](CHANGELOG.md)。
+> **请使用 15.4.4 或更新版本。** 15.4.2 修复了并发写入与合并 / 压缩、崩溃恢复中的一组数据正确性缺陷（所有平台都受影响）；
+> 15.4.3 把检索库「在建段」的 RAM 预算缺省打开（16 MiB），写入期间堆上的倒排不再一直涨到关句柄为止；
+> 15.4.4 让检索段数收敛（写入期就合并，盘上段数不再随写入线性涨）——详见[更新日志](CHANGELOG.md)。
 
 ## 目录
 
@@ -343,8 +344,12 @@ BM25 打分，返回得分最高的 k 条。
 
 > **内存提示（15.4.3 起）**：新写的文档先进堆上的「在建段」，`bitcask_flush_index` 只让它们可见、不落盘。
 > 缺省预算 16 MiB（全部索引分片合计），超了就地封口成盘上 mmap 段、把堆内存还回来——句柄开着时堆上的常驻量因此封顶在预算附近，
-> 不再随写入量一路涨。预算越小盘上段越碎（查询要归并的段变多），由 checkpoint 静止点的段合并收敛。
+> 不再随写入量一路涨。预算越小盘上段越碎（查询要归并的段变多），由段合并收敛。
 > 用 `bitcask_open_tuning_t::seal_ram_budget_bytes` 调（`0` = 关，回到 15.4.2 及以前的行为）。
+>
+> **段数提示（15.4.4 起）**：封口碎段的合并不再只等 checkpoint——每次封口后就在维护线程上合并到收敛
+> （层宽 = `merge_fan_in` 倍，收敛态段数 ≤ (`merge_fan_in` − 1) × 层数），盘上段数与目录因此不再随写入量线性涨；
+> 代价是合并写放大：每篇文档每升一层重写一次，写入耗时多 20%–26%。
 
 ### 向量检索
 
@@ -586,7 +591,7 @@ build/tests/bitcask_torture /tmp/torture crash --rounds 200 --seed 3
 
 ## 版本与兼容性
 
-遵循语义化版本，当前版本 **15.4.3**，动态库 `SOVERSION` 为 **15**。
+遵循语义化版本，当前版本 **15.4.4**，动态库 `SOVERSION` 为 **15**。
 
 - **C API**：主版本号不变时保持二进制兼容，换动态库即可升级。
 - **C++ 接口**：升级后请重新编译。

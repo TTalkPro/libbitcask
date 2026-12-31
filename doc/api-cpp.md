@@ -8,6 +8,12 @@
 > 变化）；`vec::HnswIndex` 新增 `BatchFilter` / `search_filtered()` / `kFilterBudgetMul`。
 > SOVERSION bump 到 9，下游 C++ 使用方需重新编译链接。C API 签名与盘上格式不变。
 >
+> **15.4.4 ABI**：无破坏。C API 零增删改；C++ 侧只新增私有成员函数与类尾追加私有成员
+> （`TextPlugin` 追加 `merge_tier` / `seg_counts_of` / `pick_merge_group` / `segments_need_merge` /
+> `schedule_segment_merge` / `merge_pending_`；`SegmentSet` 追加 `replace_pending` / `committed_below_id_`），
+> 既有类布局与盘上格式不变。SOVERSION 保持 15。
+> **缺省行为有变**：检索库的 BM25 段合并不再只等 checkpoint（写入期封口后就合并到收敛）。
+>
 > **15.4.3 ABI**：无破坏。C API 只在 `bitcask_open_tuning_t` 尾部追加 `seal_ram_budget_bytes`（`struct_size` 前缀纪律）；
 > C++ 侧只新增一个私有成员函数（`TextPlugin::building_needs_seal`），既有类布局与盘上格式不变。SOVERSION 保持 15。
 >

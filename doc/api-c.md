@@ -6,7 +6,7 @@ C API 是 C++ `bitcask::Cask` 的薄 `extern "C"` 包装，编译产物：
 
 | 产物 | 说明 |
 |------|------|
-| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.4.3`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.3)` 单一真源派生）|
+| `libbitcask.so` | 共享库，导出全部 C API（`SOVERSION=15`，`VERSION=15.4.4`，由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.4)` 单一真源派生）|
 | `libbitcask.a` | 合并全部静态归档的单一 `.a`（定义 `BITCASK_STATIC_LIB` 去掉导出修饰）|
 
 符号导出由 `BITCASK_API` 宏控制（`bitcask_kv.h` §符号导出宏），Windows 下退化为 `__declspec(dllimport/dllexport)`，其它平台默认 `__attribute__((visibility("default")))`。
@@ -130,7 +130,7 @@ cl /DBITCASK_STATIC_LIB app.c /I<c_api 头目录> bitcask_static.lib   :: 静态
 
 ## 3. 版本信息
 
-版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.3)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
+版本号由 `CMakeLists.txt` 的 `project(libbitcask VERSION 15.4.4)` 单一真源派生，configure 时通过 `c_api/bitcask_version.h.in` 生成 `bitcask_version.h`。
 
 ```c
 BITCASK_API int          bitcask_version_major(void);
@@ -140,7 +140,11 @@ BITCASK_API const char*  bitcask_version_string(void);   // "major.minor.patch"�
 ```
 
 - `bitcask_version_string()` 返回的是库内静态字符串（指向 `BITCASK_VERSION_STRING` 宏展开的字符串字面量），**不需要 free**。
-- 运行时返回值与 `libbitcask.so.15.4.3` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
+- 运行时返回值与 `libbitcask.so.15.4.4` 文件名完全对应；SOVERSION 是 `15`（大版本号），反映 ABI 兼容性。
+- 15.4.4 是 **PATCH**：C API 零增删改，类布局与盘上格式不变，SOVERSION 保持 15。
+  **缺省行为有变**：检索库的 BM25 段合并不再只等 checkpoint——写入期封口后就合并到收敛，
+  盘上段数不再随写入量线性涨（同一负载 5 万篇 68 → 5 段），代价是合并写放大
+  （每篇文档每升一层重写一次，写入耗时多 20%–26%）。
 - 15.4.3 是 **PATCH**：C API 只在 `bitcask_open_tuning_t` **尾部追加** `seal_ram_budget_bytes` 一格（`struct_size` 前缀纪律，旧调用方不受影响），
   类布局与盘上格式不变 ⇒ SOVERSION 保持 15。**缺省行为有变**：检索库在建段 RAM 预算缺省开（16 MiB），要旧行为显式设 0。
 - 15.4.2 是 **PATCH**：无 ABI 破坏（C API 零增删改，类布局与盘上格式不变），SOVERSION 保持 15。
